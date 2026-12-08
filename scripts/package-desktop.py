@@ -6,7 +6,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TOP_LEVEL = ("Jarvis.pyw", "README.md", "jarvis.toml", "requirements.txt",
+TOP_LEVEL = ("Jarvis.pyw", "README.md", "LICENSE", "jarvis.toml", "requirements.txt",
              "requirements-voice.txt", "requirements-wake.txt")
 SCRIPTS = ("install-desktop.py", "setup-runtime.ps1", "screen-ocr.ps1",
            "jarvis-settings-test.ps1", "workspace-uia.ps1")

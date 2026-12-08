@@ -61,9 +61,13 @@ ApplicationWindow {
         // ------------------------------------------------------------------
         Rectangle {
             id: headerBar
+            objectName: "headerBar"
             Layout.fillWidth: true
             Layout.preferredHeight: Theme.headerHeight
             color: Theme.bgSidebar
+
+            // Every tooltip shares this one. Source names in it must not render as HTML.
+            Component.onCompleted: ToolTip.toolTip.contentItem.textFormat = Text.PlainText
 
             // Frameless window drag-to-move and double-click maximize/restore
             DragHandler {
@@ -101,6 +105,7 @@ ApplicationWindow {
 
                 // Active conversation title
                 Text {
+                    textFormat: Text.PlainText
                     text: ChatVM.activeTitle
                     color: Theme.textPrimary
                     font.family: Theme.fontSans
@@ -150,6 +155,7 @@ ApplicationWindow {
                                     }
                                 }
                                 contentItem: Text {
+                                    textFormat: Text.PlainText
                                     id: segTxt
                                     text: modelData.label
                                     color: segBtn.selected ? Theme.textPrimary : Theme.textMuted
@@ -260,6 +266,7 @@ ApplicationWindow {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     text: AppState.bannerText
                     color: Theme.textPrimary
                     font.family: Theme.fontSans

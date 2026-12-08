@@ -38,6 +38,7 @@ Rectangle {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     text: root.language ? root.language : "code"
                     color: Theme.textSecondary
                     font.family: Theme.fontMono
@@ -68,6 +69,7 @@ Rectangle {
                             color: copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
                         }
                         Text {
+                            textFormat: Text.PlainText
                             text: "Copy"
                             color: copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
                             font.family: Theme.fontSans

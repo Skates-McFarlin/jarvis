@@ -1,6 +1,7 @@
 """Exercise workspace review with real Windows files, Git and check processes."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from jarvis.config import Config
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
-from jarvis.workspace import Workspace
+from jarvis.workspace import Workspace, _resolve_run_check
 from jarvis.workspace_git import GitView
 from jarvis.workspace_process import capture_process
 from tests.baseline import ROOT, fixture_config
@@ -283,6 +284,37 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(outcome.status, "applied", outcome.display())
         statuses = {row["name"]: row["status"] for row in outcome.checks}
         self.assertEqual(statuses["python -m unittest test_panel -v"], "passed")
+
+    def test_run_checks_reject_renamed_programs_inline_code_and_downloads(self):
+        tools = Path(tempfile.mkdtemp())
+        planted = Path(tempfile.mkdtemp())
+        for folder in (tools, planted):
+            self.addCleanup(shutil.rmtree, folder)
+        for name in ("pytest.exe", "ruff.exe", "npm.cmd", "npx.cmd", "node.exe", "go.exe"):
+            (tools / name).touch()
+        (planted / "mypy.exe").touch()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(planted)
+        with patch.dict(os.environ, {"PATH": str(tools)}):
+            for command in (
+                ["tools/pytest.exe"], [str(tools / "pytest.exe")], [r"\\server\share\pytest.exe"], ["mypy"],
+                ["python", "-cprint(1)"], ["python", "-Bc", "print(1)"], ["python", "-W", "ignore", "-c", "print(1)"],
+                ["python", "-"], ["python"], ["python", "-m", "pip", "install", "x"], ["python", r"\\server\x.py"],
+                ["python", "../outside.py"], ["node", "--eval=1"], ["node", "-pe", "1"], ["npx", "-y", "x"],
+                ["npm", "exec", "x"], ["npm", "run", "lint&calc"], ["go", "run", "example.org/x@latest"],
+            ):
+                with self.subTest(command=command):
+                    self.assertIsNone(_resolve_run_check(tuple(command)))
+            for command, program in (
+                (["pytest", "-q"], str(tools / "pytest.exe")), (["ruff", "check", "."], str(tools / "ruff.exe")),
+                (["npm", "run", "lint"], str(tools / "npm.cmd")), (["node", "--test"], str(tools / "node.exe")),
+                (["python", "-m", "pytest", "-p", "no:cacheprovider"], sys.executable),
+                (["python", "-B", "run_tests.py"], sys.executable),
+            ):
+                with self.subTest(command=command):
+                    self.assertEqual(_resolve_run_check(tuple(command)), [program, *command[1:]])
+        with patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(_resolve_run_check(("pytest", "-q")), [sys.executable, "-m", "pytest", "-q"])
 
     def test_multi_turn_fix_loop_repairs_failed_check(self):
         contexts = []

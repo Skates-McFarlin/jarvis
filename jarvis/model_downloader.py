@@ -252,6 +252,9 @@ class ModelDownloadManager:
                                     )
                                 )
 
+                # A dropped connection ends the read without an error. Keep the partial file so a retry resumes.
+                if file_total and file_done[idx] != file_total:
+                    raise JarvisError(f"The download of {dest.name} was interrupted. Try again to resume it.")
                 part_path.replace(dest)
 
             gguf_dest = targets[0][1]

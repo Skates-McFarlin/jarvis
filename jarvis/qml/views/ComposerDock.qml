@@ -157,6 +157,7 @@ Item {
                                     }
                                 }
                                 contentItem: Text {
+                                    textFormat: Text.PlainText
                                     id: mLabel
                                     text: modelData.label
                                     color: mBtn.selected ? Theme.textPrimary : Theme.textMuted
@@ -227,6 +228,7 @@ Item {
                                 Layout.bottomMargin: 2
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: "Local Models"
                                     color: Theme.textMuted
                                     font.family: Theme.fontSans
@@ -236,6 +238,7 @@ Item {
                                 }
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: "100% Offline"
                                     color: Theme.success
                                     font.family: Theme.fontMono
@@ -282,6 +285,7 @@ Item {
                                             }
 
                                             Text {
+                                                textFormat: Text.PlainText
                                                 text: modelData.name
                                                 color: Theme.textPrimary
                                                 font.family: Theme.fontSans
@@ -312,6 +316,7 @@ Item {
                                                               : Qt.alpha(Theme.accent, 0.45)
 
                                                 Text {
+                                                    textFormat: Text.PlainText
                                                     id: dlBtnLabel
                                                     anchors.centerIn: parent
                                                     text: modelRow.isDownloading
@@ -326,6 +331,7 @@ Item {
                                         }
 
                                         Text {
+                                            textFormat: Text.PlainText
                                             text: modelRow.isDownloading
                                                   ? (modelData.downloadDetail || "Downloading…")
                                                   : (modelData.architecture + " · " + (modelData.sizeLabel || "")
@@ -397,6 +403,7 @@ Item {
                                     spacing: 6
                                     LucideIcon { name: "diagnostics"; size: 13; color: Theme.textSecondary }
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: "Hardware & Diagnostics…"
                                         color: Theme.textSecondary
                                         font.family: Theme.fontSans
@@ -448,6 +455,7 @@ Item {
                             color: sendBtn.enabled ? Theme.textOnAccent : Theme.textMuted
                         }
                         Text {
+                            textFormat: Text.PlainText
                             visible: ComposerVM.isBusy
                             text: "Stop"
                             color: Theme.textOnAccent

@@ -69,6 +69,7 @@ class JarvisLabel(QLabel):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setProperty("textRole", role)
         self.setWordWrap(word_wrap)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -450,6 +451,7 @@ class JarvisBadge(QLabel):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._tone: BadgeTone = tone
         self.setProperty("jarvisPrimitive", "badge")
         self.setProperty("tone", tone)
@@ -517,11 +519,13 @@ class JarvisBanner(QFrame):
         text_col.setSpacing(2)
 
         self.title_label = QLabel(title, self)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setProperty("jarvisRole", "bannerTitle")
         self.title_label.setWordWrap(True)
         text_col.addWidget(self.title_label)
 
         self.body_label = QLabel(body, self)
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
         self.body_label.setProperty("jarvisRole", "bannerBody")
         self.body_label.setWordWrap(True)
         self.body_label.setVisible(bool(body))

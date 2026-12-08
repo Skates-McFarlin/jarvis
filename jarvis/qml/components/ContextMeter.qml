@@ -54,6 +54,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             text: meter.summaryText
             color: Theme.textSecondary
             font.family: Theme.fontMono

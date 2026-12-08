@@ -76,6 +76,7 @@ Window {
                 spacing: 1
 
                 Text {
+                    textFormat: Text.PlainText
                     text: OverlayVM.voiceStateLabel
                     color: Theme.textPrimary
                     font.family: Theme.fontSans
@@ -86,6 +87,7 @@ Window {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: OverlayVM.voiceTranscript.length > 0
                     text: OverlayVM.voiceTranscript
                     color: Theme.textSecondary

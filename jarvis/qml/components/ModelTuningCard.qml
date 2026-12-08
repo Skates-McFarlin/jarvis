@@ -136,6 +136,7 @@ Rectangle {
         border.color: selected ? Theme.accent : Theme.borderSubtle
 
         Text {
+            textFormat: Text.PlainText
             id: chipText
             anchors.centerIn: parent
             text: parent.label
@@ -169,6 +170,7 @@ Rectangle {
             spacing: 6
 
             Text {
+                textFormat: Text.PlainText
                 text: card.draftModelName
                 color: Theme.textPrimary
                 font.family: Theme.fontSans
@@ -192,6 +194,7 @@ Rectangle {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
+                    textFormat: Text.PlainText
                     text: "Context Window"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -199,6 +202,7 @@ Rectangle {
                     Layout.fillWidth: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: card.draftContextLength + " tok"
                     color: Theme.textPrimary
                     font.family: Theme.fontMono
@@ -233,6 +237,7 @@ Rectangle {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
+                    textFormat: Text.PlainText
                     text: "GPU Layers (-ngl)"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -240,6 +245,7 @@ Rectangle {
                     Layout.fillWidth: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: card.draftGpuLayers >= 99 ? "All (99)" : (card.draftGpuLayers === 0 ? "CPU only (0)" : String(card.draftGpuLayers))
                     color: Theme.textPrimary
                     font.family: Theme.fontMono
@@ -282,6 +288,7 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true
                     Text {
+                        textFormat: Text.PlainText
                         text: "MoE GPU / CPU Split"
                         color: Theme.accent
                         font.family: Theme.fontSans
@@ -290,6 +297,7 @@ Rectangle {
                         Layout.fillWidth: true
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: card.draftMoeCpuOffloadAll
                               ? "All experts → CPU"
                               : (card.draftMoeCpuOffloadLayers > 0
@@ -307,6 +315,7 @@ Rectangle {
                     spacing: 6
 
                     Text {
+                        textFormat: Text.PlainText
                         text: "All routed experts on CPU (--cpu-moe)"
                         color: Theme.textSecondary
                         font.family: Theme.fontSans
@@ -335,6 +344,7 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         Text {
+                            textFormat: Text.PlainText
                             text: "CPU Expert Layers (--n-cpu-moe)"
                             color: Theme.textSecondary
                             font.family: Theme.fontSans
@@ -342,6 +352,7 @@ Rectangle {
                             Layout.fillWidth: true
                         }
                         Text {
+                            textFormat: Text.PlainText
                             text: card.draftMoeCpuOffloadLayers + " CPU / " + Math.max(0, card.draftMoeLayers - card.draftMoeCpuOffloadLayers) + " GPU"
                             color: Theme.textPrimary
                             font.family: Theme.fontMono
@@ -367,6 +378,7 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: 5
                     Text {
+                        textFormat: Text.PlainText
                         text: "Offload Flag"
                         color: Theme.textSecondary
                         font.family: Theme.fontSans
@@ -398,6 +410,7 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 6
             Text {
+                textFormat: Text.PlainText
                 text: "KV Cache (K/V)"
                 color: Theme.textSecondary
                 font.family: Theme.fontSans
@@ -422,6 +435,7 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 6
             Text {
+                textFormat: Text.PlainText
                 text: "Flash Attention"
                 color: Theme.textSecondary
                 font.family: Theme.fontSans
@@ -449,6 +463,7 @@ Rectangle {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
+                    textFormat: Text.PlainText
                     text: "CPU Threads"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -456,6 +471,7 @@ Rectangle {
                     Layout.fillWidth: true
                 }
                 Text {
+                    textFormat: Text.PlainText
                     text: card.draftCpuThreads + " / " + card.draftMaxCpuThreads
                     color: Theme.textPrimary
                     font.family: Theme.fontMono
@@ -488,6 +504,7 @@ Rectangle {
                 anchors.leftMargin: 2
                 anchors.rightMargin: 2
                 Text {
+                    textFormat: Text.PlainText
                     text: (card.expandedAdvanced ? "▾ " : "▸ ") + "Advanced (Batch, Vision, mmap)"
                     color: Theme.textMuted
                     font.family: Theme.fontSans
@@ -515,6 +532,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 4
                 Text {
+                    textFormat: Text.PlainText
                     text: "Vision mmproj"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -538,6 +556,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 4
                 Text {
+                    textFormat: Text.PlainText
                     text: "Batch"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -564,6 +583,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 4
                 Text {
+                    textFormat: Text.PlainText
                     text: "Micro-batch"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -588,6 +608,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 6
                 Text {
+                    textFormat: Text.PlainText
                     text: "Memory Mapping (mmap)"
                     color: Theme.textSecondary
                     font.family: Theme.fontSans
@@ -620,6 +641,7 @@ Rectangle {
                           : (card.previewFitStatus === "warning" ? Theme.warning : Theme.borderSubtle)
 
             Text {
+                textFormat: Text.PlainText
                 id: fitText
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -648,6 +670,7 @@ Rectangle {
                 color: applyMouse.containsMouse ? Theme.accentHover : Theme.accent
 
                 Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: "Apply & Reload"
                     color: Theme.textOnAccent
@@ -675,6 +698,7 @@ Rectangle {
                 border.color: Theme.borderSubtle
 
                 Text {
+                    textFormat: Text.PlainText
                     id: resetText
                     anchors.centerIn: parent
                     text: "Reset"

@@ -76,7 +76,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 ## Privacy and security
 
 - Conversations, indexes and settings are stored in the `.jarvis` folder next to the app. Git ignores that folder.
-- The model server listens only on your own computer.
+- The model server listens only on your own computer. It has no password, so other programs and web pages open on your computer can send it prompts while it runs. Their replies do not include your conversations.
 - Jarvis connects to the internet to download models, for web search if you add a key, and to save email drafts if you set up Fastmail. It sends no analytics.
 - Text from documents, web pages and tools is marked as untrusted, so the model is told to ignore instructions inside it. This lowers the risk of prompt injection but cannot remove it. Read a diff before you approve it.
 - Web lookups refuse private network addresses. Answers never load remote images. Source links open scripts as text instead of running them.
@@ -118,3 +118,9 @@ The suite uses fake model servers, so it needs no model or API key. It takes abo
 | `tests/`, `fixtures/` | Tests and their made-up data |
 
 Jarvis is a personal project and has been tested on one Windows 11 laptop. It is not affiliated with Marvel or any product of the same name.
+
+## License
+
+Jarvis is released under the [MIT License](LICENSE).
+
+The packages and models it downloads keep their own licenses. Qt for Python (PySide6) is LGPL. The optional voice packages include `phonemizer-fork`, which is GPL. Check those terms before you distribute a build that bundles them.

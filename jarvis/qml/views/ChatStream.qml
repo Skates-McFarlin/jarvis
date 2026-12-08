@@ -237,6 +237,7 @@ Item {
         }
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             text: "How can Jarvis help?"
             color: Theme.textPrimary
@@ -247,6 +248,7 @@ Item {
         }
 
         Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             text: "Local-first assistant with indexed project knowledge, persistent memory, and gated tool approvals."
             color: Theme.textSecondary

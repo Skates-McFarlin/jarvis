@@ -52,6 +52,8 @@ Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `loca
 
 Open **Knowledge → Workspace** from the Jarvis tray, choose a project folder, and enter a goal. **Inspect and preview** reads small source ranges and prepares the diff. Review the proposed changes and project checks, then select **Approve and run**. **Stop** dismisses an unapproved preview or cancels the current operation. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
 
+After approval, Jarvis runs only common test, lint and build commands from programs installed on your PATH, such as `pytest -q` or `npm run lint`. These run your project's own code. Anything else is listed as a manual check for you to run, including inline code, package downloads and programs given by path.
+
 Use the same workflow from a terminal with a local text model running.
 
 ```powershell
@@ -237,7 +239,7 @@ The desktop app can index several folders at once. Adding or removing one keeps 
 
 Source code is split at functions, classes and other definitions, and each passage carries the name of the code it belongs to. HTML pages are indexed by their visible text and inline scripts. A single file fills at most half of the search results while other files also match, with a minimum of two places.
 
-Semantic search uses the BGE-small weights, which download once to `%LOCALAPPDATA%\JarvisRuntimeastembed`. Set `FASTEMBED_CACHE_PATH` to keep them elsewhere. Text search still works without them.
+Semantic search uses the BGE-small weights, which download once to `%LOCALAPPDATA%\JarvisRuntime\fastembed`. Set `FASTEMBED_CACHE_PATH` to keep them elsewhere. Text search still works without them.
 
 `retrieval_verification` under `[system_one.gates]` is off. With it on, a small classifier removes retrieved passages it rates as irrelevant. On 60 questions over two real folders it discarded 37 of the 47 correct passages that search had found.
 

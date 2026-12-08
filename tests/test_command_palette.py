@@ -586,7 +586,9 @@ class UnifiedInputPipelineTests(unittest.TestCase):
         completed_events: list[object] = []
         self.ctx.adapter.run_completed.connect(completed_events.append)
         self.window.invoke_registered_tool("file_read", raw_args='{"path": "note.txt"}')
-        _process_events(120)
+        deadline = time.monotonic() + 5
+        while not completed_events and time.monotonic() < deadline:
+            _process_events(20)
         self.assertGreaterEqual(len(completed_events), 1)
         self.assertEqual(dispatched, ["text", "voice", "text", "screenshot", "tool"])
 

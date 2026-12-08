@@ -56,6 +56,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             text: pill.text
             color: pill.fgColor
             font.family: pill.monospace ? Theme.fontMono : Theme.fontSans

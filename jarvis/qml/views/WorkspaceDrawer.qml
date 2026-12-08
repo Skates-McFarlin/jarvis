@@ -31,6 +31,7 @@ Rectangle {
             spacing: 8
 
             Text {
+                textFormat: Text.PlainText
                 text: {
                     if (AppState.activeWorkspaceTab === "knowledge") return "Knowledge"
                     if (AppState.activeWorkspaceTab === "memory") return "Memory"
@@ -95,6 +96,7 @@ Rectangle {
                         spacing: 2
 
                         Text {
+                            textFormat: Text.PlainText
                             text: WorkspaceVM.knowledgeFolderName
                             color: Theme.textPrimary
                             font.family: Theme.fontSans
@@ -113,6 +115,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: WorkspaceVM.knowledgeSyncLabel + " · " + WorkspaceVM.knowledgeDocCount + " docs"
                             color: Theme.textMuted
                             font.family: Theme.fontSans
@@ -163,6 +166,7 @@ Rectangle {
                         spacing: 6
 
                         Text {
+                            textFormat: Text.PlainText
                             text: WorkspaceVM.knowledgeSyncActive
                                   ? (WorkspaceVM.knowledgeSyncStage || "Syncing…")
                                   : "Sync complete"
@@ -174,6 +178,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: Math.round(WorkspaceVM.knowledgeSyncProgress * 100) + "%"
                             color: WorkspaceVM.knowledgeSyncActive ? Theme.textMuted : Theme.success
                             font.family: Theme.fontMono
@@ -250,6 +255,7 @@ Rectangle {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 text: modelData.label || ""
                                 color: Theme.textPrimary
                                 font.family: Theme.fontSans
@@ -310,6 +316,7 @@ Rectangle {
                                 color: subBtn.active ? Theme.bgElevated : (subBtn.hovered ? Theme.bgHover : "transparent")
                             }
                             contentItem: Text {
+                                textFormat: Text.PlainText
                                 text: modelData.label
                                 color: subBtn.active ? Theme.textPrimary : Theme.textMuted
                                 font.family: Theme.fontSans
@@ -353,6 +360,7 @@ Rectangle {
                         onTextChanged: WorkspaceVM.scheduleKnowledgeSearch(text)
 
                         Text {
+                            textFormat: Text.PlainText
                             visible: knSearch.text.length === 0
                             text: "Search indexed docs..."
                             color: Theme.textMuted
@@ -410,6 +418,7 @@ Rectangle {
                                 }
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: isFolder ? (modelData.name || "") : ""
                                     color: Theme.textPrimary
                                     font.family: Theme.fontSans
@@ -427,6 +436,7 @@ Rectangle {
                                 }
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: isFolder
                                           ? ((modelData.docCount || 0) === 1
                                              ? "1 doc"
@@ -478,6 +488,7 @@ Rectangle {
                                     spacing: 2
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: !isFolder ? (modelData.displayPath || modelData.docPath || "") : ""
                                         color: Theme.textPrimary
                                         font.family: Theme.fontSans
@@ -486,6 +497,7 @@ Rectangle {
                                         Layout.fillWidth: true
                                     }
                                     Text {
+                                        textFormat: Text.PlainText
                                         readonly property string docFlag: !isFolder ? (modelData.flag || "ok") : "ok"
                                         readonly property int secCount: !isFolder ? (modelData.sectionCount || 0) : 0
                                         text: secCount + " sections · " + docFlag
@@ -517,6 +529,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: WorkspaceVM.knowledgeTreeRows.length === 0
                     anchors.centerIn: parent
                     width: parent.width - 24
@@ -553,6 +566,7 @@ Rectangle {
                         spacing: 3
 
                         Text {
+                            textFormat: Text.PlainText
                             text: model.heading
                             color: Theme.textPrimary
                             font.family: Theme.fontSans
@@ -562,6 +576,7 @@ Rectangle {
                             Layout.fillWidth: true
                         }
                         Text {
+                            textFormat: Text.PlainText
                             text: model.docPath + " · " + model.location
                             color: Theme.accent
                             font.family: Theme.fontMono
@@ -570,6 +585,7 @@ Rectangle {
                             Layout.fillWidth: true
                         }
                         Text {
+                            textFormat: Text.PlainText
                             text: model.snippet
                             color: Theme.textSecondary
                             font.family: Theme.fontSans
@@ -605,6 +621,7 @@ Rectangle {
                     spacing: 6
 
                     Text {
+                        textFormat: Text.PlainText
                         text: WorkspaceVM.citationTitle || "Select a citation or document"
                         color: Theme.textPrimary
                         font.family: Theme.fontSans
@@ -615,6 +632,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: WorkspaceVM.citationPath.length > 0
                         text: WorkspaceVM.citationPath + (WorkspaceVM.citationLocation ? (" · " + WorkspaceVM.citationLocation) : "")
                         color: Theme.accent
@@ -683,6 +701,7 @@ Rectangle {
                             clip: true
                             onTextChanged: WorkspaceVM.setMemoryQuery(text)
                             Text {
+                                textFormat: Text.PlainText
                                 visible: memSearch.text.length === 0
                                 text: "Filter memory..."
                                 color: Theme.textMuted
@@ -726,6 +745,7 @@ Rectangle {
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
+                                textFormat: Text.PlainText
                                 text: model.memKey
                                 color: Theme.textPrimary
                                 font.family: Theme.fontMono
@@ -742,6 +762,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: model.memValue
                             color: Theme.textSecondary
                             font.family: Theme.fontSans
@@ -779,6 +800,7 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         Text {
+                            textFormat: Text.PlainText
                             text: modelData.goal
                             color: Theme.textPrimary
                             font.family: Theme.fontSans
@@ -793,6 +815,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         text: "@" + modelData.role + " · #" + modelData.taskId
                         color: Theme.textMuted
                         font.family: Theme.fontMono
@@ -840,6 +863,7 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         Text {
+                            textFormat: Text.PlainText
                             text: modelData.title
                             color: Theme.textPrimary
                             font.family: Theme.fontSans
@@ -855,6 +879,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: modelData.details && modelData.details.length > 0
                         text: modelData.details
                         color: Theme.textSecondary
@@ -874,6 +899,7 @@ Rectangle {
                             onClicked: WorkspaceVM.approveRequest(modelData.requestId)
                             background: Rectangle { radius: Theme.radiusSm; color: Theme.accent }
                             contentItem: Text {
+                                textFormat: Text.PlainText
                                 text: parent.text; color: Theme.textOnAccent
                                 font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.weight: Font.DemiBold
                                 leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
@@ -884,6 +910,7 @@ Rectangle {
                             onClicked: WorkspaceVM.rejectRequest(modelData.requestId)
                             background: Rectangle { radius: Theme.radiusSm; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
                             contentItem: Text {
+                                textFormat: Text.PlainText
                                 text: parent.text; color: Theme.danger
                                 font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs
                                 leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
@@ -894,6 +921,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: parent.count === 0
                 anchors.centerIn: parent
                 text: "No pending diffs or approvals"
@@ -924,6 +952,7 @@ Rectangle {
 
                 // Active Model Switcher Section
                 Text {
+                    textFormat: Text.PlainText
                     visible: AppState.availableModels.length > 0
                     text: "Active Model"
                     color: Theme.textMuted
@@ -964,6 +993,7 @@ Rectangle {
                                 spacing: 6
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: modelData.name
                                     color: Theme.textPrimary
                                     font.family: Theme.fontSans
@@ -987,6 +1017,7 @@ Rectangle {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 text: modelData.architecture + " · " + modelData.contextLength + " tok"
                                       + (modelData.vision ? " · Vision" : "")
                                       + (modelData.thinking ? " · Thinking" : "")
@@ -998,6 +1029,7 @@ Rectangle {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 visible: modelData.fitLabel && modelData.fitLabel.length > 0
                                 text: modelData.fitLabel
                                 color: modelData.fitLevel === "warning" ? Theme.warning : Theme.textSecondary
@@ -1019,6 +1051,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: AppState.activeModelTuning && AppState.activeModelTuning.modelId
                     text: "Performance & MoE Tuning"
                     color: Theme.textMuted
@@ -1034,6 +1067,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     text: "Hardware & Runtime"
                     color: Theme.textMuted
                     font.family: Theme.fontSans
@@ -1056,6 +1090,7 @@ Rectangle {
                             anchors.leftMargin: 10
                             anchors.rightMargin: 10
                             Text {
+                                textFormat: Text.PlainText
                                 text: modelData.label
                                 color: Theme.textMuted
                                 font.family: Theme.fontSans
@@ -1063,6 +1098,7 @@ Rectangle {
                                 Layout.fillWidth: true
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: modelData.value
                                 color: Theme.textPrimary
                                 font.family: Theme.fontMono

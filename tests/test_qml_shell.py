@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import pairwise
 import os
 from pathlib import Path
+import re
 import time
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
+from PySide6.QtQml import QQmlExpression, qmlContext
 from PySide6.QtWidgets import QApplication
 
 from jarvis.config import Config
-from jarvis.qml_app import create_qml_shell
+from jarvis.qml_app import QML_DIR, create_qml_shell
 from jarvis.qml_bridge.app_state import format_relative_time
 from jarvis.qml_bridge.chat_vm import parse_structured_blocks
 from jarvis.qt_app import build_parser
@@ -71,6 +74,22 @@ def test_qml_engine_loads_zero_warnings(qml_session) -> None:
     assert qml_session.warnings == []
     assert qml_session.workspace_vm is not None
     assert qml_session.overlay_vm is not None
+
+
+def test_window_text_never_renders_as_html(qml_session) -> None:
+    """Titles, passages and source names come from files and web pages. HTML in them could load remote images."""
+    missing = [
+        f"{path.name}:{number}"
+        for path in QML_DIR.rglob("*.qml")
+        for number, (line, following) in enumerate(pairwise([*path.read_text(encoding="utf-8").splitlines(), ""]), 1)
+        if re.search(r"\bText \{", line) and "textFormat: Text.PlainText" not in line + following
+    ]
+    assert missing == []
+
+    header = qml_session.root_window.findChild(QObject, "headerBar")
+    plain_tooltip = QQmlExpression(
+        qmlContext(header), header, "ToolTip.toolTip.contentItem.textFormat === Text.PlainText")
+    assert plain_tooltip.evaluate()[0] is True, plain_tooltip.error().toString()
 
 
 def test_all_models_expose_valid_role_names() -> None:

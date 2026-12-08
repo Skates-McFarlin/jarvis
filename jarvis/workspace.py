@@ -2,14 +2,15 @@
 
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from itertools import dropwhile
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
 from .cancellation import check_turn
@@ -26,12 +27,18 @@ from .workspace_process import capture_process
 CHECKER = Path(__file__).with_name("workspace_check.py")
 CHECK_DESCRIPTION = "Jarvis Python source check (syntax and static imports of local modules)"
 WORKSPACE_TOOLS = tuple(name for name in TOOLS if name.startswith("workspace_"))
-ALLOWED_CHECK_COMMANDS = frozenset({
-    "python", "python3", "py", "pytest", "ruff", "mypy", "flake8", "black",
-    "node", "npm", "npx", "pnpm", "yarn", "tsc", "eslint", "vitest", "jest",
-    "cargo", "go", "dotnet", "make", "cmake",
-})
-_BLOCKED_INTERPRETER_FLAGS = frozenset({"-c", "-e", "--eval", "--print", "-p"})
+# Programs that can run after approval. A set limits the first argument, so commands that
+# run inline code or fetch a package stay manual.
+ALLOWED_CHECK_COMMANDS = {
+    "python": None, "python3": None, "py": None, "node": None,
+    "pytest": None, "ruff": None, "mypy": None, "flake8": None, "black": None,
+    "tsc": None, "eslint": None, "vitest": None, "jest": None, "make": None, "cmake": None,
+    "npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run"}, "npx": {"--no-install", "--no"},
+    "cargo": {"test", "check", "clippy", "build", "fmt"}, "go": {"test", "vet", "build"},
+    "dotnet": {"test", "build", "format"},
+}
+PYTHON_CHECK_MODULES = {"pytest", "unittest", "doctest", "ruff", "mypy", "flake8", "black", "compileall", "py_compile"}
+PYTHON_FLAGS = {"-B", "-E", "-I", "-s", "-u", "-v"}
 RESPONSE = {"type": "object", "properties": {
     "action": {"type": "string", "enum": list(WORKSPACE_TOOLS)},
     "arguments": {"type": "object", "additionalProperties": True},
@@ -57,22 +64,50 @@ def _validate_command(command):
         raise ToolError("invalid_check", "Project checks need 1–12 plain arguments per command.")
 
 
+def _installed_program(name):
+    """Find a program on PATH. shutil.which also looks in the current folder, which may hold project files."""
+    for folder in os.get_exec_path():
+        if os.path.isabs(folder):
+            for suffix in (".exe", ".cmd", ".bat"):
+                candidate = os.path.join(folder, name + suffix)
+                if os.path.isfile(candidate):
+                    return candidate
+    return None
+
+
+def _project_script(value):
+    path = PureWindowsPath(value)
+    return not value.startswith("-") and not path.anchor and ".." not in path.parts
+
+
 def _resolve_run_check(command):
     """Return resolved argv if command is allowlisted for approved execution, else None."""
-    exe = Path(command[0]).name.lower()
-    if exe.endswith(".exe") or exe.endswith(".cmd") or exe.endswith(".bat"):
-        exe = exe.rsplit(".", 1)[0]
-    if exe not in ALLOWED_CHECK_COMMANDS:
+    name, args = command[0].lower(), list(command[1:])
+    if name.endswith((".exe", ".cmd", ".bat")):
+        name = name[:-4]
+    # An exact name match also rejects any path to a program.
+    if name not in ALLOWED_CHECK_COMMANDS:
         return None
-    if exe in {"python", "python3", "py", "node"}:
-        if any(arg in _BLOCKED_INTERPRETER_FLAGS for arg in command[1:]):
+    first = ALLOWED_CHECK_COMMANDS[name]
+    if first is not None and (not args or args[0] not in first):
+        return None
+    if name in {"python", "python3", "py"}:
+        rest = args[1:] if name == "py" and args and re.fullmatch(r"-3(\.\d+)?", args[0]) else args
+        rest = list(dropwhile(PYTHON_FLAGS.__contains__, rest))
+        if not rest or not (rest[0] == "-m" and len(rest) > 1 and rest[1] in PYTHON_CHECK_MODULES
+                            or _project_script(rest[0])):
             return None
-    if exe in {"python", "python3"}:
-        return [sys.executable, *command[1:]]
-    if exe == "pytest" and shutil.which("pytest") is None:
-        return [sys.executable, "-m", "pytest", *command[1:]]
-    resolved = shutil.which(command[0])
-    return [resolved or command[0], *command[1:]]
+    if name == "node" and (not args or not (args[0] == "--test" or _project_script(args[0]))):
+        return None
+    if name in {"python", "python3"}:
+        return [sys.executable, *args]
+    program = _installed_program(name)
+    if program is None:
+        return [sys.executable, "-m", "pytest", *args] if name == "pytest" else None
+    # Windows runs .cmd and .bat files through cmd.exe, which would act on these characters.
+    if program.endswith((".cmd", ".bat")) and any(set(arg) & set('&|<>^%!"') for arg in args):
+        return None
+    return [program, *args]
 
 
 @dataclass(frozen=True)

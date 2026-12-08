@@ -44,6 +44,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 text: (card.permission && card.permission.title) ? card.permission.title : "Approval Required"
                 color: Theme.textPrimary
                 font.family: Theme.fontSans
@@ -60,6 +61,7 @@ Rectangle {
         }
 
         Text {
+            textFormat: Text.PlainText
             visible: Boolean(card.permission && card.permission.summary)
             text: card.permission && card.permission.summary ? card.permission.summary : ""
             color: Theme.textSecondary
@@ -103,6 +105,7 @@ Rectangle {
             border.color: Theme.borderSubtle
 
             Text {
+                textFormat: Text.PlainText
                 id: diffText
                 anchors.fill: parent
                 anchors.margins: 8
@@ -139,6 +142,7 @@ Rectangle {
                     color: parent.hovered ? Theme.accentHover : Theme.accent
                 }
                 contentItem: Text {
+                    textFormat: Text.PlainText
                     text: parent.text
                     color: Theme.textOnAccent
                     font.family: Theme.fontSans
@@ -161,6 +165,7 @@ Rectangle {
                     border.color: Theme.borderSubtle
                 }
                 contentItem: Text {
+                    textFormat: Text.PlainText
                     text: parent.text
                     color: Theme.danger
                     font.family: Theme.fontSans

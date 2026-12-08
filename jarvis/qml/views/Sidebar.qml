@@ -50,6 +50,7 @@ Rectangle {
                         color: Theme.textOnAccent
                     }
                     Text {
+                        textFormat: Text.PlainText
                         text: "New"
                         color: Theme.textOnAccent
                         font.family: Theme.fontSans
@@ -99,6 +100,7 @@ Rectangle {
                     onTextChanged: ChatVM.setHistoryQuery(text)
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: searchField.text.length === 0
                         text: "Search history..."
                         color: Theme.textMuted
@@ -157,6 +159,7 @@ Rectangle {
                     spacing: 2
 
                     Text {
+                        textFormat: Text.PlainText
                         text: model.title
                         color: Theme.textPrimary
                         font.family: Theme.fontSans
@@ -183,6 +186,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: model.subtitle
                             color: Theme.textMuted
                             font.family: Theme.fontSans
@@ -207,6 +211,7 @@ Rectangle {
 
             // Empty state
             Text {
+                textFormat: Text.PlainText
                 visible: historyList.count === 0
                 anchors.centerIn: parent
                 text: ChatVM.historyQuery.length > 0 ? "No matching conversations" : "No conversations yet"
@@ -227,6 +232,7 @@ Rectangle {
                 color: Theme.textMuted
             }
             Text {
+                textFormat: Text.PlainText
                 text: AppState.projectName
                 color: Theme.textMuted
                 font.family: Theme.fontSans
@@ -235,6 +241,7 @@ Rectangle {
                 Layout.fillWidth: true
             }
             Text {
+                textFormat: Text.PlainText
                 text: ChatVM.historyCount + " chats"
                 color: Theme.textMuted
                 font.family: Theme.fontMono

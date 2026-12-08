@@ -81,6 +81,7 @@ Item {
                     Keys.onReturnPressed: OverlayVM.executePaletteIndex(OverlayVM.paletteSelectedIndex)
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: queryInput.text.length === 0
                         text: "Type a command, @role, model, or conversation…"
                         color: Theme.textMuted
@@ -144,6 +145,7 @@ Item {
                             Layout.fillWidth: true
                             spacing: 1
                             Text {
+                                textFormat: Text.PlainText
                                 text: model.title
                                 color: Theme.textPrimary
                                 font.family: Theme.fontSans
@@ -153,6 +155,7 @@ Item {
                                 Layout.fillWidth: true
                             }
                             Text {
+                                textFormat: Text.PlainText
                                 text: model.subtitle
                                 color: Theme.textMuted
                                 font.family: Theme.fontSans
@@ -169,6 +172,7 @@ Item {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             visible: model.shortcut && model.shortcut.length > 0
                             text: model.shortcut
                             color: Theme.textMuted
