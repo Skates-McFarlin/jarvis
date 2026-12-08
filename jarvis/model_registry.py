@@ -35,14 +35,17 @@ _KV_TYPE_MULTIPLIER: dict[str, float] = {
 }
 
 # Built-in model IDs in preferred display order.
-MODEL_ID_QWEN_35B_MOE = "qwen-3.5-35b-a3b"
+MODEL_ID_MINICPM_15B_MOE = "minicpm5-15b-a2.5b"
 MODEL_ID_QWEN_9B = "qwen-3.5-9b"
 MODEL_ID_ORNITH_9B = "ornith-1.0-9b"
 MODEL_ID_GEMMA_E4B = "gemma-4-e4b"
 MODEL_ID_LFM_8B_MOE = "lfm2.5-8b-a1b"
 MODEL_ID_GEMMA_26B_MOE = "gemma-4-26b-a4b"
 
-DEFAULT_MODEL_ID = MODEL_ID_QWEN_35B_MOE
+DEFAULT_MODEL_ID = MODEL_ID_MINICPM_15B_MOE
+
+# Former built-in models, removed from saved registries on load.
+RETIRED_MODEL_IDS = ("qwen-3.5-35b-a3b",)
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,8 @@ class SamplingDefaults:
     thinking_temperature: float = 1.0
     thinking_top_p: float = 0.95
     thinking_top_k: int = 20
-    thinking_max_tokens: int = 1024
+    thinking_max_tokens: int = 4096
+    min_p: float | None = None  # None keeps the llama-server default.
     chat_template: str | None = None
     reasoning_format: str | None = "deepseek"
     enable_thinking_kwarg: str | None = "enable_thinking"
@@ -98,7 +102,8 @@ class SamplingDefaults:
             thinking_temperature=float(raw.get("thinking_temperature", 1.0)),
             thinking_top_p=float(raw.get("thinking_top_p", 0.95)),
             thinking_top_k=int(raw.get("thinking_top_k", 20)),
-            thinking_max_tokens=int(raw.get("thinking_max_tokens", 1024)),
+            thinking_max_tokens=int(raw.get("thinking_max_tokens", 4096)),
+            min_p=float(raw["min_p"]) if raw.get("min_p") is not None else None,
             chat_template=str(raw["chat_template"]) if raw.get("chat_template") else None,
             reasoning_format=str(raw["reasoning_format"]) if raw.get("reasoning_format") else None,
             enable_thinking_kwarg=(
@@ -272,15 +277,19 @@ class ModelProfile:
         ]
 
         if not tuning.use_mmap:
-            cmd.append("--no-mmap")
+            # Replaces --no-mmap, which the pinned llama.cpp build no longer accepts.
+            cmd.extend(("--load-mode", "none"))
 
         if tuning.gpu_layers > 0 and backend == "cuda":
             cmd.extend(("--device", "CUDA0"))
 
+        if self.sampling.min_p is not None:
+            cmd.extend(("--min-p", str(self.sampling.min_p)))
+
         if self.sampling.chat_template:
             cmd.extend(("--chat-template", self.sampling.chat_template))
 
-        if self.capabilities.thinking_mode and tuning.thinking_enabled and self.sampling.reasoning_format:
+        if self.capabilities.thinking_mode and self.sampling.reasoning_format:
             cmd.extend(("--reasoning-format", self.sampling.reasoning_format))
 
         # MoE expert placement controls (only emitted for MoE architectures).
@@ -737,7 +746,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
             thinking_temperature=1.0,
             thinking_top_p=0.95,
             thinking_top_k=20,
-            thinking_max_tokens=1024,
+            thinking_max_tokens=4096,
             chat_template=None,
             reasoning_format="deepseek",
             enable_thinking_kwarg="enable_thinking",
@@ -1061,22 +1070,27 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         download_mmproj_file="mmproj-F16.gguf",
     )
 
-    # 0. Qwen 3.5 35B-A3B MoE (default: 35B total / 3B active, hybrid GPU/CPU MoE)
-    qwen35_moe_weights = 12954
-    qwen35_moe_layers = 40
+    # 0. MiniCPM5-15B-A2.5B MoE (default: 15B total / 2.5B active, hybrid GPU/CPU MoE)
+    # Requires llama.cpp b12847 or later.
+    minicpm_weights = 8694
+    minicpm_layers = 28
+    minicpm_moe_layers = 27  # The first layer is dense.
+    minicpm_ngl, minicpm_ncmoe, minicpm_cpu_all, minicpm_ctx = 99, 0, False, 24576
     if not has_gpu:
-        qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all, qwen35_ctx = 0, 0, False, 8192
-    elif vram_budget >= qwen35_moe_weights + 1500:
-        qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all, qwen35_ctx = 99, 0, False, 32768
+        minicpm_ngl, minicpm_ctx = 0, 8192
+    elif vram_budget >= minicpm_weights + 1500:
+        minicpm_ctx = 32768
+    elif hardware.total_vram_mib >= 8000:
+        # Measured on 8 GB VRAM + 16 GB RAM with 24K F16 KV and mmap off:
+        # about 5.8 GB VRAM, 4.6 GB RAM and 37 tok/s.
+        minicpm_ncmoe = 14
     else:
-        # Benchmarked sweet spot on 8 GB VRAM + 16 GB RAM:
-        # 10 MoE layers + all attention/shared + 24K F16 KV on GPU (~7.42 GiB VRAM, ~23.6 tok/s)
-        qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all, qwen35_ctx = 99, 30, False, 24576
+        minicpm_cpu_all = True
 
-    qwen_35b_moe = ModelProfile(
-        id=MODEL_ID_QWEN_35B_MOE,
-        name="Qwen 3.5 35B-A3B (MoE)",
-        gguf_path="Qwen3.5-35B-A3B/Qwen3.5-35B-A3B-UD-IQ3_S.gguf",
+    minicpm_15b_moe = ModelProfile(
+        id=MODEL_ID_MINICPM_15B_MOE,
+        name="MiniCPM5 15B-A2.5B (MoE)",
+        gguf_path="MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
         mmproj_path=None,
         architecture="moe",
         capabilities=ModelCapabilities(vision=False, audio=False, tool_calling=True, thinking_mode=True),
@@ -1088,50 +1102,52 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
             max_tokens=512,
             thinking_temperature=1.0,
             thinking_top_p=0.95,
-            thinking_top_k=20,
-            thinking_max_tokens=1024,
+            thinking_top_k=40,
+            thinking_max_tokens=4096,
+            min_p=0.0,
             chat_template=None,
             reasoning_format="deepseek",
             enable_thinking_kwarg="enable_thinking",
         ),
         tuning=ModelTuningConfig(
-            gpu_layers=qwen35_ngl,
-            moe_cpu_offload_all=qwen35_cpu_all,
-            moe_cpu_offload_layers=qwen35_ncmoe,
+            gpu_layers=minicpm_ngl,
+            moe_cpu_offload_all=minicpm_cpu_all,
+            moe_cpu_offload_layers=minicpm_ncmoe,
             moe_override_mode="flag",
             mmproj_placement="disabled",
-            context_length=qwen35_ctx,
+            context_length=minicpm_ctx,
             kv_cache_k="f16",
             kv_cache_v="f16",
             flash_attn=fa_default,
             batch_size=512,
             ubatch_size=256,
             cpu_threads=threads,
-            use_mmap=True,
+            # Mapping the file kept GPU-resident weights in RAM too.
+            use_mmap=False,
             thinking_enabled=False,
         ),
-        total_params_b=35.0,
-        active_params_b=3.0,
-        total_layers=qwen35_moe_layers,
-        moe_layers=qwen35_moe_layers,
-        estimated_weights_mib=qwen35_moe_weights,
+        total_params_b=15.0,
+        active_params_b=2.5,
+        total_layers=minicpm_layers,
+        moe_layers=minicpm_moe_layers,
+        estimated_weights_mib=minicpm_weights,
         estimated_mmproj_mib=0,
-        kv_bytes_per_token_f16=10240,
-        shared_weight_fraction=0.14,
-        description="Default 35B MoE (3B active) tuned for 8 GB VRAM + 16 GB RAM: 24K F16 KV context and --n-cpu-moe 30 (~23.6 tok/s).",
-        download_repo="unsloth/Qwen3.5-35B-A3B-GGUF",
-        download_gguf_file="Qwen3.5-35B-A3B-UD-IQ3_S.gguf",
+        kv_bytes_per_token_f16=28672,
+        shared_weight_fraction=0.10,
+        description="Default text-only 15B MoE (2.5B active) that shares the work between an 8 GB graphics card and system RAM.",
+        download_repo="openbmb/MiniCPM5-15B-A2.5B-GGUF",
+        download_gguf_file="MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
         download_mmproj_file=None,
     )
 
-    return (qwen_35b_moe, qwen, ornith, gemma_e4b, lfm_moe, gemma_26b)
+    return (minicpm_15b_moe, qwen, ornith, gemma_e4b, lfm_moe, gemma_26b)
 
 
 # ----------------------------------------------------------------------
 # Local GGUF model & llama-server discovery (JarvisModels + Jan)
 # ----------------------------------------------------------------------
 _DISCOVERY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (MODEL_ID_QWEN_35B_MOE, ("qwen3.5-35b-a3b", "qwen3_5-35b-a3b", "qwen-3.5-35b-a3b", "35b-a3b")),
+    (MODEL_ID_MINICPM_15B_MOE, ("minicpm5-15b-a2.5b", "minicpm5-15b-a2_5b")),
     (MODEL_ID_QWEN_9B, ("qwen3.5-9b", "qwen3_5-9b", "qwen3.5_9b", "qwen-3.5-9b")),
     (MODEL_ID_ORNITH_9B, ("ornith-1.0-9b", "ornith-9b", "ornith_9b", "ornith")),
     (MODEL_ID_GEMMA_E4B, ("gemma-4-e4b", "gemma_4_e4b", "gemma4-e4b")),
@@ -1394,7 +1410,7 @@ class ModelRegistry:
     def list_profiles(self) -> tuple[ModelProfile, ...]:
         with self._lock:
             order = [
-                MODEL_ID_QWEN_35B_MOE,
+                MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
                 MODEL_ID_GEMMA_E4B,
@@ -1594,9 +1610,15 @@ class ModelRegistry:
             except (OSError, ValueError):
                 pass
 
+        seeded_any = False
+        for retired_id in RETIRED_MODEL_IDS:
+            if loaded_profiles.pop(retired_id, None) is not None:
+                seeded_any = True
+                if self._state is not None and hasattr(self._state, "delete_model_profile"):
+                    self._state.delete_model_profile(retired_id)
+
         self._profiles.update(loaded_profiles)
 
-        seeded_any = False
         if seed_defaults:
             for default_profile in build_default_model_profiles(self._hardware):
                 if default_profile.id not in self._profiles:

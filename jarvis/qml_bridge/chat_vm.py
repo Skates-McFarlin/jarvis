@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import sqlite3
 from typing import Any
 
 from PySide6.QtCore import Property, QModelIndex, QObject, QPersistentModelIndex, Qt, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..config import JarvisError
 from ..context_budget import estimate_tokens
 from ..ui.history_model import HistoryFilterProxyModel, HistoryListModel
 from ..ui.markdown_stream import parse_markdown
@@ -320,6 +322,7 @@ class ChatVM(QObject):
     editMessageRequested = Signal(str)  # text to populate in composer
     regenerateRequested = Signal(int)  # task_id
     scrollToBottomRequested = Signal()
+    conversationDeleted = Signal(int)  # task_id
 
     def __init__(
         self,
@@ -447,6 +450,34 @@ class ChatVM(QObject):
         self.activeTitleChanged.emit()
         self.messageCountChanged.emit()
         self._recompute_context_budget()
+
+    @Slot(int, result=bool)
+    def deleteConversation(self, task_id: int) -> bool:
+        if task_id < 0 or self._context is None or self._context.state is None:
+            return False
+        # Run handles carry no task, and a finishing turn writes to its conversation.
+        voice_busy = getattr(self._context.voice, "active", None) is not None
+        if voice_busy or any(run.kind != "knowledge_sync" for run in self._context.adapter.active_runs()):
+            self._show_banner("Wait for the current reply to finish, or stop it, before deleting a chat.", "warning")
+            return False
+        try:
+            self._context.state.delete_task(int(task_id))
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+            return False
+        except sqlite3.Error:
+            self._show_banner("The chat could not be deleted. Try again.", "danger")
+            return False
+        if self._active_task_id == int(task_id):
+            self.startNewConversation()
+        self.refreshHistory()
+        self.conversationDeleted.emit(int(task_id))
+        self._show_banner("Chat deleted", "info")
+        return True
+
+    def _show_banner(self, text: str, tone: str) -> None:
+        if self._app_state is not None:
+            self._app_state.showBanner(text, tone)
 
     def ensure_active_task(self, prompt: str, role: str = "admin") -> int | None:
         if self._active_task_id is not None:
@@ -631,7 +662,15 @@ class ChatVM(QObject):
         final_text = getattr(event, "text", None) or getattr(event, "final_text", None)
         if turn_id:
             self._transcript_model.finish_streaming(turn_id, final_text=final_text, status="")
-        self._recompute_context_budget()
+        result = getattr(event, "result", None)
+        usage = getattr(result, "usage", None) if result is not None else None
+        has_usage = isinstance(usage, dict) and bool(
+            usage.get("total_tokens")
+            or usage.get("prompt_tokens")
+            or usage.get("prompt_eval_count")
+        )
+        if not has_usage:
+            self._recompute_context_budget()
         self.refreshHistory()
 
     @Slot(object)

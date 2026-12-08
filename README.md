@@ -48,7 +48,7 @@ To use Ollama instead of step 3, run `ollama pull qwen3.5:9b` and set `backend =
 | Gemma 4 E4B | 5.0 GB | Smaller graphics cards |
 | LFM2.5 8B-A1B | 5.2 GB | Text-only use |
 | Qwen 3.5 9B | 5.7 GB | A solid start with 8 GB of video memory |
-| Qwen 3.5 35B-A3B | 13.6 GB | The default. Shares the work between the graphics card and 16 GB of RAM |
+| MiniCPM5 15B-A2.5B | 9.1 GB | The default. Text only. Shares the work between an 8 GB graphics card and RAM |
 | Gemma 4 26B-A4B | 16.9 GB | Larger cards, or PCs with plenty of RAM |
 
 Models with image support also download a vision file of about 1 GB. The model picker shows each size and what is already downloaded.
@@ -63,6 +63,8 @@ Type a message and press **Enter**. **Shift+Enter** starts a new line.
 | Ctrl+N | New conversation |
 | Ctrl+Shift+F9 | Push to talk |
 | Ctrl+Alt+Shift+S | Capture the screen |
+
+To delete a chat, point to it in the history list and click the bin icon. Deleted chats cannot be restored.
 
 **Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Diffs and Diagnostics.
 

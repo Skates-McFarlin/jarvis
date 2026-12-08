@@ -51,6 +51,7 @@ ICON_PATHS: dict[str, str] = {
     "diagnostics": '<path d="M2.2 8.5H4.8L6.4 4.2L9.2 11.8L10.8 8.5H13.8"/>',
     "stop": '<rect x="4" y="4" width="8" height="8" rx="1.2"/>',
     "copy": '<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.2"/><path d="M10.5 5.5V3.8C10.5 3.1 9.9 2.5 9.2 2.5H3.8C3.1 2.5 2.5 3.1 2.5 3.8V9.2C2.5 9.9 3.1 10.5 3.8 10.5H5.5"/>',
+    "trash": '<path d="M2.8 4.4H13.2"/><path d="M6 4.4V2.8H10V4.4"/><path d="M4.2 4.4L4.8 13.2H11.2L11.8 4.4"/><path d="M6.8 7V10.8"/><path d="M9.2 7V10.8"/>',
     "chevron_left": '<path d="M10 3.5L5.5 8L10 12.5"/>',
     "chevron_up": '<path d="M3.5 10L8 5.5L12.5 10"/>',
     "edit": '<path d="M11.2 2.6L13.4 4.8L5.4 12.8L2.6 13.4L3.2 10.6L11.2 2.6Z"/>',

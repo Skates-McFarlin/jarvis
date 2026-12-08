@@ -4,7 +4,7 @@ fixtures_dir = "fixtures"
 backend = "llama"
 project = "jarvis"
 context = 24576
-timeout_seconds = 90
+timeout_seconds = 180
 max_history_pairs = 8
 max_prompt_bytes = 21700
 
@@ -48,22 +48,23 @@ top_p = 0.8
 top_k = 20
 
 [modes.thinking]
-max_tokens = 1024
+max_tokens = 4096
 temperature = 1.0
 top_p = 0.95
 top_k = 20
 
 [hardware]
-runtime_release = "b9967"
+runtime_release = "b12977"
 runtime_commit = "1579b02545274244eb159d204218d8dfab37baf0"
 gpu_layers = 99
-n_cpu_moe = 30
+n_cpu_moe = 14
 parallel = 1
-use_mmap = true
+use_mmap = false
 cache_type_k = "f16"
 cache_type_v = "f16"
-[hardware.UD_IQ3_S]
-file = "Qwen3.5-35B-A3B/Qwen3.5-35B-A3B-UD-IQ3_S.gguf"
+[hardware.MiniCPM5_Q4_K_M]
+file = "MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"
 
 [system_one]
 enabled = true

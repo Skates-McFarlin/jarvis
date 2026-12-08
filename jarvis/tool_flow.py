@@ -28,7 +28,7 @@ from .runtime import Llama
 from .system_one import narrow_tools, screen_private_query
 from .tool_io import (clipboard_read, clipboard_write, publish_draft,
                       read_file, relative_parts, utf8_bytes)
-from .tool_schema import (TOOLS, ToolError, envelope_schema, intent_schema,
+from .tool_schema import (TOOLS, ToolError, envelope_catalog, envelope_schema, intent_schema,
                           native_definitions, parse_envelope, validate_arguments)
 from .web_route import public_queries
 from .web_search import WebSearch
@@ -243,7 +243,10 @@ class ToolFlow:
         contract = (
             "Use one supplied function only when the current user requests it. Otherwise return a short clarification."
             if attempt.channel == "native" else
-            "Return one JSON object with action and arguments. Use action none and empty arguments if uncertain."
+            # The response grammar constrains the output but is not shown to the model, so list the actions here.
+            "Return one JSON object with action and arguments. Use an available action when the user requests it. "
+            "Use action none and empty arguments if uncertain.\n\nAvailable actions:\n"
+            + envelope_catalog(candidate_names)
         )
         messages = [
             {"role": "system", "content": "You are Jarvis's tool proposal step. Propose at most one action. "

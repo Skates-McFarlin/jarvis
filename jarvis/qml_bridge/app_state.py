@@ -378,6 +378,20 @@ class AppState(QObject):
             return
         self._is_streaming = False
         self._set_runtime_status("ready", "Ready", "")
+        result = getattr(event, "result", None)
+        usage = getattr(result, "usage", None) if result is not None else None
+        if isinstance(usage, dict) and usage:
+            prompt_tok = int(usage.get("prompt_tokens") or usage.get("prompt_eval_count") or 0)
+            completion_tok = int(usage.get("completion_tokens") or usage.get("eval_count") or 0)
+            total_tok = int(usage.get("total_tokens") or (prompt_tok + completion_tok))
+            if total_tok > 0:
+                self._context_used_tokens = total_tok
+                if completion_tok > 0:
+                    self._context_breakdown["history"] = max(
+                        self._context_breakdown.get("history", 0),
+                        completion_tok,
+                    )
+                self.contextBudgetChanged.emit()
         self._drain_pending_model_switch()
         self._refresh_hardware_telemetry()
 

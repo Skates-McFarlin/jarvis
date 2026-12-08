@@ -34,6 +34,7 @@ from jarvis.screen_capture import Rect
 from jarvis.screen_review import VisionModel
 from jarvis.state import State
 from jarvis.tool_flow import Receipt, ToolFlow
+from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
 from jarvis.ui.shell import JarvisShellWindow, ShellContext
 from jarvis.ui.theme import ThemeManager
@@ -437,6 +438,20 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertTrue(truncated)
         self.assertIn("D1", ev)
         self.assertEqual(ev["D1"]["path"], "policy.md")
+
+    def test_envelope_proposal_tells_the_model_which_actions_exist(self) -> None:
+        from types import SimpleNamespace
+
+        runtime = RecordingRuntime('{"action":"none","arguments":{}}')
+        flow = ToolFlow(self.config, self.state, runtime)
+        attempt = flow.attempt(self.state.create("admin", "Read notes"), "envelope")
+        route = SimpleNamespace(decision="model", names=("file_read",), target="notes.md")
+        with self.assertRaises(ToolError):
+            flow.propose_and_execute(attempt, "Read notes.md", route)
+        system = runtime.calls[-1]["messages"][0]["content"]
+        self.assertIn('"action":"file_read"', system)
+        self.assertIn('"path"', system)
+        self.assertNotIn("draft_create", system)
 
     def test_tool_flow_answer_overflow_truncates_deterministically_within_budget(self) -> None:
         task_id = self.state.create("admin", "Inspect large source file")

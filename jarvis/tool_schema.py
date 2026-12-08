@@ -191,6 +191,14 @@ def native_definitions(names):
     }} for name in names]
 
 
+def envelope_catalog(names):
+    """Describe the available envelope actions for the model, one JSON object per line."""
+    return "\n".join(json.dumps({
+        "action": name, "description": TOOLS[name].description,
+        "arguments": TOOLS[name].schema.model_json_schema(),
+    }, separators=(",", ":")) for name in names)
+
+
 def envelope_schema(names):
     # Keep the server grammar portable across the local adapters. The discriminated Pydantic
     # model is the authority on complete output, including the argument/action pairing.

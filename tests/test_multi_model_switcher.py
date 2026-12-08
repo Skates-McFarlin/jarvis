@@ -37,7 +37,7 @@ from jarvis.model_registry import (
     MODEL_ID_GEMMA_E4B,
     MODEL_ID_LFM_8B_MOE,
     MODEL_ID_ORNITH_9B,
-    MODEL_ID_QWEN_35B_MOE,
+    MODEL_ID_MINICPM_15B_MOE,
     MODEL_ID_QWEN_9B,
     ModelRegistry,
     ModelTuningConfig,
@@ -133,7 +133,7 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         self.assertEqual(
             set(p8.keys()),
             {
-                MODEL_ID_QWEN_35B_MOE,
+                MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
                 MODEL_ID_GEMMA_E4B,
@@ -141,11 +141,11 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
                 MODEL_ID_GEMMA_26B_MOE,
             },
         )
-        # Qwen 3.5 35B-A3B MoE: default 24K F16 KV + --n-cpu-moe 30
-        self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].architecture, "moe")
-        self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].tuning.gpu_layers, 99)
-        self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].tuning.moe_cpu_offload_layers, 30)
-        self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].tuning.context_length, 24576)
+        # MiniCPM5 15B-A2.5B MoE: default 24K F16 KV + --n-cpu-moe 14
+        self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].architecture, "moe")
+        self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.gpu_layers, 99)
+        self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.moe_cpu_offload_layers, 14)
+        self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.context_length, 24576)
         # Qwen 3.5 9B: dense daily driver, 100% VRAM
         self.assertEqual(p8[MODEL_ID_QWEN_9B].architecture, "dense")
         self.assertEqual(p8[MODEL_ID_QWEN_9B].tuning.gpu_layers, 99)
@@ -178,12 +178,28 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
             self.assertEqual(prof.tuning.gpu_layers, 0)
             self.assertEqual(prof.tuning.flash_attn, "off")
 
+    def test_retired_model_is_removed_from_saved_registry(self):
+        hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
+        retired = "qwen-3.5-35b-a3b"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = State(Path(tmp) / "jarvis.sqlite3", "test")
+            old = replace(build_default_model_profiles(hw)[0], id=retired, name="Retired")
+            state.save_model_profile(retired, old.to_dict())
+            state.save_model_registry_meta({"active_model_id": retired, "last_known_good_model_id": retired})
+            registry = ModelRegistry(state=state, hardware=hw, auto_discover_local=False)
+            self.assertIsNone(registry.get(retired))
+            self.assertEqual(registry.active_model_id, DEFAULT_MODEL_ID)
+            self.assertEqual(registry.last_known_good_model_id, DEFAULT_MODEL_ID)
+            self.assertNotIn(retired, state.load_model_profiles())
+            self.assertEqual(state.load_model_registry_meta()["active_model_id"], DEFAULT_MODEL_ID)
+            self.assertEqual(registry.active_profile.sampling.min_p, 0.0)
+
     def test_backend_flag_generation_dense_vs_moe_and_mmproj_placement(self):
         hw_8g = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
         profiles = {p.id: p for p in build_default_model_profiles(hw_8g)}
         server = Path("llama-server")
 
-        # 1. Dense model with GPU mmproj, --no-mmap, and thinking enabled
+        # 1. Dense model with GPU mmproj, mmap off, and thinking enabled
         qwen_tuned = replace(
             profiles[MODEL_ID_QWEN_9B],
             tuning=replace(
@@ -207,7 +223,11 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         self.assertNotIn("--no-mmproj-offload", cmd_dense)
         self.assertNotIn("--cpu-moe", cmd_dense)
         self.assertNotIn("--n-cpu-moe", cmd_dense)
-        self.assertIn("--no-mmap", cmd_dense)
+        self.assertEqual(cmd_dense[cmd_dense.index("--load-mode") + 1], "none")
+        self.assertNotIn("--no-mmap", cmd_dense)
+        self.assertNotIn("--min-p", cmd_dense)
+        cmd_minicpm = profiles[MODEL_ID_MINICPM_15B_MOE].llama_server_args(server)
+        self.assertEqual(cmd_minicpm[cmd_minicpm.index("--min-p") + 1], "0.0")
         self.assertIn("--reasoning-format", cmd_dense)
         self.assertEqual(cmd_dense[cmd_dense.index("--batch-size") + 1], "1024")
         self.assertEqual(cmd_dense[cmd_dense.index("--ubatch-size") + 1], "256")
@@ -528,7 +548,7 @@ class MultiModelUiIntegrationTests(unittest.TestCase):
         self.assertEqual(
             set(model_items.keys()),
             {
-                MODEL_ID_QWEN_35B_MOE,
+                MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
                 MODEL_ID_GEMMA_E4B,

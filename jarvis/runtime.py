@@ -80,6 +80,7 @@ class Result:
     elapsed_ms: float = 0
     chunks: int = 0
     reasoning_chunks: int = 0
+    reasoning_text: str = ""
     finish_reason: str | None = None
     usage: dict = field(default_factory=dict)
     canceled: bool = False
@@ -236,6 +237,7 @@ class Runtime:
         worker.start()
         result = Result()
         chunks = []
+        reasoning_chunks = []
         proposal_size = 0
         deadline = started + self.timeout
         try:
@@ -300,6 +302,7 @@ class Runtime:
                             on_text(data)
                     else:
                         result.reasoning_chunks += 1
+                        reasoning_chunks.append(data)
                     if cancel_after_first:
                         raise KeyboardInterrupt
         except KeyboardInterrupt:
@@ -312,6 +315,7 @@ class Runtime:
             if result.canceled and not worker.is_alive():
                 result.cancel_close_ms = round((time.perf_counter() - closing) * 1000, 2)
         result.text = "".join(chunks)
+        result.reasoning_text = "".join(reasoning_chunks)
         return result
 
 
@@ -346,8 +350,7 @@ class Llama(Runtime):
             **({"seed": mode.seed} if mode.seed is not None else {}),
         }
         if profile is not None:
-            caps = profile.effective_capabilities()
-            thinking_on = bool(caps.thinking_mode or (profile.capabilities.thinking_mode and mode_name == "thinking"))
+            thinking_on = bool(profile.capabilities.thinking_mode and mode_name == "thinking")
             kwarg_name = profile.sampling.enable_thinking_kwarg
             if kwarg_name:
                 body["chat_template_kwargs"] = {kwarg_name: thinking_on}

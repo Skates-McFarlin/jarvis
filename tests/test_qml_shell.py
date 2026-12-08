@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -90,6 +91,68 @@ def test_window_text_never_renders_as_html(qml_session) -> None:
     plain_tooltip = QQmlExpression(
         qmlContext(header), header, "ToolTip.toolTip.contentItem.textFormat === Text.PlainText")
     assert plain_tooltip.evaluate()[0] is True, plain_tooltip.error().toString()
+
+
+def test_delete_conversation_from_sidebar(qml_session, qapp) -> None:
+    chat = qml_session.chat_vm
+    state = qml_session.context.state
+    keep, gone = state.create("admin", "Keep me"), state.create("admin", "Remove me")
+    for task_id in (keep, gone):
+        with state.transaction("BEGIN IMMEDIATE") as db:
+            first = db.execute("INSERT INTO turns(task_id, generation, user_text, final_text) VALUES (?,1,'q','a')",
+                               (task_id,)).lastrowid
+            second = db.execute("INSERT INTO turns(task_id, generation, user_text, final_text) VALUES (?,1,'q','a')",
+                                (task_id,)).lastrowid
+            db.execute("INSERT INTO desktop_references(turn_id, links) VALUES (?, '[]')", (first,))
+            for turn, parent in ((first, None), (second, first)):
+                db.execute("INSERT INTO turn_branches(turn_id, task_id, parent_turn_id, branch_group) VALUES (?,?,?,'g')",
+                           (turn, task_id, parent))
+            db.execute("INSERT INTO tool_writes(task_id, intent, fingerprint) VALUES (?, 'i', 'f')", (task_id,))
+        state.log_error("code", "message", task_id=task_id)
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        db.execute("UPDATE tasks SET source_id=? WHERE id=?", (gone, keep))
+    chat.refreshHistory()
+    chat.openConversation(gone)
+    qml_session.workspace_vm.refreshTasks()
+
+    sidebar = qml_session.root_window.findChild(QObject, "dockedSidebar")
+    call = QQmlExpression(qmlContext(sidebar), sidebar, f"confirmDelete({gone}, 'Remove me')")
+    call.evaluate()
+    assert not call.hasError(), call.error().toString()
+    qapp.processEvents()
+    popup = sidebar.findChild(QObject, "deleteChatPopup")
+    assert popup.property("visible") is True
+    assert len(state.list_tasks()) == 2  # Nothing is deleted before confirmation.
+    content = popup.property("contentItem")  # Keep the wrapper alive while its child is used.
+    button = content.findChild(QObject, "confirmDeleteChatButton")
+    click = QQmlExpression(qmlContext(button), button, "clicked()")
+    click.evaluate()
+    assert not click.hasError(), click.error().toString()
+
+    assert [row["id"] for row in state.list_tasks()] == [keep]
+    assert state.status(keep)["source_id"] is None
+    assert len(state.history(keep)) == 2
+    assert chat.activeTaskId == -1 and chat.messageCount == 0 and chat.historyCount == 1
+    assert [row["taskId"] for row in qml_session.workspace_vm.tasks] == [keep]
+    with state.transaction("BEGIN") as db:
+        for table in ("turns", "turn_branches", "tool_writes", "error_events"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE task_id=?", (gone,)).fetchone()[0] == 0
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert qml_session.warnings == []
+
+
+def test_delete_conversation_is_refused_when_unsafe(qml_session, monkeypatch) -> None:
+    chat, state = qml_session.chat_vm, qml_session.context.state
+    task_id = state.create("admin", "Busy")
+    run = SimpleNamespace(kind="turn")
+    monkeypatch.setattr(qml_session.context.adapter, "active_runs", lambda: (run,))
+    assert chat.deleteConversation(task_id) is False
+    run.kind = "knowledge_sync"
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        db.execute("INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source) "
+                   "VALUES (?,'a.b','v','objective',?,1,'s')", (state.project, task_id))
+    assert chat.deleteConversation(task_id) is False
+    assert [row["id"] for row in state.list_tasks()] == [task_id]
 
 
 def test_all_models_expose_valid_role_names() -> None:

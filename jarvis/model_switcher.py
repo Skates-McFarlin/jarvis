@@ -5,6 +5,7 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,6 +85,7 @@ class SubprocessLlamaLifecycle:
         self.startup_timeout_s = float(startup_timeout_s)
         self.shutdown_timeout_s = float(shutdown_timeout_s)
         self._process: subprocess.Popen | None = None
+        self._recent_output: deque[str] = deque(maxlen=120)
         self.last_command: list[str] = []
 
     def unload_current(self, profile: ModelProfile | None) -> None:
@@ -134,16 +136,36 @@ class SubprocessLlamaLifecycle:
             creationflags=NO_WINDOW,
         )
         self._process = proc
+        recent_output: deque[str] = deque(maxlen=120)
+        self._recent_output = recent_output
+
+        def _drain_stdout() -> None:
+            stream = proc.stdout
+            if stream is None:
+                return
+            try:
+                for raw_line in stream:
+                    recent_output.append(raw_line.decode("utf-8", errors="replace").rstrip("\r\n"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        drain_thread = threading.Thread(
+            target=_drain_stdout,
+            name="jarvis-llama-stdout-drain",
+            daemon=True,
+        )
+        drain_thread.start()
         if self.health_check is not None:
             deadline = time.monotonic() + self.startup_timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    out = ""
-                    if proc.stdout is not None:
-                        try:
-                            out = proc.stdout.read().decode("utf-8", errors="replace")[-1000:]
-                        except OSError:
-                            out = ""
+                    drain_thread.join(timeout=0.5)
+                    out = "\n".join(recent_output)[-1000:]
                     raise JarvisError(f"llama-server exited during model load (code {proc.returncode}): {out}")
                 if self.health_check():
                     return

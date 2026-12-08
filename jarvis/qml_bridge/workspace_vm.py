@@ -108,6 +108,7 @@ class WorkspaceVM(QObject):
 
         if self._chat_vm is not None:
             self._chat_vm.citationOpened.connect(self.inspectCitation)
+            self._chat_vm.conversationDeleted.connect(lambda _task_id: self.refreshTasks())
 
         if self._app_state is not None:
             self._app_state.telemetryChanged.connect(self.refreshDiagnostics)

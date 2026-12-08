@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -26,7 +27,8 @@ class ToolCLITests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.config = fixture_config(self.root, f"http://127.0.0.1:{self.server.server_port}")
-        cfg = self.config.read_text(encoding="utf-8").replace("timeout_seconds = 90", "timeout_seconds = 1.25")
+        cfg = re.sub(r"(?m)^timeout_seconds = [0-9]+$", "timeout_seconds = 1.25",
+                     self.config.read_text(encoding="utf-8"), count=1)
         cfg = cfg.replace('source_root = "fixtures/tool-inputs"', 'source_root = "sources"')
         cfg = cfg.replace("clipboard_read = false", "clipboard_read = true")
         cfg = cfg.replace("clipboard_write = false", 'clipboard_write = true\nclipboard_fixture = "clipboard.txt"')

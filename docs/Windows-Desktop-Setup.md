@@ -28,6 +28,7 @@ Jarvis starts the model server itself when llama.cpp is installed and the select
 | --- | --- |
 | PowerShell will not run the setup script | Use the `powershell -ExecutionPolicy Bypass -File` command from the README. It applies to that one run. |
 | A model stays unavailable | Open the model picker and check that it finished downloading, then select it again. |
+| MiniCPM5 does not start | It needs llama.cpp b12847 or later. Run the runtime setup command from the README again, then restart Jarvis. |
 | The model runs out of memory | Pick a smaller model, close other apps that use the graphics card, or lower the context length in **Diagnostics**. |
 | A document is missing from Knowledge | The Docs list shows each file's status. Scanned PDFs need text recognition first, and old `.doc` files need saving as `.docx`. |
 | Search finds only exact words | The search model may not have downloaded. Connect to the internet and sync the folder again. |

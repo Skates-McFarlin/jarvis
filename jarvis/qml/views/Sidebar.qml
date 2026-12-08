@@ -13,6 +13,121 @@ Rectangle {
 
     color: Theme.bgSidebar
 
+    function confirmDelete(taskId, title) {
+        deletePopup.taskId = taskId
+        deletePopup.chatTitle = title
+        deletePopup.open()
+    }
+
+    Popup {
+        id: deletePopup
+        objectName: "deleteChatPopup"
+
+        property int taskId: -1
+        property string chatTitle: ""
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 340
+        padding: 18
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            radius: Theme.radiusMd
+            color: Theme.bgElevated
+            border.width: 1
+            border.color: Theme.borderStrong
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+
+            Text {
+                textFormat: Text.PlainText
+                text: "Delete this chat?"
+                color: Theme.textPrimary
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeTitle
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                textFormat: Text.PlainText
+                text: "\u201C" + deletePopup.chatTitle + "\u201D will be permanently deleted. This can't be undone."
+                color: Theme.textSecondary
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeSm
+                wrapMode: Text.Wrap
+                maximumLineCount: 5
+                Layout.fillWidth: true
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    id: cancelDeleteBtn
+                    text: "Cancel"
+                    focus: true
+                    implicitHeight: 32
+                    leftPadding: 14
+                    rightPadding: 14
+                    onClicked: deletePopup.close()
+                    Keys.onReturnPressed: clicked()
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: cancelDeleteBtn.hovered ? Theme.bgHover : "transparent"
+                        border.width: 1
+                        border.color: cancelDeleteBtn.activeFocus ? Theme.accent : Theme.borderStrong
+                    }
+                    contentItem: Text {
+                        textFormat: Text.PlainText
+                        text: cancelDeleteBtn.text
+                        color: Theme.textPrimary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+
+                Button {
+                    id: confirmDeleteBtn
+                    objectName: "confirmDeleteChatButton"
+                    text: "Delete"
+                    implicitHeight: 32
+                    leftPadding: 14
+                    rightPadding: 14
+                    onClicked: {
+                        deletePopup.close()
+                        ChatVM.deleteConversation(deletePopup.taskId)
+                    }
+                    Keys.onReturnPressed: clicked()
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: Theme.dangerSoft
+                        border.width: confirmDeleteBtn.activeFocus ? 2 : 1
+                        border.color: Theme.danger
+                    }
+                    contentItem: Text {
+                        textFormat: Text.PlainText
+                        text: confirmDeleteBtn.text
+                        color: Theme.danger
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        font.weight: Font.DemiBold
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 10
@@ -144,7 +259,9 @@ Rectangle {
                 radius: Theme.radiusSm
                 color: model.taskId === ChatVM.activeTaskId
                        ? Theme.bgSelected
-                       : (rowMouse.containsMouse ? Theme.bgHover : "transparent")
+                       : (rowHover.hovered ? Theme.bgHover : "transparent")
+
+                HoverHandler { id: rowHover }
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
@@ -153,7 +270,7 @@ Rectangle {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 10
-                    anchors.rightMargin: 10
+                    anchors.rightMargin: deleteBtn.visible ? 40 : 10
                     anchors.topMargin: 6
                     anchors.bottomMargin: 6
                     spacing: 2
@@ -206,6 +323,21 @@ Rectangle {
                         ChatVM.openConversation(model.taskId)
                         if (sidebar.isOverlay) sidebar.closeRequested()
                     }
+                }
+
+                IconButton {
+                    id: deleteBtn
+                    objectName: "deleteChatButton"
+                    anchors.right: parent.right
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: rowHover.hovered || model.taskId === ChatVM.activeTaskId
+                    iconName: "trash"
+                    iconSize: 14
+                    buttonSize: 26
+                    tooltipText: "Delete chat"
+                    Accessible.name: tooltipText
+                    onClicked: sidebar.confirmDelete(model.taskId, model.title)
                 }
             }
 

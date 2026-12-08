@@ -186,12 +186,35 @@ class DesktopTurn:
                         partial_text=getattr(self.result, "text", ""),
                     )
             elif self._emitter is not None:
-                self._emitter.run_completed(
-                    status="completed",
-                    text=getattr(self.result, "text", ""),
-                    result=self.result,
-                    links=tuple(self.links),
-                )
+                result_text = getattr(self.result, "text", "") or ""
+                finish_reason = getattr(self.result, "finish_reason", None)
+                reasoning_chunks = int(getattr(self.result, "reasoning_chunks", 0) or 0)
+                if not result_text.strip():
+                    if finish_reason == "length" and reasoning_chunks > 0:
+                        msg = (
+                            "The model spent its entire output token limit on thinking and produced no final answer. "
+                            "Try Quick mode or increase the thinking max_tokens limit."
+                        )
+                    elif finish_reason == "length":
+                        msg = "The model reached its output token limit before producing a response."
+                    else:
+                        msg = "The model returned an empty response."
+                    self.error = msg
+                    self._emitter.run_error(
+                        code="empty_model_response",
+                        message=msg,
+                        recoverable=True,
+                        user_message=msg,
+                        detail=f"finish_reason={finish_reason!r}, reasoning_chunks={reasoning_chunks}",
+                        category="runtime",
+                    )
+                else:
+                    self._emitter.run_completed(
+                        status="completed",
+                        text=result_text,
+                        result=self.result,
+                        links=tuple(self.links),
+                    )
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
             if self._emitter is not None:

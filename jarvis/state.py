@@ -390,6 +390,21 @@ class State:
             rows = db.execute("SELECT id, role, goal, status FROM tasks WHERE project=? ORDER BY id", (self.project,))
             return [dict(row) for row in rows]
 
+    def delete_task(self, task_id):
+        """Permanently delete a conversation with its turns and activity records. Saved memory facts are kept."""
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            task = self._task(db, task_id)
+            saved = db.execute("SELECT 1 FROM memory_assertions WHERE task_id=? LIMIT 1", (task_id,)).fetchone()
+            if saved or (task["status"] == "completed" and task["state"].get("memory")):
+                raise JarvisError("This chat is the source of facts in Memory, so it can't be deleted.")
+            db.execute("DELETE FROM desktop_references WHERE turn_id IN (SELECT id FROM turns WHERE task_id=?)", (task_id,))
+            # One statement removes every branch row, so parent links never point at a missing turn.
+            for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
+                          "permission_records", "workflow_runs", "system_one_audit"):
+                db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
+            db.execute("UPDATE tasks SET source_id=NULL WHERE source_id=?", (task_id,))
+            db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
     def list_projects(self):
         with self.transaction() as db:
             return [row["name"] for row in db.execute("SELECT name FROM projects ORDER BY name COLLATE NOCASE")]
