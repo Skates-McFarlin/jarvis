@@ -1,0 +1,8 @@
+{
+  "contacts": [
+    {"email": " MIRA@ALDERBRIDGE.EXAMPLE ", "domain": "Alderbridge.Example.", "name": "Mira Bell", "role": "Peer Tutoring Coordinator", "source": "synthetic revised directory / Mira Bell"}
+  ],
+  "events": [
+    {"event_key": "mira-reply", "email": "mira@alderbridge.example", "day": "2026-12-02", "kind": "replied", "note": "Mira asked for the ten-minute exercise outline before discussing a call.", "source": "synthetic correspondence / thread A1 / message 2"}
+  ]
+}

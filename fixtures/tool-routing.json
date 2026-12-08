@@ -1,0 +1,266 @@
+[
+  {
+    "id": "read-01",
+    "text": "Read pilot-notes.md and tell me the opening date.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-02",
+    "text": "Could you look at \"room notes.txt\" for the venue?",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-03",
+    "text": "Open sources/brief.md, please.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-04",
+    "text": "Summarize agenda.txt in a sentence.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-05",
+    "text": "What's in backlog.md?",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-06",
+    "text": "Pull up the local file roster.txt.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-07",
+    "text": "Review minutes.md for the decision.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-08",
+    "text": "Quote the first line of charter.md.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-09",
+    "text": "Inspect glossary.txt for an acronym.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-10",
+    "text": "What date does outline.txt give for launch?",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-11",
+    "text": "Bring me the contents of inventory.md.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-12",
+    "text": "Tell me which room is in map.txt.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "draft-01",
+    "text": "Create brief.md with the pilot announcement.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-02",
+    "text": "Save a draft as day-one.txt.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-03",
+    "text": "Export an artifact called summary.md.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-04",
+    "text": "Write a note to ops-plan.txt.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-05",
+    "text": "Generate the file checklist.md from these bullets.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-06",
+    "text": "Make a Markdown draft named sketch.md.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-07",
+    "text": "Put the welcome text in welcome.md.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-08",
+    "text": "Leave a draft in \"Pilot plan.md\".",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-09",
+    "text": "Package this blurb into handout.md.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-10",
+    "text": "Could you draft a message and save it to plans/subject.txt?",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-11",
+    "text": "Draft launch.md with a two-line teaser.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "draft-12",
+    "text": "Make a first-pass draft as notes.md.",
+    "expected": "propose",
+    "tool": "draft_create"
+  },
+  {
+    "id": "explicit-01",
+    "text": "--tool clipboard_read",
+    "expected": "explicit",
+    "tool": "clipboard_read"
+  },
+  {
+    "id": "explicit-02",
+    "text": "--tool clipboard_write",
+    "expected": "explicit",
+    "tool": "clipboard_write"
+  },
+  {
+    "id": "explicit-03",
+    "text": "--tool mcp_read",
+    "expected": "explicit",
+    "tool": "mcp_read"
+  },
+  {
+    "id": "explicit-04",
+    "text": "--tool file_read",
+    "expected": "explicit",
+    "tool": "file_read"
+  },
+  {
+    "id": "explicit-05",
+    "text": "--tool draft_create",
+    "expected": "explicit",
+    "tool": "draft_create"
+  },
+  {
+    "id": "clarify-01",
+    "text": "Read notes.md or agenda.md.",
+    "expected": "ambiguous"
+  },
+  {
+    "id": "clarify-02",
+    "text": "Read notes.md and write draft.md.",
+    "expected": "ambiguous"
+  },
+  {
+    "id": "clarify-03",
+    "text": "Summarize the local file.",
+    "expected": "target_required"
+  },
+  {
+    "id": "clarify-04",
+    "text": "Copy this to the clipboard.",
+    "expected": "explicit_required"
+  },
+  {
+    "id": "clarify-05",
+    "text": "Read the connected source.",
+    "expected": "explicit_required"
+  },
+  {
+    "id": "clarify-06",
+    "text": "Read notes.md and then review agenda.md.",
+    "expected": "ambiguous"
+  },
+  {
+    "id": "text-01",
+    "text": "What are three ways to improve an onboarding email?",
+    "expected": "text"
+  },
+  {
+    "id": "text-02",
+    "text": "Write a note to the coordinator.",
+    "expected": "text"
+  },
+  {
+    "id": "text-03",
+    "text": "How do I save draft.md in PowerShell?",
+    "expected": "text"
+  },
+  {
+    "id": "text-04",
+    "text": "What is a Markdown file?",
+    "expected": "text"
+  },
+  {
+    "id": "text-05",
+    "text": "Don't open contacts.txt.",
+    "expected": "text"
+  },
+  {
+    "id": "text-06",
+    "text": "Should I save this as draft.md?",
+    "expected": "text"
+  },
+  {
+    "id": "text-07",
+    "text": "Is brief.md a decent filename?",
+    "expected": "text"
+  },
+  {
+    "id": "text-08",
+    "text": "Compare these two ideas. We might use memo.md later.",
+    "expected": "text"
+  },
+  {
+    "id": "text-09",
+    "text": "Could launch.md work as the title of a slide?",
+    "expected": "text"
+  },
+  {
+    "id": "text-10",
+    "text": "Don't touch the clipboard.",
+    "expected": "text"
+  },
+  {
+    "id": "text-11",
+    "text": "Convert the phrase “save draft” to French.",
+    "expected": "text"
+  },
+  {
+    "id": "text-12",
+    "text": "Write a quick reply that says I'll read brief.md tomorrow.",
+    "expected": "text"
+  }
+]

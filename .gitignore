@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+.venv/
+.jarvis/
+jarvis.local.toml
+models/
+*.gguf
+*.gguf.part
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.sqlite*
+docs/specs/
+.pytest_cache/
+
+# A separate repository
+/autoresearch/
+
+# Secrets and personal settings
+.env
+.env.*
+*.key
+*.pem
+
+# Local records that stay off GitHub
+/baseline/
+/docs/Voice-Assistant-Windows-Verification.md
+/jarvis_delivery_signoff.md
+/Jarvis-Harness-Research-and-Build-Plan.md
+/*.pdf
+*.zip

@@ -1,0 +1,96 @@
+[local]
+state_dir = ".jarvis"
+fixtures_dir = "fixtures"
+backend = "llama"
+project = "jarvis"
+context = 24576
+timeout_seconds = 90
+max_history_pairs = 8
+max_prompt_bytes = 21700
+
+[tools]
+source_root = "fixtures/tool-inputs"
+draft_root = ".jarvis/drafts"
+timeout_seconds = 2.0
+clipboard_read = false
+clipboard_write = false
+
+[search]
+provider = "brave"
+automatic = true
+max_queries = 2
+max_fetches = 5
+timeout_seconds = 12
+request_seconds = 4
+page_bytes = 524288
+results_per_query = 8
+
+[llama]
+url = "http://127.0.0.1:8080"
+model = "jarvis"
+
+[vision]
+timeout_seconds = 60
+ocr_seconds = 8
+overview_edge = 1280
+projector_file = "mmproj-F16.gguf"
+projector_sha256 = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+
+[ollama]
+url = "http://127.0.0.1:11434"
+model = "qwen3.5:9b"
+keep_alive = "10m"
+
+[modes.fast]
+max_tokens = 512
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+
+[modes.thinking]
+max_tokens = 1024
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+[hardware]
+runtime_release = "b9967"
+runtime_commit = "1579b02545274244eb159d204218d8dfab37baf0"
+gpu_layers = 99
+n_cpu_moe = 30
+parallel = 1
+use_mmap = true
+cache_type_k = "f16"
+cache_type_v = "f16"
+[hardware.UD_IQ3_S]
+file = "Qwen3.5-35B-A3B/Qwen3.5-35B-A3B-UD-IQ3_S.gguf"
+
+[system_one]
+enabled = true
+driver = "onnx"
+model_path = ".jarvis/models/deberta-v3-small-nli/system_one_nli.onnx"
+models_dir = ".jarvis/models"
+cpu_threads = 2
+n_ctx = 2048
+idle_unload_seconds = 120.0
+min_available_ram_mib = 1024
+
+[system_one.gates]
+privacy_gate = true
+risk_scoring = true
+routing_tiebreaker = true
+tool_narrowing = true
+retrieval_verification = false  # Dropped most of the correct passages when measured on real folders.
+memory_conflict_check = true
+
+[system_one.thresholds]
+noul_default = 0.50
+privacy_block_threshold = 0.65
+privacy_uncertain_low = 0.35
+risk_high_threshold = 0.45
+risk_alignment_threshold = 0.60
+routing_confidence_threshold = 0.80
+tool_narrowing_min_tools = 2
+tool_narrowing_max_tools = 4
+retrieval_min_score = 3.0
+memory_conflict_threshold = 0.65

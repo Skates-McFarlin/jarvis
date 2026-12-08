@@ -1,0 +1,463 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import Jarvis 1.0
+import Jarvis.Bridge 1.0
+import "../components"
+
+Item {
+    id: dock
+
+    property bool compactMode: false
+    signal openModelDiagnostics()
+    signal openCommandPalette()
+
+    implicitHeight: container.implicitHeight + 16
+
+    Rectangle {
+        id: container
+        width: Math.min(Theme.streamMaxWidth, parent.width - 28)
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 14
+        implicitHeight: innerCol.implicitHeight + 16
+        radius: Theme.radiusLg
+        color: Theme.bgElevated
+        border.width: inputField.activeFocus ? 1.5 : 1
+        border.color: inputField.activeFocus ? Theme.accent : Theme.borderSubtle
+
+        Behavior on border.color {
+            ColorAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic }
+        }
+
+        ColumnLayout {
+            id: innerCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 10
+            spacing: 8
+
+            // Attachment chips row
+            Flow {
+                visible: ComposerVM.attachments.length > 0
+                Layout.fillWidth: true
+                spacing: 6
+
+                Repeater {
+                    model: ComposerVM.attachments
+                    delegate: PillBadge {
+                        text: modelData.name
+                        iconName: "paperclip"
+                        tone: "accent"
+                        clickable: true
+                        tooltipText: "Remove " + modelData.path
+                        onClicked: ComposerVM.removeAttachment(index)
+                    }
+                }
+            }
+
+            // Multi-line input area
+            Flickable {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(140, Math.max(36, inputField.implicitHeight + 4))
+                contentWidth: width
+                contentHeight: inputField.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                TextArea {
+                    id: inputField
+                    width: parent.width
+                    text: ComposerVM.text
+                    placeholderText: "Message Jarvis… (Ctrl+K for commands)"
+                    placeholderTextColor: Theme.textMuted
+                    color: Theme.textPrimary
+                    selectionColor: Theme.accentSoft
+                    selectedTextColor: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeBody
+                    wrapMode: TextEdit.Wrap
+                    padding: 4
+                    background: Item {}
+
+                    onTextChanged: ComposerVM.setText(text)
+                    Keys.onReturnPressed: (event) => {
+                        if (event.modifiers & Qt.ShiftModifier) {
+                            event.accepted = false
+                        } else {
+                            event.accepted = true
+                            ComposerVM.send()
+                        }
+                    }
+                }
+            }
+
+            // Unified bottom control bar inside the floating dock
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                // Left media / capture actions
+                IconButton {
+                    iconName: "mic"
+                    iconSize: 15
+                    buttonSize: 28
+                    tooltipText: "Voice push-to-talk (Ctrl+Shift+F9)"
+                    onClicked: ComposerVM.triggerVoice()
+                }
+                IconButton {
+                    iconName: "camera"
+                    iconSize: 15
+                    buttonSize: 28
+                    tooltipText: "Capture screen (Ctrl+Alt+Shift+S)"
+                    onClicked: ComposerVM.triggerScreenshot()
+                }
+                IconButton {
+                    iconName: "paperclip"
+                    iconSize: 15
+                    buttonSize: 28
+                    tooltipText: "Attach file"
+                    onClicked: ComposerVM.triggerAttachFile()
+                }
+
+                // Segmented Auto / Quick / Deep selector (no redundant "Mode:" label)
+                Rectangle {
+                    implicitHeight: 26
+                    implicitWidth: modeRow.implicitWidth + 6
+                    radius: Theme.radiusPill
+                    color: Theme.bgCanvas
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+
+                    RowLayout {
+                        id: modeRow
+                        anchors.centerIn: parent
+                        spacing: 2
+
+                        Repeater {
+                            model: [
+                                { id: "auto", label: "Auto" },
+                                { id: "quick", label: "Quick" },
+                                { id: "deep", label: "Deep" }
+                            ]
+                            delegate: AbstractButton {
+                                id: mBtn
+                                readonly property bool selected: ComposerVM.mode === modelData.id
+                                implicitHeight: 20
+                                implicitWidth: mLabel.implicitWidth + 14
+                                hoverEnabled: true
+                                onClicked: ComposerVM.setMode(modelData.id)
+
+                                background: Rectangle {
+                                    radius: Theme.radiusPill
+                                    color: mBtn.selected ? Theme.bgElevated : (mBtn.hovered ? Theme.bgHover : "transparent")
+                                    Behavior on color {
+                                        ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+                                    }
+                                }
+                                contentItem: Text {
+                                    id: mLabel
+                                    text: modelData.label
+                                    color: mBtn.selected ? Theme.textPrimary : Theme.textMuted
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: Theme.fontSizeXs
+                                    font.weight: mBtn.selected ? Font.DemiBold : Font.Normal
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Clickable Role Preset Badge
+                PillBadge {
+                    text: ComposerVM.roleTag
+                    tone: "accent"
+                    clickable: true
+                    tooltipText: "Role preset: " + ComposerVM.roleLabel + " (click to cycle)"
+                    onClicked: ComposerVM.cycleRolePreset()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                // Model pill (hidden in narrow compact widths to prevent clipping)
+                PillBadge {
+                    id: modelPill
+                    visible: !dock.compactMode && container.width > 540
+                    text: AppState.modelName
+                    iconName: "cpu"
+                    tone: modelPickerPopup.visible ? "accent" : "neutral"
+                    monospace: true
+                    clickable: true
+                    tooltipText: "Switch model (" + AppState.modelPillText + ")"
+                    onClicked: {
+                        if (AppState.availableModels.length > 0) {
+                            if (modelPickerPopup.visible) modelPickerPopup.close()
+                            else modelPickerPopup.open()
+                        } else {
+                            dock.openModelDiagnostics()
+                        }
+                    }
+
+                    Popup {
+                        id: modelPickerPopup
+                        x: modelPill.width - width
+                        y: -height - 8
+                        width: 332
+                        padding: 8
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                        background: Rectangle {
+                            radius: Theme.radiusMd
+                            color: Theme.bgElevated
+                            border.width: 1
+                            border.color: Theme.borderStrong
+                        }
+
+                        contentItem: ColumnLayout {
+                            spacing: 4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.leftMargin: 6
+                                Layout.rightMargin: 6
+                                Layout.topMargin: 2
+                                Layout.bottomMargin: 2
+
+                                Text {
+                                    text: "Local Models"
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: Theme.fontSizeXs
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+
+                                Text {
+                                    text: "100% Offline"
+                                    color: Theme.success
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 10
+                                }
+                            }
+
+                            Repeater {
+                                model: AppState.availableModels
+                                delegate: Rectangle {
+                                    id: modelRow
+                                    readonly property bool isReady: Boolean(modelData.downloaded)
+                                    readonly property bool isDownloading: Boolean(modelData.downloading)
+                                    Layout.fillWidth: true
+                                    implicitHeight: mPickCol.implicitHeight + 12
+                                    radius: Theme.radiusSm
+                                    color: modelData.active
+                                           ? Theme.accentSoft
+                                           : (mPickMouse.containsMouse ? Theme.bgHover : "transparent")
+                                    border.width: modelData.active ? 1 : 0
+                                    border.color: Qt.alpha(Theme.accent, 0.45)
+                                    opacity: (modelRow.isReady || modelRow.isDownloading) ? 1.0 : 0.86
+
+                                    ColumnLayout {
+                                        id: mPickCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 8
+                                        spacing: 3
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            Rectangle {
+                                                width: 7
+                                                height: 7
+                                                radius: 4
+                                                color: modelRow.isReady
+                                                       ? Theme.success
+                                                       : (modelRow.isDownloading ? Theme.accent : Theme.textMuted)
+                                            }
+
+                                            Text {
+                                                text: modelData.name
+                                                color: Theme.textPrimary
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: Theme.fontSizeSm
+                                                font.weight: modelData.active ? Font.DemiBold : Font.Normal
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+
+                                            LucideIcon {
+                                                visible: modelData.active
+                                                name: "check"
+                                                size: 13
+                                                color: Theme.accent
+                                            }
+
+                                            Rectangle {
+                                                visible: !modelRow.isReady && (Boolean(modelData.downloadable) || modelRow.isDownloading)
+                                                implicitWidth: dlBtnLabel.implicitWidth + 12
+                                                implicitHeight: 20
+                                                radius: 4
+                                                color: modelRow.isDownloading
+                                                       ? Qt.alpha(Theme.danger, 0.16)
+                                                       : Qt.alpha(Theme.accent, 0.16)
+                                                border.width: 1
+                                                border.color: modelRow.isDownloading
+                                                              ? Qt.alpha(Theme.danger, 0.45)
+                                                              : Qt.alpha(Theme.accent, 0.45)
+
+                                                Text {
+                                                    id: dlBtnLabel
+                                                    anchors.centerIn: parent
+                                                    text: modelRow.isDownloading
+                                                          ? "Cancel"
+                                                          : ("Get " + (modelData.sizeLabel || ""))
+                                                    color: modelRow.isDownloading ? Theme.danger : Theme.accent
+                                                    font.family: Theme.fontMono
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: modelRow.isDownloading
+                                                  ? (modelData.downloadDetail || "Downloading…")
+                                                  : (modelData.architecture + " · " + (modelData.sizeLabel || "")
+                                                     + (modelData.vision ? " · Vision" : "")
+                                                     + (modelRow.isReady ? (" · " + (modelData.sourceLabel || "Offline")) : " · Not downloaded")
+                                                     + (modelData.pending ? " · Queued" : ""))
+                                            color: modelRow.isDownloading ? Theme.accent : Theme.textMuted
+                                            font.family: Theme.fontMono
+                                            font.pixelSize: Theme.fontSizeXs
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+
+                                        Rectangle {
+                                            visible: modelRow.isDownloading
+                                            Layout.fillWidth: true
+                                            height: 4
+                                            radius: 2
+                                            color: Theme.borderSubtle
+
+                                            Rectangle {
+                                                height: parent.height
+                                                radius: 2
+                                                width: Math.max(8, parent.width * Math.min(1.0, Math.max(0.0, Number(modelData.downloadProgress || 0))))
+                                                color: Theme.accent
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: mPickMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (modelRow.isDownloading) {
+                                                AppState.cancelModelDownload(modelData.id)
+                                            } else if (modelRow.isReady) {
+                                                AppState.selectModel(modelData.id)
+                                                modelPickerPopup.close()
+                                            } else if (Boolean(modelData.downloadable)) {
+                                                AppState.downloadModel(modelData.id)
+                                            } else {
+                                                AppState.selectModel(modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: Theme.borderSubtle
+                                Layout.topMargin: 2
+                                Layout.bottomMargin: 2
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 28
+                                radius: Theme.radiusSm
+                                color: diagLinkMouse.containsMouse ? Theme.bgHover : "transparent"
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 8
+                                    spacing: 6
+                                    LucideIcon { name: "diagnostics"; size: 13; color: Theme.textSecondary }
+                                    Text {
+                                        text: "Hardware & Diagnostics…"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: Theme.fontSizeXs
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: diagLinkMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        modelPickerPopup.close()
+                                        dock.openModelDiagnostics()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Primary Send / Stop button
+                AbstractButton {
+                    id: sendBtn
+                    implicitHeight: 30
+                    implicitWidth: ComposerVM.isBusy ? 64 : 34
+                    enabled: ComposerVM.isBusy || ComposerVM.canSend
+                    hoverEnabled: true
+                    onClicked: ComposerVM.isBusy ? ComposerVM.cancel() : ComposerVM.send()
+
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: ComposerVM.isBusy
+                               ? Theme.danger
+                               : (sendBtn.enabled ? (sendBtn.hovered ? Theme.accentHover : Theme.accent) : Theme.bgHover)
+                        Behavior on color {
+                            ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+                        }
+                    }
+
+                    contentItem: RowLayout {
+                        anchors.centerIn: parent
+                        spacing: 5
+                        LucideIcon {
+                            name: ComposerVM.isBusy ? "stop" : "send"
+                            size: 14
+                            color: sendBtn.enabled ? Theme.textOnAccent : Theme.textMuted
+                        }
+                        Text {
+                            visible: ComposerVM.isBusy
+                            text: "Stop"
+                            color: Theme.textOnAccent
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,28 @@
+{
+  "development": [
+    {"id": "camera-upload", "query": "Does the demo upload camera recordings?", "expected": [["product.md", "Camera handling"]]},
+    {"id": "lesson-observation", "query": "What do we log when a student identifies the wrong facial structure?", "expected": [["pilot.md", "Evaluation plan"]]},
+    {"id": "missing-payroll", "query": "Who approves overtime and payroll deductions?", "expected": []},
+    {"id": "missing-android", "query": "APK sideload Android widget Bluetooth", "expected": []}
+  ],
+  "held_out": [
+    {"id": "short-exercise", "query": "Ten-minute facial-muscle exercise outline for a tutor", "expected": [["pilot.md", "Tutor pilot"]]},
+    {"id": "head-tracking", "query": "How does Examplia use head movement to teach expressions?", "expected": [["product.md", "Classroom activity"]]},
+    {"id": "face-camera", "query": "Is a webcam required and what permission should I grant?", "expected": [["product.md", "Device requirements"]]},
+    {"id": "fixed-reference", "query": "Turning away makes it difficult to read the labels. What was requested?", "expected": [["product.md", "Accessibility feedback"]]},
+    {"id": "parallel-display", "query": "Can learners compare the live model with an unmoving reference yet?", "expected": [["product.md", "Side-by-side view"], ["product.md", "Accessibility feedback"]]},
+    {"id": "learner-prerequisite", "query": "Which terminology should students have encountered beforehand?", "expected": [["pilot.md", "Pilot audience"]]},
+    {"id": "permission-to-invite", "query": "Who signs off before learners can be invited?", "expected": [["pilot.md", "Approval gate"]]},
+    {"id": "wrong-email", "query": "Undeliverable email replacement address", "expected": [["outreach.md", "Address correction"]]},
+    {"id": "second-person", "query": "A colleague at the institution already heard from us. What should I check?", "expected": [["outreach.md", "Contact policy"]]},
+    {"id": "before-meeting", "query": "The recipient asked for an outline rather than a meeting", "expected": [["outreach.md", "Follow-up etiquette"]]},
+    {"id": "contact-opt-out", "query": "Can subsequent historical notes override an opt-out?", "expected": [["outreach.md", "Contact restrictions"]]},
+    {"id": "practical-subject", "query": "How should I title an email so the recipient sees the teaching reason?", "expected": [["outreach.md", "Subject style"]]},
+    {"id": "budget", "query": "How much does the trial cost the school?", "expected": [["commercial.md", "Pricing discussion"]]},
+    {"id": "invoice", "query": "When are purchase orders and invoices discussed?", "expected": [["commercial.md", "Procurement paperwork"]]},
+    {"id": "sso", "query": "Is single sign-on available for the pilot?", "expected": [["commercial.md", "Feature availability"]]},
+    {"id": "missing-coordinates", "query": "latitude longitude altitude GPS coordinates", "expected": []},
+    {"id": "missing-airfare", "query": "baggage airfare ticket cancellation refund", "expected": []},
+    {"id": "missing-data-transfer", "query": "Can I export student grades as CSV?", "expected": []}
+  ]
+}

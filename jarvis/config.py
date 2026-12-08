@@ -1,0 +1,86 @@
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class JarvisError(Exception):
+    """An actionable error for the CLI."""
+
+
+ROLES = {
+    "marketing": "Draft copy grounded in the supplied recipient, product claims and contact status. "
+                 "Give a copy-ready subject and body when asked. Flag missing claims or contact data.",
+    "admin": "Work from the supplied entities, dates, timezone and constraints. "
+             "Give exact results, and ask about missing information that changes the result.",
+    "vision": "Review supplied screen evidence. Cite exact visible labels or regions when available. "
+              "Ask for evidence when none was supplied and avoid claiming to have seen a screen.",
+    "spec_prep": "Turn supplied decisions into objectives, scope, constraints and acceptance tests. "
+                 "Name unresolved decisions or dependencies.",
+}
+
+
+@dataclass(frozen=True)
+class Mode:
+    max_tokens: int
+    temperature: float
+    top_p: float
+    top_k: int
+    seed: int | None = None
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    url: str
+    model: str
+    keep_alive: str = "10m"
+
+
+@dataclass(frozen=True)
+class Config:
+    state_dir: Path
+    fixtures_dir: Path
+    backend: str
+    project: str
+    context: int
+    timeout_seconds: float
+    max_history_pairs: int
+    max_prompt_bytes: int
+    endpoints: dict[str, Endpoint]
+    modes: dict[str, Mode]
+    hardware: dict
+    tools: dict = field(default_factory=dict)
+    config_dir: Path = field(default_factory=Path.cwd)
+    knowledge_root: Path | None = None
+    search: dict = field(default_factory=dict)
+    vision: dict = field(default_factory=dict)
+    voice: dict = field(default_factory=dict)
+    system_one: dict = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path):
+        if sys.version_info[:2] != (3, 11):
+            raise JarvisError("Run this project with Python 3.11 (py -3.11 -m jarvis).")
+        path = path.resolve()
+        local = tomllib.loads(path.read_text(encoding="utf-8"))
+        scope = local["local"]
+        config = cls(
+            path.parent / scope["state_dir"], path.parent / scope["fixtures_dir"],
+            scope["backend"], scope["project"], scope["context"], scope["timeout_seconds"],
+            scope["max_history_pairs"], scope["max_prompt_bytes"],
+            {name: Endpoint(**local[name]) for name in ("llama", "ollama")},
+            {name: Mode(**local["modes"][name]) for name in ("fast", "thinking")},
+            local["hardware"], local.get("tools", {}), path.parent,
+            path.parent / local["knowledge"]["source_root"] if "knowledge" in local else None,
+            local.get("search", {}),
+            local.get("vision", {}),
+            local.get("voice", {}),
+            local.get("system_one", {}),
+        )
+        if config.backend not in config.endpoints or not config.project.strip():
+            raise JarvisError("Set a supported backend and a nonempty project in TOML.")
+        if min(config.context, config.timeout_seconds, config.max_prompt_bytes) <= 0 or config.max_history_pairs < 0:
+            raise JarvisError("Set positive request limits and a nonnegative history limit in TOML.")
+        if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
+            raise JarvisError("Each output budget must be positive and smaller than the context.")
+        return config

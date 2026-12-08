@@ -1,0 +1,666 @@
+"""Safe Multi-Model Switching Lifecycle with sequential VRAM teardown, mid-turn queuing, and OOM rollback.
+
+Strict import boundary: this module must never import PySide6 or any GUI toolkit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Protocol
+from uuid import uuid4
+
+from .config import Config, JarvisError
+from .context_budget import ContextBudgetAllocator, ContextBudgetPlan
+from .errors import RuntimeFailureError, StructuredError, classify_error, classify_runtime_failure
+from .hardware_probe import HardwareProfile, probe_hardware
+from .model_registry import (
+    MemoryFitEstimate,
+    ModelCapabilities,
+    ModelProfile,
+    ModelRegistry,
+    ModelTuningConfig,
+    estimate_memory_fit,
+    resolve_model_paths,
+)
+
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class BackendLifecycleAdapter(Protocol):
+    """Protocol for tearing down and loading the local inference backend."""
+
+    def unload_current(self, profile: ModelProfile | None) -> None: ...
+
+    def load_model(
+        self,
+        profile: ModelProfile,
+        *,
+        hardware: HardwareProfile,
+        vision_active: bool = False,
+    ) -> None: ...
+
+
+class NoOpBackendLifecycle:
+    """Default lifecycle adapter when no local server subprocess is managed directly."""
+
+    def unload_current(self, profile: ModelProfile | None) -> None:
+        return None
+
+    def load_model(
+        self,
+        profile: ModelProfile,
+        *,
+        hardware: HardwareProfile,
+        vision_active: bool = False,
+    ) -> None:
+        return None
+
+
+class SubprocessLlamaLifecycle:
+    """Manages a local llama-server subprocess with clean process termination before relaunch."""
+
+    def __init__(
+        self,
+        server_path: Path,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        model_dir: Path | None = None,
+        health_check: Callable[[], bool] | None = None,
+        startup_timeout_s: float = 120.0,
+        shutdown_timeout_s: float = 8.0,
+    ) -> None:
+        self.server_path = Path(server_path)
+        self.host = host
+        self.port = int(port)
+        self.model_dir = Path(model_dir) if model_dir is not None else None
+        self.health_check = health_check
+        self.startup_timeout_s = float(startup_timeout_s)
+        self.shutdown_timeout_s = float(shutdown_timeout_s)
+        self._process: subprocess.Popen | None = None
+        self.last_command: list[str] = []
+
+    def unload_current(self, profile: ModelProfile | None) -> None:
+        proc = self._process
+        self._process = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=self.shutdown_timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    def load_model(
+        self,
+        profile: ModelProfile,
+        *,
+        hardware: HardwareProfile,
+        vision_active: bool = False,
+    ) -> None:
+        resolved_gguf, resolved_mmproj = resolve_model_paths(profile, model_dir=self.model_dir)
+        if resolved_gguf is None or not resolved_gguf.is_file():
+            raise JarvisError(
+                f"{profile.name} is not downloaded yet. Download it from the model picker first."
+            )
+        effective_profile = replace(
+            profile,
+            gguf_path=str(resolved_gguf),
+            mmproj_path=str(resolved_mmproj) if resolved_mmproj is not None else profile.mmproj_path,
+        )
+        cmd = effective_profile.llama_server_args(
+            self.server_path,
+            host=self.host,
+            port=self.port,
+            alias=effective_profile.id,
+            backend=hardware.preferred_backend,
+            vision_active=vision_active,
+            model_dir=self.model_dir,
+        )
+        self.last_command = list(cmd)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=self.server_path.parent if self.server_path.parent.is_dir() else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=NO_WINDOW,
+        )
+        self._process = proc
+        if self.health_check is not None:
+            deadline = time.monotonic() + self.startup_timeout_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out = ""
+                    if proc.stdout is not None:
+                        try:
+                            out = proc.stdout.read().decode("utf-8", errors="replace")[-1000:]
+                        except OSError:
+                            out = ""
+                    raise JarvisError(f"llama-server exited during model load (code {proc.returncode}): {out}")
+                if self.health_check():
+                    return
+                time.sleep(0.2)
+            self.unload_current(profile)
+            raise JarvisError(f"llama-server timed out loading {profile.name}.")
+
+
+@dataclass(frozen=True)
+class SwitchDecision:
+    """Result of a model switch or reload request."""
+
+    status: str  # "switched" | "reloaded" | "queued" | "unchanged" | "rolled_back" | "failed"
+    previous_model_id: str | None
+    active_model_id: str
+    target_model_id: str
+    reason: str
+    lifecycle_steps: tuple[str, ...] = ()
+    vram_after_teardown_mib: int | None = None
+    budget_plan: ContextBudgetPlan | None = None
+    capabilities: ModelCapabilities | None = None
+    error: StructuredError | None = None
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "previous_model_id": self.previous_model_id,
+            "active_model_id": self.active_model_id,
+            "target_model_id": self.target_model_id,
+            "reason": self.reason,
+            "lifecycle_steps": list(self.lifecycle_steps),
+            "vram_after_teardown_mib": self.vram_after_teardown_mib,
+            "budget_plan": self.budget_plan.as_dict() if self.budget_plan else None,
+            "capabilities": self.capabilities.to_dict() if self.capabilities else None,
+            "error": self.error.as_dict() if self.error else None,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True)
+class _PendingSwitch:
+    target_model_id: str
+    force_reload: bool
+    reason: str
+    vision_active: bool
+    previous_profile_backup: ModelProfile | None = None
+
+
+class ModelSwitcher:
+    """Coordinates safe multi-model switching with sequential VRAM teardown, queuing, and rollback."""
+
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        *,
+        config: Config | None = None,
+        state: Any | None = None,
+        runtime: Any | None = None,
+        core: Any | None = None,
+        turns: Any | None = None,
+        governor: Any | None = None,
+        lifecycle: BackendLifecycleAdapter | None = None,
+        probe_fn: Callable[[], HardwareProfile] | None = None,
+        on_config_updated: Callable[[Config], None] | None = None,
+        on_model_switched: Callable[[SwitchDecision, ModelProfile], None] | None = None,
+        on_error_event: Callable[[StructuredError, str], None] | None = None,
+        vram_teardown_timeout_s: float = 5.0,
+        vram_poll_interval_s: float = 0.05,
+        vram_freed_margin_mib: int = 256,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.registry = registry
+        self._config = config
+        self._state = state
+        self._runtime = runtime
+        self._core = core
+        self._turns = turns
+        self._governor = governor
+        self._lifecycle: BackendLifecycleAdapter = lifecycle or NoOpBackendLifecycle()
+        self._probe_fn = probe_fn or (
+            getattr(governor, "_probe_fn", None) if governor is not None else None
+        ) or probe_hardware
+        self._on_config_updated = on_config_updated
+        self._on_model_switched = on_model_switched
+        self._on_error_event = on_error_event
+        self._vram_teardown_timeout_s = max(0.05, float(vram_teardown_timeout_s))
+        self._vram_poll_interval_s = max(0.005, float(vram_poll_interval_s))
+        self._vram_freed_margin_mib = max(0, int(vram_freed_margin_mib))
+
+        self._active_turns: set[str] = set()
+        self._pending: _PendingSwitch | None = None
+        self._history: list[SwitchDecision] = []
+        self._last_budget_plan: ContextBudgetPlan | None = None
+
+        # Register post-turn callback on ResourceGovernor if supported.
+        if self._governor is not None and hasattr(self._governor, "add_turn_idle_listener"):
+            self._governor.add_turn_idle_listener(self._on_governor_turn_idle)
+
+        # Synchronize initial active profile to attached runtime services without reloading.
+        self._sync_services_locked(self.registry.active_profile)
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+    @property
+    def active_profile(self) -> ModelProfile:
+        return self.registry.active_profile
+
+    @property
+    def active_model_id(self) -> str:
+        return self.registry.active_model_id
+
+    @property
+    def pending_model_id(self) -> str | None:
+        with self._lock:
+            return self._pending.target_model_id if self._pending is not None else None
+
+    @property
+    def is_turn_active(self) -> bool:
+        with self._lock:
+            if self._active_turns:
+                return True
+        if self._governor is not None and getattr(self._governor, "is_turn_active", False):
+            return True
+        return False
+
+    @property
+    def history(self) -> tuple[SwitchDecision, ...]:
+        with self._lock:
+            return tuple(self._history)
+
+    @property
+    def last_budget_plan(self) -> ContextBudgetPlan | None:
+        with self._lock:
+            return self._last_budget_plan
+
+    def bind_services(
+        self,
+        *,
+        config: Config | None = None,
+        state: Any | None = None,
+        runtime: Any | None = None,
+        core: Any | None = None,
+        turns: Any | None = None,
+    ) -> None:
+        with self._lock:
+            if config is not None:
+                self._config = config
+            if state is not None:
+                self._state = state
+            if runtime is not None:
+                self._runtime = runtime
+            if core is not None:
+                self._core = core
+            if turns is not None:
+                self._turns = turns
+            self._sync_services_locked(self.registry.active_profile)
+
+    # ------------------------------------------------------------------
+    # Turn tracking (never unload or swap mid-turn)
+    # ------------------------------------------------------------------
+    def begin_turn(self, turn_id: str | None = None) -> str:
+        tid = turn_id or uuid4().hex
+        with self._lock:
+            self._active_turns.add(tid)
+        return tid
+
+    def end_turn(self, turn_id: str) -> SwitchDecision | None:
+        with self._lock:
+            self._active_turns.discard(turn_id)
+        return self.apply_pending_if_idle()
+
+    def _on_governor_turn_idle(self) -> None:
+        self.apply_pending_if_idle()
+
+    def apply_pending_if_idle(self) -> SwitchDecision | None:
+        """Drain any queued model switch once all active turns have finished or been canceled."""
+        with self._lock:
+            if self.is_turn_active or self._pending is None:
+                return None
+            pending = self._pending
+            self._pending = None
+            return self._execute_switch_locked(
+                pending.target_model_id,
+                force_reload=pending.force_reload,
+                reason=f"{pending.reason}:applied_between_turns",
+                vision_active=pending.vision_active,
+                previous_profile_backup=pending.previous_profile_backup,
+            )
+
+    # ------------------------------------------------------------------
+    # Public switch & tuning reload API
+    # ------------------------------------------------------------------
+    def request_switch(
+        self,
+        target_model_id: str,
+        *,
+        force_reload: bool = False,
+        reason: str = "user_switch",
+        vision_active: bool = False,
+        previous_profile_backup: ModelProfile | None = None,
+    ) -> SwitchDecision:
+        """Switch to target_model_id (or reload if force_reload=True). Queues safely if a turn is active."""
+        with self._lock:
+            target = self.registry.require(target_model_id)
+            current = self.registry.active_profile
+
+            if not force_reload and target.id == current.id:
+                self._pending = None
+                return SwitchDecision(
+                    status="unchanged",
+                    previous_model_id=current.id,
+                    active_model_id=current.id,
+                    target_model_id=target.id,
+                    reason=reason,
+                    budget_plan=self._last_budget_plan,
+                    capabilities=current.effective_capabilities(),
+                    timestamp_utc=self._now_utc(),
+                )
+
+            if self.is_turn_active:
+                self._pending = _PendingSwitch(
+                    target_model_id=target.id,
+                    force_reload=force_reload,
+                    reason=reason,
+                    vision_active=vision_active,
+                    previous_profile_backup=previous_profile_backup,
+                )
+                decision = SwitchDecision(
+                    status="queued",
+                    previous_model_id=current.id,
+                    active_model_id=current.id,
+                    target_model_id=target.id,
+                    reason=reason,
+                    budget_plan=self._last_budget_plan,
+                    capabilities=current.effective_capabilities(),
+                    timestamp_utc=self._now_utc(),
+                )
+                self._history.append(decision)
+                return decision
+
+            self._pending = None
+            return self._execute_switch_locked(
+                target.id,
+                force_reload=force_reload,
+                reason=reason,
+                vision_active=vision_active,
+                previous_profile_backup=previous_profile_backup,
+            )
+
+    def apply_tuning_and_reload(
+        self,
+        model_id: str,
+        tuning: ModelTuningConfig,
+        *,
+        reason: str = "tuning_apply_reload",
+        vision_active: bool = False,
+    ) -> SwitchDecision:
+        """Persist per-model tuning changes and reload/switch safely (rolling back tuning if reload fails)."""
+        with self._lock:
+            previous_backup = self.registry.require(model_id)
+            self.registry.update_tuning(model_id, tuning)
+            return self.request_switch(
+                model_id,
+                force_reload=True,
+                reason=reason,
+                vision_active=vision_active,
+                previous_profile_backup=previous_backup,
+            )
+
+    # ------------------------------------------------------------------
+    # Sequential VRAM teardown + load + OOM rollback
+    # ------------------------------------------------------------------
+    def _confirm_vram_freed(
+        self,
+        hw_before: HardwareProfile,
+        previous_profile: ModelProfile,
+    ) -> tuple[HardwareProfile, int]:
+        """Poll hardware probe until VRAM from previous model is confirmed released."""
+        if not hw_before.has_gpu or previous_profile.tuning.gpu_layers == 0:
+            hw_now = self._probe_fn()
+            return hw_now, hw_now.used_vram_mib
+
+        # Target threshold: either used VRAM dropped meaningfully below pre-teardown used VRAM,
+        # or free VRAM is at least 70% of total VRAM (desktop idle headroom).
+        target_free_floor = int(hw_before.total_vram_mib * 0.65)
+        expected_drop = min(
+            max(self._vram_freed_margin_mib, previous_profile.estimated_weights_mib // 4),
+            max(0, hw_before.used_vram_mib),
+        )
+        max_allowed_used = max(0, hw_before.used_vram_mib - expected_drop)
+
+        deadline = time.monotonic() + self._vram_teardown_timeout_s
+        latest = self._probe_fn()
+        while time.monotonic() < deadline:
+            if not latest.has_gpu:
+                return latest, 0
+            if latest.used_vram_mib <= max_allowed_used or latest.free_vram_mib >= target_free_floor:
+                return latest, latest.used_vram_mib
+            time.sleep(self._vram_poll_interval_s)
+            latest = self._probe_fn()
+
+        return latest, latest.used_vram_mib
+
+    def _execute_switch_locked(
+        self,
+        target_model_id: str,
+        *,
+        force_reload: bool,
+        reason: str,
+        vision_active: bool,
+        previous_profile_backup: ModelProfile | None = None,
+    ) -> SwitchDecision:
+        previous_profile = self.registry.active_profile
+        target_profile = self.registry.require(target_model_id)
+        steps: list[str] = []
+
+        hw_before = self._probe_fn()
+
+        # Phase 1: Tear down previous model cleanly.
+        steps.append("teardown")
+        self._lifecycle.unload_current(previous_profile)
+
+        # Phase 2: Confirm VRAM is freed BEFORE allocating the target model.
+        hw_after_teardown, vram_used_after = self._confirm_vram_freed(hw_before, previous_profile)
+        self.registry.update_hardware(hw_after_teardown)
+        steps.append("confirm_vram_freed")
+
+        # Phase 3: Load the target model.
+        try:
+            steps.append("load")
+            self._lifecycle.load_model(
+                target_profile,
+                hardware=hw_after_teardown,
+                vision_active=vision_active,
+            )
+        except Exception as exc:
+            steps.append("load_failed")
+            structured = self._classify_switch_error(exc, target_profile)
+            self._emit_error(structured, target_profile.id)
+
+            # Determine rollback profile:
+            # - If we were reloading the same model with newly modified tuning, restore previous_profile_backup.
+            # - Otherwise fall back to last_known_good_model_id (or previous_profile).
+            if previous_profile_backup is not None and previous_profile_backup.id == target_profile.id:
+                rollback_profile = previous_profile_backup
+                self.registry.upsert_profile(rollback_profile)
+            else:
+                lkg_id = self.registry.last_known_good_model_id
+                rollback_profile = self.registry.get(lkg_id) or previous_profile
+
+            steps.append("rollback_teardown")
+            try:
+                self._lifecycle.unload_current(target_profile)
+            except Exception:
+                pass
+
+            hw_rollback, _ = self._confirm_vram_freed(hw_after_teardown, target_profile)
+            self.registry.update_hardware(hw_rollback)
+            steps.append("rollback_confirm_vram_freed")
+
+            rollback_ok = False
+            try:
+                steps.append("rollback_load")
+                self._lifecycle.load_model(
+                    rollback_profile,
+                    hardware=hw_rollback,
+                    vision_active=False,
+                )
+                rollback_ok = True
+            except Exception as rollback_exc:
+                steps.append("rollback_failed")
+                rb_err = self._classify_switch_error(rollback_exc, rollback_profile)
+                self._emit_error(rb_err, rollback_profile.id)
+
+            self.registry.set_active_model(rollback_profile.id, mark_known_good=False)
+            budget = self._sync_services_locked(rollback_profile)
+            decision = SwitchDecision(
+                status="rolled_back" if rollback_ok else "failed",
+                previous_model_id=previous_profile.id,
+                active_model_id=rollback_profile.id,
+                target_model_id=target_profile.id,
+                reason=f"{reason}:rollback_after_{structured.code}",
+                lifecycle_steps=tuple(steps),
+                vram_after_teardown_mib=vram_used_after,
+                budget_plan=budget,
+                capabilities=rollback_profile.effective_capabilities(),
+                error=structured,
+                timestamp_utc=self._now_utc(),
+            )
+            self._history.append(decision)
+            if self._on_model_switched is not None:
+                try:
+                    self._on_model_switched(decision, rollback_profile)
+                except Exception:
+                    pass
+            return decision
+
+        # Load succeeded: persist active + last known good and synchronize services.
+        self.registry.set_active_model(target_profile.id, mark_known_good=True)
+        budget = self._sync_services_locked(target_profile)
+        status = "reloaded" if (force_reload and target_profile.id == previous_profile.id) else "switched"
+        decision = SwitchDecision(
+            status=status,
+            previous_model_id=previous_profile.id,
+            active_model_id=target_profile.id,
+            target_model_id=target_profile.id,
+            reason=reason,
+            lifecycle_steps=tuple(steps),
+            vram_after_teardown_mib=vram_used_after,
+            budget_plan=budget,
+            capabilities=target_profile.effective_capabilities(),
+            timestamp_utc=self._now_utc(),
+        )
+        self._history.append(decision)
+        if self._on_model_switched is not None:
+            try:
+                self._on_model_switched(decision, target_profile)
+            except Exception:
+                pass
+        return decision
+
+    def _sync_services_locked(self, profile: ModelProfile) -> ContextBudgetPlan:
+        """Apply active model profile to Config, Runtime, Core, Turns, and recalculate Phase 10A context budget."""
+        if self._config is not None:
+            self._config = profile.apply_to_config(self._config)
+            if self._on_config_updated is not None:
+                try:
+                    self._on_config_updated(self._config)
+                except Exception:
+                    pass
+
+        if self._runtime is not None:
+            if hasattr(self._runtime, "context"):
+                self._runtime.context = profile.tuning.context_length
+            if hasattr(self._runtime, "endpoint") and self._runtime.endpoint is not None:
+                try:
+                    self._runtime.endpoint = replace(self._runtime.endpoint, model=profile.id)
+                except TypeError:
+                    pass
+            setattr(self._runtime, "active_model_profile", profile)
+
+        if self._core is not None:
+            if self._config is not None:
+                self._core.config = self._config
+            setattr(self._core, "active_model_profile", profile)
+
+        if self._turns is not None:
+            if self._config is not None:
+                self._turns.config = self._config
+            setattr(self._turns, "active_model_profile", profile)
+
+        # Recalculate Phase 10A context budget for the newly active model.
+        ctx_limit = int(profile.tuning.context_length)
+        reserved_out = min(
+            profile.sampling.thinking_max_tokens if profile.effective_capabilities().thinking_mode else profile.sampling.max_tokens,
+            max(128, ctx_limit // 4),
+        )
+        allocator = ContextBudgetAllocator(
+            context_limit=ctx_limit,
+            reserved_output_tokens=reserved_out,
+            max_prompt_bytes=profile.effective_max_prompt_bytes(),
+            profile="standard",
+        )
+        buckets = allocator.allocate()
+        plan = allocator.make_plan(buckets=buckets, used={name: 0 for name in buckets}, total_input_tokens=0)
+        self._last_budget_plan = plan
+        if self._core is not None:
+            self._core.last_budget_plan = plan
+        if self._turns is not None:
+            self._turns.last_budget_plan = plan
+        return plan
+
+    def _classify_switch_error(self, exc: BaseException, target: ModelProfile) -> StructuredError:
+        rt_code = classify_runtime_failure(exc)
+        if rt_code in {"vram_oom", "ram_oom", "gpu_unavailable", "backend_crash"}:
+            return StructuredError(
+                code=rt_code,
+                user_message=(
+                    f"Failed to load {target.name} ({rt_code}). "
+                    "Rolled back to the last known-good model profile."
+                ),
+                detail=str(exc) or rt_code,
+                recoverable=True,
+                category="resource" if rt_code in {"vram_oom", "ram_oom", "gpu_unavailable"} else "runtime",
+            )
+        base = classify_error(exc)
+        return StructuredError(
+            code=base.code if base.code != "jarvis_error" else "model_switch_failed",
+            user_message=(
+                f"Failed to load {target.name}: {base.user_message} "
+                "Rolled back to the last known-good model profile."
+            ),
+            detail=base.detail,
+            recoverable=True,
+            category=base.category,
+        )
+
+    def _emit_error(self, structured: StructuredError, target_model_id: str) -> None:
+        if self._state is not None:
+            try:
+                self._state.log_error(
+                    structured.code,
+                    structured.user_message,
+                    detail=structured.detail,
+                    recoverable=structured.recoverable,
+                    category=structured.category,
+                )
+            except Exception:
+                pass
+        if self._on_error_event is not None:
+            try:
+                self._on_error_event(structured, target_model_id)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _now_utc() -> str:
+        return datetime.now(timezone.utc).isoformat()

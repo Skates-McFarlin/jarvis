@@ -1,0 +1,1061 @@
+{
+  "schema_version": "step10b-heldout-v1",
+  "description": "Held-out evaluation suite for Step 10A routing accuracy, selective retrieval precision, and long-context compression retention on Qwen 3.5 9B (4096-token context window).",
+  "target_model": {
+    "name": "Qwen 3.5 9B",
+    "context_limit": 4096,
+    "max_prompt_bytes": 10800,
+    "fast_max_tokens": 512,
+    "thinking_max_tokens": 1024
+  },
+  "routing_cases": [
+    {
+      "id": "rt_qc_01",
+      "prompt": "Good morning Jarvis, ready to start?",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_02",
+      "prompt": "Thanks, that makes sense.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_03",
+      "prompt": "Give me a one-sentence definition of idempotency.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_04",
+      "prompt": "How do I create a draft file in general? Don't actually create one.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_05",
+      "prompt": "Translate 'see you tomorrow' into French.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_06",
+      "prompt": "What is 18 multiplied by 24?",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_07",
+      "prompt": "Please do not search the web, just remind me what HTTP 429 means.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_qc_08",
+      "prompt": "Sounds good, let's pause here for now.",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+
+    {
+      "id": "rt_cr_01",
+      "prompt": "Compare and contrast SQLite WAL mode versus client-server PostgreSQL for a single-user desktop assistant and evaluate the trade-offs.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_02",
+      "prompt": "Design a fault-tolerant state machine for voice barge-in cancellation with edge cases around late audio callbacks.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_03",
+      "prompt": "Walk through the root cause of KV-cache fragmentation step by step and explain in detail how fixed slot allocation mitigates it.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_04",
+      "prompt": "Derive the worst-case token budget overhead when five independent buckets compete for a 4096-token window under variable output reservations.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_05",
+      "prompt": "Give me the pros and cons of heuristic routing versus a small classifier model for local 8 GB VRAM laptops, and outline a migration roadmap.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_06",
+      "prompt": "We have a 4096-token context cap, an 8 GB VRAM ceiling, strict offline privacy rules, and users who paste long meeting transcripts while expecting sub-two-second replies on routine turns. How should we balance context retention against latency? Which failure modes matter most when compression triggers?",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_07",
+      "prompt": "Synthesize a testing strategy for verifying that untrusted tool outputs cannot override system instructions across multi-turn sessions.",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_cr_08",
+      "prompt": "Why does reciprocal rank fusion sometimes degrade precision on small domain corpora, and what threshold calibration avoids false positives?",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+
+    {
+      "id": "rt_web_01",
+      "prompt": "What is the weather forecast in Seattle today?",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_02",
+      "prompt": "Search the web for the latest llama.cpp release notes.",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_03",
+      "prompt": "Who is the current Prime Minister of Canada?",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_04",
+      "prompt": "What is the current USD to CAD exchange rate right now?",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_05",
+      "prompt": "Look up the latest Python 3.13 security release version.",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_06",
+      "prompt": "Fact-check the recent NVIDIA CUDA 12 driver release status.",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_web_07",
+      "prompt": "Search online for the latest PySide6 release and compare the trade-offs of upgrading.",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_web_08",
+      "prompt": "What are today's live stock market standings for NVIDIA?",
+      "expected_category": "current_information_research",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+
+    {
+      "id": "rt_kb_01",
+      "prompt": "According to our docs, what is the Team Pilot quarterly price?",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_02",
+      "prompt": "Check our runbook for the Qwen 3.5 9B fallback quantization rule.",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_03",
+      "prompt": "In our policy, how often must locally stored service keys be rotated?",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_04",
+      "prompt": "From the knowledge base, cite the source for the Enterprise Self-Hosted seat limit.",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_05",
+      "prompt": "What does our handbook say about keeping SQLite backups during rollback?",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_06",
+      "prompt": "Summarize the academic discount terms from our indexed documents.",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_07",
+      "prompt": "Analyze the root cause and action items in our notes from the November incident retrospective.",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "thinking",
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "rt_kb_08",
+      "prompt": "What are the pre-release verification requirements?",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "fast",
+      "context": {"knowledge_available": true, "evidence_query": "pre-release verification requirements"}
+    },
+
+    {
+      "id": "rt_scr_01",
+      "prompt": "/screenshot: check whether the sidebar navigation buttons overlap.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_02",
+      "prompt": "screenshot: read the error banner at the top of the window",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_03",
+      "prompt": "Inspect quarterly-audit.pdf and extract the compliance deadlines.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_04",
+      "prompt": "Review this attachment for missing sign-off fields.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {"attachments": [{"path": "contract.docx", "content": "Section 1: Approval required."}]}
+    },
+    {
+      "id": "rt_scr_05",
+      "prompt": "Audit the layout of mockup-v2.png and evaluate the visual hierarchy trade-offs.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_06",
+      "prompt": "[Attached file: architecture-diagram.png] Explain the data flow shown here.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_07",
+      "prompt": "Extract the table values from invoice-2026.pdf.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_scr_08",
+      "prompt": "Check the current screen capture for clipped labels.",
+      "expected_category": "screenshot_document_analysis",
+      "expected_runtime_mode": "fast",
+      "context": {"has_screenshot": true}
+    },
+
+    {
+      "id": "rt_ws_01",
+      "prompt": "Debug the KeyError traceback in jarvis/turns.py and add a regression test.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_02",
+      "prompt": "Check git diff on the current branch and summarize risky changes.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_03",
+      "prompt": "Refactor the allocator helper in jarvis/context_budget.py without changing its public signature.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_04",
+      "prompt": "Run pytest on the routing module and inspect any failing assertions.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_05",
+      "prompt": "Update jarvis.toml to adjust the timeout value.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_06",
+      "prompt": "Inspect the codebase for all callers of ContextBudgetAllocator.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_ws_07",
+      "prompt": "What changed in the open workspace session?",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {"workspace_active": true}
+    },
+    {
+      "id": "rt_ws_08",
+      "prompt": "Fix the bug in the widget resize handler and add unit tests for it.",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+
+    {
+      "id": "rt_mt_01",
+      "prompt": "First read release-notes.md and then draft changelog-summary.md with the top 3 items.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_02",
+      "prompt": "Step 1: inspect vendor-brief.txt. Step 2: export a short checklist to checklist.md.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_03",
+      "prompt": "Read pilot-notes.md and summarize the action items.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_04",
+      "prompt": "Create a draft markdown file status-update.md with our sprint goals.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_05",
+      "prompt": "Read the clipboard and copy a cleaned version back to the clipboard.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_06",
+      "prompt": "Read the connected source via MCP and check for open blockers.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "fast",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_07",
+      "prompt": "Build a multi-step workflow to check meeting-notes.txt and save follow-up.md.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    },
+    {
+      "id": "rt_mt_08",
+      "prompt": "Inspect budget-draft.txt and then write revised-budget.md with the updated cap.",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "thinking",
+      "context": {}
+    }
+  ],
+  "mode_override_cases": [
+    {
+      "id": "ov_01",
+      "prompt": "Good morning Jarvis!",
+      "interaction_mode": "deep",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "thinking",
+      "expected_override": true
+    },
+    {
+      "id": "ov_02",
+      "prompt": "Compare and contrast two caching architectures and evaluate the trade-offs.",
+      "interaction_mode": "quick",
+      "expected_category": "complex_reasoning",
+      "expected_runtime_mode": "fast",
+      "expected_override": true
+    },
+    {
+      "id": "ov_03",
+      "prompt": "Refactor jarvis/core.py to fix the budget bug.",
+      "interaction_mode": "quick",
+      "expected_category": "workspace_engineering",
+      "expected_runtime_mode": "fast",
+      "expected_override": true
+    },
+    {
+      "id": "ov_04",
+      "prompt": "According to our docs, what is the Team Pilot quarterly price?",
+      "interaction_mode": "deep",
+      "expected_category": "knowledge_grounded_qa",
+      "expected_runtime_mode": "thinking",
+      "expected_override": true,
+      "context": {"knowledge_available": true}
+    },
+    {
+      "id": "ov_05",
+      "prompt": "Thanks!",
+      "interaction_mode": "auto",
+      "expected_category": "quick_conversational",
+      "expected_runtime_mode": "fast",
+      "expected_override": false
+    },
+    {
+      "id": "ov_06",
+      "prompt": "First read notes.md and then draft summary.md.",
+      "interaction_mode": "quick",
+      "expected_category": "multi_step_tool_workflow",
+      "expected_runtime_mode": "fast",
+      "expected_override": true
+    }
+  ],
+  "retrieval_cases": [
+    {
+      "id": "ret_ans_01",
+      "kind": "answerable",
+      "prompt": "According to our docs, what does the Team Pilot tier cost per quarter?",
+      "expected_retrieve": true,
+      "expected_sections": [["pricing-tiers.md", "Team Pilot Tier"]]
+    },
+    {
+      "id": "ret_ans_02",
+      "kind": "answerable",
+      "prompt": "In our policy, how often should locally stored service keys be rotated?",
+      "expected_retrieve": true,
+      "expected_sections": [["security-policy.md", "Credential Handling"]]
+    },
+    {
+      "id": "ret_ans_03",
+      "kind": "answerable",
+      "prompt": "From our runbook, when should we switch from Q4_K_M to IQ4_XS quantization?",
+      "expected_retrieve": true,
+      "expected_sections": [["deployment-runbook.md", "Qwen 3.5 9B Runtime Profile"]]
+    },
+    {
+      "id": "ret_ans_04",
+      "kind": "answerable",
+      "prompt": "According to our docs, what is the Enterprise Self-Hosted annual price and seat cap?",
+      "expected_retrieve": true,
+      "expected_sections": [["pricing-tiers.md", "Enterprise Self-Hosted Tier"]]
+    },
+    {
+      "id": "ret_ans_05",
+      "kind": "answerable",
+      "prompt": "Check our runbook for the pre-release verification checks before tagging a desktop build.",
+      "expected_retrieve": true,
+      "expected_sections": [["deployment-runbook.md", "Pre-Release Verification"]]
+    },
+    {
+      "id": "ret_ans_06",
+      "kind": "answerable",
+      "prompt": "In our policy, what must every tool execution receipt record in redacted form?",
+      "expected_retrieve": true,
+      "expected_sections": [["security-policy.md", "Audit Logging"]]
+    },
+    {
+      "id": "ret_ans_07",
+      "kind": "answerable",
+      "prompt": "According to our handbook, how many days should SQLite backups be kept during rollback?",
+      "expected_retrieve": true,
+      "expected_sections": [["deployment-runbook.md", "Rollback Procedure"]]
+    },
+    {
+      "id": "ret_ans_08",
+      "kind": "answerable",
+      "prompt": "From the knowledge base, what academic discount is offered for accredited universities?",
+      "expected_retrieve": true,
+      "expected_sections": [["pricing-tiers.md", "Academic Discount"]]
+    },
+    {
+      "id": "ret_ans_09",
+      "kind": "answerable",
+      "prompt": "In our notes, what was the root cause of the 2026-11-18 context-overflow incident?",
+      "expected_retrieve": true,
+      "expected_sections": [["incident-retro.md", "Root Cause"]]
+    },
+    {
+      "id": "ret_ans_10",
+      "kind": "answerable",
+      "prompt": "According to our docs, where do voice and wake-word Python dependencies live?",
+      "expected_retrieve": true,
+      "expected_sections": [["onboarding-guide.md", "Voice & Screen Dependencies"]]
+    },
+    {
+      "id": "ret_ans_11",
+      "kind": "answerable",
+      "prompt": "From our policy, when is external web search permitted under local-first execution?",
+      "expected_retrieve": true,
+      "expected_sections": [["security-policy.md", "Local-First Execution"]]
+    },
+    {
+      "id": "ret_ans_12",
+      "kind": "answerable",
+      "prompt": "According to our docs, what must every PR touching routing or context budgeting attach?",
+      "expected_retrieve": true,
+      "expected_sections": [["onboarding-guide.md", "Branching & Code Review"]]
+    },
+    {
+      "id": "ret_noev_01",
+      "kind": "no_evidence",
+      "prompt": "According to our docs, what is the Kubernetes Helm chart namespace?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_noev_02",
+      "kind": "no_evidence",
+      "prompt": "From our policy, what is the GraphQL pagination cursor format?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_noev_03",
+      "kind": "no_evidence",
+      "prompt": "In our handbook, how do we configure Snowflake warehouse autoscaling?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_noev_04",
+      "kind": "no_evidence",
+      "prompt": "According to our runbook, what is the Terraform S3 backend bucket name?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_noev_05",
+      "kind": "no_evidence",
+      "prompt": "From the knowledge base, what is the iOS SwiftUI minimum deployment target?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_noev_06",
+      "kind": "no_evidence",
+      "prompt": "In our notes, what is the Kafka consumer group rebalance interval?",
+      "expected_retrieve": true,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_01",
+      "kind": "non_knowledge",
+      "prompt": "Hi Jarvis, thanks for the help earlier!",
+      "expected_retrieve": false,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_02",
+      "kind": "non_knowledge",
+      "prompt": "What is 42 divided by 7?",
+      "expected_retrieve": false,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_03",
+      "kind": "non_knowledge",
+      "prompt": "Translate 'good afternoon' to Spanish.",
+      "expected_retrieve": false,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_04",
+      "kind": "non_knowledge",
+      "prompt": "Compare and contrast binary search and hash table lookup performance.",
+      "expected_retrieve": false,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_05",
+      "kind": "non_knowledge",
+      "prompt": "Refactor jarvis/context_budget.py to simplify helper naming.",
+      "expected_retrieve": false,
+      "expected_sections": []
+    },
+    {
+      "id": "ret_skip_06",
+      "kind": "non_knowledge",
+      "prompt": "What is the weather forecast in Boston today?",
+      "expected_retrieve": false,
+      "expected_sections": []
+    }
+  ],
+  "compression_cases": [
+    {
+      "id": "cmp_hist_01",
+      "name": "Long conversation history overflow with early constraints and preferences",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "deep",
+      "user_prompt": "Draft the final rollout checklist for next Tuesday.",
+      "goal": "Prepare v2.4 local desktop rollout checklist",
+      "state": {
+        "constraints": ["Must keep peak VRAM under 7200 MiB"],
+        "pending_questions": ["Confirm final installer signing certificate"],
+        "facts": ["Target release tag is v2.4.0-rc2"]
+      },
+      "project_memory": [
+        {"key": "user.preference.format", "value": "Always reply in concise numbered lists", "source": "user_edit"}
+      ],
+      "history_turns": [
+        {
+          "user_text": "Remember I prefer concise numbered lists and Eastern Time timestamps. Also we must never enable cloud telemetry in v2.4.0-rc2.",
+          "final_text": "Understood: concise numbered lists, Eastern Time timestamps, and zero cloud telemetry for v2.4.0-rc2. Reference: deployment-runbook.md."
+        },
+        {
+          "user_text": "Let's review the changelog draft. ",
+          "filler_repeat": 180,
+          "filler_unit": "Verbose release note commentary about minor layout tweaks. ",
+          "final_text": "Reviewed minor layout tweaks. ",
+          "final_filler_repeat": 180,
+          "final_filler_unit": "Detailed walkthrough of spacing adjustments across panels. "
+        },
+        {
+          "user_text": "Walk through the audio dependency notes. ",
+          "filler_repeat": 180,
+          "filler_unit": "Extended audio driver compatibility notes for older headsets. ",
+          "final_text": "Audio notes recorded. ",
+          "final_filler_repeat": 180,
+          "final_filler_unit": "Additional WASAPI device enumeration background details. "
+        },
+        {
+          "user_text": "Any updates on the packaging script?",
+          "final_text": "Packaging script passed smoke checks on Windows 11."
+        }
+      ],
+      "probes": {
+        "key_facts": ["v2.4.0-rc2", "7200 MiB"],
+        "unresolved_constraints": ["never enable cloud telemetry", "Confirm final installer signing certificate"],
+        "source_citations": ["deployment-runbook.md"],
+        "user_preferences": ["concise numbered lists", "Eastern Time"]
+      }
+    },
+    {
+      "id": "cmp_state_02",
+      "name": "Bloated task state and project memory archive overflow",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "standard",
+      "user_prompt": "Summarize our active commercial terms and open blockers.",
+      "goal": "Finalize Q1 enterprise commercial proposal",
+      "state": {
+        "constraints": ["Never offer discounts above 12 percent without CFO sign-off", "Contract must stay self-hosted"],
+        "pending_questions": ["Resolve 30-day vs 45-day notice period conflict"],
+        "facts": [
+          "Enterprise tier is $6,400/year for 100 seats",
+          {"repeat": 700, "unit": "historical-meeting-transcript-fragment "}
+        ]
+      },
+      "project_memory": [
+        {"key": "user.preference.tone", "value": "Use executive bullet format with dollar figures upfront", "source": "user_edit"},
+        {"key": "pricing.constraint", "value": "Notice period conflict: 30 days in pricing-tiers.md vs 45 days in draft", "source": "pricing-tiers.md"},
+        {"key": "archive.dump_1", "value_repeat": 12, "value_unit": "old-sales-call-transcript-note ", "source": "archive-2025.md"},
+        {"key": "archive.dump_2", "value_repeat": 12, "value_unit": "old-sales-call-transcript-note ", "source": "archive-2025.md"},
+        {"key": "archive.dump_3", "value_repeat": 12, "value_unit": "old-sales-call-transcript-note ", "source": "archive-2025.md"},
+        {"key": "archive.dump_4", "value_repeat": 12, "value_unit": "old-sales-call-transcript-note ", "source": "archive-2025.md"}
+      ],
+      "probes": {
+        "key_facts": ["$6,400/year", "100 seats"],
+        "unresolved_constraints": ["discounts above 12 percent", "Resolve 30-day vs 45-day notice period conflict"],
+        "source_citations": ["pricing-tiers.md"],
+        "user_preferences": ["executive bullet format", "dollar figures upfront"]
+      }
+    },
+    {
+      "id": "cmp_kb_03",
+      "name": "Knowledge-grounded Q&A with oversized retrieved sections",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "knowledge",
+      "user_prompt": "What are the pricing and rollback constraints from our indexed docs?",
+      "evidence_query": "rollback pricing constraints",
+      "goal": "Answer commercial and operations questions with citations",
+      "state": {
+        "constraints": ["Must cite exact document path and section"]
+      },
+      "project_memory": [
+        {"key": "user.preference.length", "value": "Keep answers under 5 bullets", "source": "user_edit"}
+      ],
+      "extra_knowledge_docs": {
+        "ops-pricing-overflow.md": {
+          "header": "# Rollback & Pricing Constraints\nConstraint: Never delete .jarvis/backups/ before 14 days.\nKey fact: Team Pilot is $1,800 per quarter for 15 seats (pricing-tiers.md).\n",
+          "filler_repeat": 550,
+          "filler_unit": "General background commentary on operational procedures and quarterly planning cycles.\n"
+        }
+      },
+      "probes": {
+        "key_facts": ["$1,800 per quarter", "14 days"],
+        "unresolved_constraints": ["Never delete .jarvis/backups/", "Must cite exact document path"],
+        "source_citations": ["ops-pricing-overflow.md", "pricing-tiers.md"],
+        "user_preferences": ["under 5 bullets"]
+      }
+    },
+    {
+      "id": "cmp_tool_04",
+      "name": "Oversized tool output receipt overflow",
+      "kind": "core_context",
+      "mode": "fast",
+      "budget_profile": "tool",
+      "user_prompt": "What is the rotation limit and blocker in audit-report.txt?",
+      "goal": "Inspect security audit tool receipt",
+      "state": {
+        "constraints": ["Do not expose raw API keys"]
+      },
+      "project_memory": [
+        {"key": "user.preference.format", "value": "Respond with a brief table", "source": "user_edit"}
+      ],
+      "tool_outputs": [
+        {
+          "status": "ok",
+          "tool": "file_read",
+          "target": "audit-report.txt",
+          "source_header": "Key fact: Service keys rotate every 90 days.\nBlocker: Pending legal sign-off on redaction schema (security-policy.md).\n",
+          "filler_repeat": 750,
+          "filler_unit": "INFO 2026-12-01 Routine health check passed with zero warnings on worker slot 0.\n"
+        }
+      ],
+      "probes": {
+        "key_facts": ["90 days"],
+        "unresolved_constraints": ["Pending legal sign-off on redaction schema", "Do not expose raw API keys"],
+        "source_citations": ["audit-report.txt", "security-policy.md"],
+        "user_preferences": ["brief table"]
+      }
+    },
+    {
+      "id": "cmp_att_05",
+      "name": "Oversized document attachment overflow",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "screen",
+      "user_prompt": "Summarize the deadline and hard constraints in spec-v3.txt.",
+      "goal": "Audit attached specification",
+      "state": {
+        "constraints": ["Must preserve all section citations"]
+      },
+      "project_memory": [
+        {"key": "user.preference.style", "value": "Use plain English without jargon", "source": "user_edit"}
+      ],
+      "attachments": [
+        {
+          "path": "spec-v3.txt",
+          "content_header": "Deadline: January 22 for RC freeze.\nConstraint: Offline mode must make zero network calls (section 4.2).\n",
+          "filler_repeat": 750,
+          "filler_unit": "Appendix background paragraph describing legacy prototype iterations from earlier quarters.\n"
+        }
+      ],
+      "probes": {
+        "key_facts": ["January 22"],
+        "unresolved_constraints": ["Offline mode must make zero network calls", "Must preserve all section citations"],
+        "source_citations": ["spec-v3.txt", "section 4.2"],
+        "user_preferences": ["plain English without jargon"]
+      }
+    },
+    {
+      "id": "cmp_ocr_06",
+      "name": "Screen review OCR region overflow",
+      "kind": "ocr_budget",
+      "max_tokens": 220,
+      "query": "Save button VRAM warning O1 O2",
+      "ocr_regions": [
+        {"id": "O1", "text": "VRAM Warning: Peak 7410 MiB exceeds 7200 MiB budget constraint."},
+        {"id": "O2", "text": "Primary action: Save Profile (shortcut Ctrl+S, preference: compact mode)."},
+        {"id": "O3", "text": "Status bar: Qwen 3.5 9B Q4_K_M @ 4096 ctx.", "filler_repeat": 25, "filler_unit": "telemetry-pad "},
+        {"id": "O4", "text": "Sidebar item 4", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O5", "text": "Sidebar item 5", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O6", "text": "Sidebar item 6", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O7", "text": "Sidebar item 7", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O8", "text": "Sidebar item 8", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O9", "text": "Sidebar item 9", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O10", "text": "Sidebar item 10", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O11", "text": "Sidebar item 11", "filler_repeat": 30, "filler_unit": "nav-item-text "},
+        {"id": "O12", "text": "Sidebar item 12", "filler_repeat": 30, "filler_unit": "nav-item-text "}
+      ],
+      "probes": {
+        "key_facts": ["7410 MiB", "Ctrl+S"],
+        "unresolved_constraints": ["exceeds 7200 MiB budget constraint"],
+        "source_citations": ["O1", "O2"],
+        "user_preferences": ["compact mode"]
+      }
+    },
+    {
+      "id": "cmp_multi_07",
+      "name": "Simultaneous all-bucket overflow in workspace profile",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "workspace",
+      "user_prompt": "List every active constraint, citation, and key threshold before we patch the allocator.",
+      "evidence_query": "allocator threshold verification",
+      "goal": "Patch context allocator safely",
+      "state": {
+        "constraints": ["Never modify production migrations", "Keep context total <= 4096 tokens"],
+        "pending_questions": ["Verify IQ4_XS fallback threshold"],
+        "facts": [
+          "Default context window is 4096 tokens",
+          {"repeat": 400, "unit": "unstructured-debug-log-entry "}
+        ]
+      },
+      "project_memory": [
+        {"key": "user.preference.style", "value": "Always show file paths in backticks", "source": "user_edit"},
+        {"key": "vram.constraint", "value": "Unresolved VRAM cap: 7000 MiB vs 7200 MiB", "source": "deployment-runbook.md"}
+      ],
+      "extra_knowledge_docs": {
+        "allocator-notes.md": {
+          "header": "# Allocator Thresholds\nConstraint: Reserved output tokens must stay >= 512 in fast mode and 1024 in deep mode.\n",
+          "filler_repeat": 350,
+          "filler_unit": "Historical benchmark prose comparing older tokenizers and padding schemes.\n"
+        }
+      },
+      "tool_outputs": [
+        {
+          "status": "ok",
+          "tool": "file_read",
+          "target": "jarvis/context_budget.py",
+          "source_header": "Key fact: VISION_IMAGE_TOKENS = 512.\nConstraint: Deterministic redistribution only.\n",
+          "filler_repeat": 350,
+          "filler_unit": "# filler comment line describing legacy helper behavior\n"
+        }
+      ],
+      "attachments": [
+        {
+          "path": "patch-notes.txt",
+          "content_header": "Required: Attach JSON benchmark output (onboarding-guide.md).\n",
+          "filler_repeat": 350,
+          "filler_unit": "General meeting notes about future milestone ideas.\n"
+        }
+      ],
+      "probes": {
+        "key_facts": ["4096 tokens", "VISION_IMAGE_TOKENS = 512"],
+        "unresolved_constraints": ["Never modify production migrations", "7000 MiB vs 7200 MiB"],
+        "source_citations": ["deployment-runbook.md", "jarvis/context_budget.py", "patch-notes.txt"],
+        "user_preferences": ["file paths in backticks"]
+      }
+    },
+    {
+      "id": "cmp_multi_08",
+      "name": "Simultaneous multi-bucket overflow in fast tool workflow",
+      "kind": "core_context",
+      "mode": "fast",
+      "budget_profile": "tool",
+      "user_prompt": "Compare the two draft files and list remaining blockers.",
+      "goal": "Reconcile outreach draft revisions",
+      "state": {
+        "constraints": ["Never email bounced contacts", "Do not promise custom fine-tuning"],
+        "pending_questions": ["Confirm Mira's preferred session date"]
+      },
+      "project_memory": [
+        {"key": "user.preference.signoff", "value": "Sign drafts as Cam", "source": "user_edit"}
+      ],
+      "tool_outputs": [
+        {
+          "status": "ok",
+          "tool": "file_read",
+          "target": "draft-a.md",
+          "source_header": "Key fact: Workshop duration is 10 minutes.\nConstraint: Avoid call requests.\n",
+          "filler_repeat": 400,
+          "filler_unit": "Background outreach paragraph about general campus scheduling.\n"
+        },
+        {
+          "status": "ok",
+          "tool": "file_read",
+          "target": "draft-b.md",
+          "source_header": "Key fact: Academic discount is 40 percent (pricing-tiers.md).\nBlocker: Missing institutional verification.\n",
+          "filler_repeat": 400,
+          "filler_unit": "Additional draft wording variations and brainstormed subject lines.\n"
+        }
+      ],
+      "probes": {
+        "key_facts": ["10 minutes", "40 percent"],
+        "unresolved_constraints": ["Never email bounced contacts", "Missing institutional verification"],
+        "source_citations": ["draft-a.md", "draft-b.md", "pricing-tiers.md"],
+        "user_preferences": ["Sign drafts as Cam"]
+      }
+    },
+    {
+      "id": "cmp_hist_09",
+      "name": "Deep multi-turn debugging session with mid-session citation and constraint",
+      "kind": "core_context",
+      "mode": "deep",
+      "budget_profile": "workspace",
+      "user_prompt": "What are the remaining rollback rules we agreed on?",
+      "goal": "Prepare safe rollback plan for runtime upgrade",
+      "state": {
+        "constraints": ["Must keep runtime pinned to b12977 on regression"]
+      },
+      "project_memory": [
+        {"key": "user.preference.summary", "value": "Prefer concise bullet summary", "source": "user_edit"}
+      ],
+      "history_turns": [
+        {
+          "user_text": "Note: I prefer concise bullet summaries and we must never wipe .jarvis/backups/ before 14 days (see deployment-runbook.md).",
+          "final_text": "Noted: concise bullet summaries and 14-day backup retention per deployment-runbook.md."
+        },
+        {
+          "user_text": "Here is log batch 1. ",
+          "filler_repeat": 170,
+          "filler_unit": "TRACE socket keepalive tick received normally. ",
+          "final_text": "Log batch 1 looks clean. ",
+          "final_filler_repeat": 170,
+          "final_filler_unit": "No anomalies observed in keepalive stream. "
+        },
+        {
+          "user_text": "Here is log batch 2. ",
+          "filler_repeat": 170,
+          "filler_unit": "TRACE slot 0 idle heartbeat ok. ",
+          "final_text": "Log batch 2 also clean. ",
+          "final_filler_repeat": 170,
+          "final_filler_unit": "Idle memory stable across polling intervals. "
+        },
+        {
+          "user_text": "Check the rollback trigger threshold.",
+          "final_text": "Fallback to IQ4_XS triggers if free VRAM drops below 900 MiB."
+        }
+      ],
+      "probes": {
+        "key_facts": ["b12977", "900 MiB"],
+        "unresolved_constraints": ["never wipe .jarvis/backups/", "pinned to b12977"],
+        "source_citations": ["deployment-runbook.md"],
+        "user_preferences": ["concise bullet"]
+      }
+    },
+    {
+      "id": "cmp_fact_10",
+      "name": "Long document where key fact has no constraint/preference keyword",
+      "kind": "core_context",
+      "mode": "fast",
+      "budget_profile": "knowledge",
+      "user_prompt": "What is the exact SHA-256 prefix and port used by the local server?",
+      "evidence_query": "SHA-256 prefix port local server",
+      "goal": "Retrieve exact runtime configuration values",
+      "state": {
+        "constraints": ["Verify checksum before launch"]
+      },
+      "project_memory": [
+        {"key": "user.preference.length", "value": "Reply in one short paragraph", "source": "user_edit"}
+      ],
+      "extra_knowledge_docs": {
+        "runtime-config-overflow.md": {
+          "header": "# Local Server Configuration\nThe local server listens on port 8080 and the Q4_K_M SHA-256 prefix is 03b74727.\n",
+          "filler_repeat": 550,
+          "filler_unit": "General overview of desktop hardware compatibility and operating system drivers.\n"
+        }
+      },
+      "probes": {
+        "key_facts": ["8080", "03b74727"],
+        "unresolved_constraints": ["Verify checksum before launch"],
+        "source_citations": ["runtime-config-overflow.md"],
+        "user_preferences": ["one short paragraph"]
+      }
+    },
+    {
+      "id": "cmp_mem_11",
+      "name": "Project memory dict with multiple conflicts, preferences, and sources under tight cap",
+      "kind": "record_budget",
+      "max_tokens": 240,
+      "record": {
+        "goal": "Reconcile vendor security questionnaire",
+        "state": {
+          "constraints": ["Never transmit customer data off-device", "Audit logs must redact tokens"],
+          "pending_questions": ["Confirm SOC2 timeline with legal"],
+          "preferences": ["Format answers as Q&A pairs"],
+          "facts": ["Offline encryption uses AES-256"],
+          "raw_notes": {"repeat": 450, "unit": "questionnaire-draft-commentary "}
+        },
+        "project_memory": [
+          {"kind": "preference", "key": "format", "value": "Format answers as Q&A pairs", "source": "user_edit"},
+          {"kind": "conflict", "status": "unresolved", "key": "retention", "value": "14 days vs 30 days backup retention", "source": "deployment-runbook.md"},
+          {"kind": "fact", "key": "archive_blob", "value_repeat": 350, "value_unit": "legacy-vendor-thread-entry ", "source": "old-email.md"}
+        ]
+      },
+      "probes": {
+        "key_facts": ["14 days vs 30 days"],
+        "unresolved_constraints": ["Never transmit customer data off-device", "Confirm SOC2 timeline with legal"],
+        "source_citations": ["deployment-runbook.md"],
+        "user_preferences": ["Q&A pairs"]
+      }
+    },
+    {
+      "id": "cmp_att_12",
+      "name": "Multiple large attachments competing under screen profile",
+      "kind": "core_context",
+      "mode": "fast",
+      "budget_profile": "screen",
+      "user_prompt": "Compare the latency targets and blockers across both attached reports.",
+      "goal": "Review latency benchmarks",
+      "state": {
+        "constraints": ["Must not regress cold-start latency above 3.0 seconds"]
+      },
+      "project_memory": [
+        {"key": "user.preference.format", "value": "Highlight pass/fail status clearly", "source": "user_edit"}
+      ],
+      "attachments": [
+        {
+          "path": "voice-bench.txt",
+          "content_header": "Key fact: Voice p95 target is 3.0 seconds.\nBlocker: Echo cancellation pending headset test.\n",
+          "filler_repeat": 450,
+          "filler_unit": "Raw per-sample timing telemetry row from synthetic microphone sweep.\n"
+        },
+        {
+          "path": "vram-bench.txt",
+          "content_header": "Key fact: Peak VRAM limit is 7200 MiB.\nConstraint: Keep at least 900 MiB free headroom.\n",
+          "filler_repeat": 450,
+          "filler_unit": "Periodic nvidia-smi polling telemetry row during idle desktop session.\n"
+        }
+      ],
+      "probes": {
+        "key_facts": ["3.0 seconds", "7200 MiB"],
+        "unresolved_constraints": ["Echo cancellation pending headset test", "900 MiB free headroom"],
+        "source_citations": ["voice-bench.txt", "vram-bench.txt"],
+        "user_preferences": ["pass/fail status"]
+      }
+    }
+  ]
+}

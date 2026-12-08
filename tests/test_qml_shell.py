@@ -1,0 +1,543 @@
+"""QML shell smoke tests, model roleNames verification, performance, and runtime boundary tests."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import os
+from pathlib import Path
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from jarvis.config import Config
+from jarvis.qml_app import create_qml_shell
+from jarvis.qml_bridge.app_state import format_relative_time
+from jarvis.qml_bridge.chat_vm import parse_structured_blocks
+from jarvis.qt_app import build_parser
+from jarvis.runtime_events import (
+    EvidenceReadyEvent,
+    PermissionRequestedEvent,
+    PermissionResolvedEvent,
+    RunCompletedEvent,
+    RunStartedEvent,
+    TokenDeltaEvent,
+)
+from jarvis.ui.command_palette_model import PaletteListModel
+from jarvis.ui.history_model import HistoryItem, HistoryListModel
+from jarvis.ui.knowledge_workspace_model import (
+    ActiveTurnContextModel,
+    IndexedDocumentsModel,
+    MemoryRecordsModel,
+    RetrievalResultsModel,
+)
+from jarvis.ui.shell import ShellContext
+from jarvis.ui.transcript_model import TranscriptListModel
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    assert isinstance(app, QApplication)
+    return app
+
+
+@pytest.fixture()
+def qml_session(qapp: QApplication, tmp_path: Path):
+    cfg = replace(Config.load(Path("jarvis.toml")), state_dir=tmp_path)
+    ctx = ShellContext.create(cfg, create_runtime=False, auto_connect_quit=False)
+    session = create_qml_shell(
+        ctx,
+        theme_mode="dark",
+        enable_system_tray=False,
+        enable_mica=False,
+        show_window=False,
+        app=qapp,
+    )
+    yield session
+    session.close()
+    ctx.adapter.shutdown()
+    qapp.processEvents()
+
+
+def test_qml_engine_loads_zero_warnings(qml_session) -> None:
+    assert qml_session.root_window is not None
+    assert qml_session.warnings == []
+    assert qml_session.workspace_vm is not None
+    assert qml_session.overlay_vm is not None
+
+
+def test_all_models_expose_valid_role_names() -> None:
+    expected = [
+        (HistoryListModel(), {b"title", b"roleTag", b"status", b"taskId", b"subtitle"}),
+        (TranscriptListModel(), {b"uid", b"sender", b"text", b"status", b"isStreaming"}),
+        (IndexedDocumentsModel(), {b"docPath", b"sectionCount", b"flag", b"flagDetail"}),
+        (RetrievalResultsModel(), {b"docPath", b"heading", b"location", b"snippet"}),
+        (MemoryRecordsModel(), {b"memKey", b"memValue", b"status", b"flag"}),
+        (ActiveTurnContextModel(), {b"category", b"title", b"detail", b"provenance"}),
+        (PaletteListModel(), {b"itemKey", b"title", b"subtitle", b"category", b"iconName"}),
+    ]
+    for model, required in expected:
+        names = set(model.roleNames().values())
+        assert required.issubset(names), f"{type(model).__name__} missing roles: {required - names}"
+
+
+def test_structured_markdown_block_parser() -> None:
+    md = "Here is a function:\n\n```python\ndef add(a, b):\n    return a + b\n```\n\nDone."
+    blocks = parse_structured_blocks(md, theme_mode="dark")
+    kinds = [b["kind"] for b in blocks]
+    assert "prose" in kinds
+    assert "code" in kinds
+    code_blocks = [b for b in blocks if b["kind"] == "code"]
+    assert len(code_blocks) == 1
+    assert code_blocks[0]["language"] == "python"
+    assert "def add(a, b):" in code_blocks[0]["rawText"]
+    assert "<span" in code_blocks[0]["htmlBody"]
+
+
+def test_responsive_breakpoints_and_theme_modes(qml_session, qapp: QApplication) -> None:
+    win = qml_session.root_window
+    assert win is not None
+    win.show()
+    qapp.processEvents()
+
+    for width in (500, 1100, 1600):
+        win.resize(width, 720)
+        qapp.processEvents()
+        assert bool(win.property("isCompactWidth")) is (width < 720)
+        if width < 720:
+            assert qml_session.app_state.sidebarOpen is False
+
+    for theme in ("dark", "light", "high_contrast"):
+        qml_session.app_state.setThemeMode(theme)
+        qapp.processEvents()
+        assert qml_session.app_state.themeMode == theme
+
+    for tab in ("knowledge", "memory", "tasks", "diffs", "diagnostics"):
+        qml_session.app_state.openWorkspaceTab(tab)
+        qapp.processEvents()
+        assert qml_session.app_state.activeWorkspaceTab == tab
+        assert qml_session.app_state.drawerOpen is True
+
+    assert qml_session.warnings == []
+
+
+def test_history_5500_items_load_and_filter_fast(qml_session) -> None:
+    items = [
+        HistoryItem(
+            task_id=i,
+            goal=f"Project milestone #{i} {'alpha' if i % 500 == 0 else 'beta'}",
+            role="admin",
+            status="active",
+            subtitle="General · Active",
+            search_text=f"project milestone #{i} {'alpha' if i % 500 == 0 else 'beta'} admin active",
+        )
+        for i in range(1, 5601)
+    ]
+    t0 = time.perf_counter()
+    qml_session.chat_vm._history_source.set_items(items)
+    qml_session.chat_vm.setHistoryQuery("alpha")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert qml_session.chat_vm.historyCount == 11
+    assert elapsed_ms < 500.0
+
+
+def test_streaming_60_tok_s_and_approvals(qml_session, qapp: QApplication) -> None:
+    adapter = qml_session.context.adapter
+    adapter.run_started.emit(RunStartedEvent(run_id="r-stream", turn_id="t-stream", kind="turn"))
+    for i in range(60):
+        adapter.token_delta.emit(TokenDeltaEvent(run_id="r-stream", turn_id="t-stream", text=f"tok{i} "))
+    adapter.evidence_ready.emit(
+        EvidenceReadyEvent(
+            run_id="r-stream",
+            turn_id="t-stream",
+            links=({"label": "Spec Doc", "target": "docs/spec.md", "location": "L1-L20"},),
+        )
+    )
+    adapter.permission_requested.emit(
+        PermissionRequestedEvent(
+            request_id="req-1",
+            run_id="r-stream",
+            turn_id="t-stream",
+            tool="workspace_apply",
+            summary="Apply edit to app.py",
+            details="--- a/app.py\n+++ b/app.py",
+        )
+    )
+    qapp.processEvents()
+
+    assert qml_session.chat_vm.transcriptModel.rowCount() == 1
+    assert qml_session.workspace_vm.pendingApprovalCount == 1
+
+    adapter.permission_resolved.emit(
+        PermissionResolvedEvent(
+            request_id="req-1",
+            run_id="r-stream",
+            turn_id="t-stream",
+            decision="approved",
+        )
+    )
+    adapter.run_completed.emit(RunCompletedEvent(run_id="r-stream", turn_id="t-stream", status="ok"))
+    qapp.processEvents()
+
+    assert qml_session.workspace_vm.pendingApprovalCount == 0
+    msg = qml_session.chat_vm.transcriptModel.message_at(0)
+    assert msg is not None
+    assert "tok59" in msg.text
+    assert msg.permission is not None and msg.permission.status == "approved"
+    assert qml_session.warnings == []
+
+
+def test_command_palette_and_voice_hud(qml_session, qapp: QApplication) -> None:
+    ov = qml_session.overlay_vm
+    ov.openPalette()
+    assert ov.paletteOpen is True
+    ov.setPaletteQuery("@vision")
+    assert ov.paletteModel.rowCount() >= 1
+    ov.executePaletteIndex(0)
+    qapp.processEvents()
+    assert ov.paletteOpen is False
+    assert qml_session.composer_vm.rolePreset == "vision"
+
+    ov.triggerVoiceHud()
+    assert ov.voiceHudVisible is True
+    assert ov.voiceState == "listening"
+    ov.bargeInCancel()
+    assert ov.voiceHudVisible is False
+    assert ov.voiceState == "idle"
+    assert qml_session.warnings == []
+
+
+def test_cli_ui_flag_and_relative_time() -> None:
+    args_default = build_parser().parse_args([])
+    assert args_default.ui == "qml"
+    args_qml = build_parser().parse_args(["--ui", "qml"])
+    assert args_qml.ui == "qml"
+    args_widgets = build_parser().parse_args(["--ui", "widgets"])
+    assert args_widgets.ui == "widgets"
+    assert format_relative_time("") == "Never"
+
+
+def test_strict_runtime_separation_no_qt_imports() -> None:
+    import ast
+
+    protected = (
+        Path("jarvis/core.py"),
+        Path("jarvis/turns.py"),
+        Path("jarvis/routing.py"),
+        Path("jarvis/context_budget.py"),
+        Path("jarvis/resource_governor.py"),
+        Path("jarvis/runtime_controller.py"),
+    )
+    for path in protected:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("PySide6"), f"Qt import in {path}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("PySide6"), f"Qt import in {path}"
+
+
+def test_right_drawer_and_sidebar_actually_open_and_reopen(qml_session, qapp: QApplication) -> None:
+    from PySide6.QtCore import QObject
+
+    win = qml_session.root_window
+    assert win is not None
+    win.resize(1180, 760)
+    win.show()
+    qapp.processEvents()
+
+    right_drawer = win.findChild(QObject, "rightDrawer")
+    docked_sidebar = win.findChild(QObject, "dockedSidebar")
+    assert right_drawer is not None
+    assert docked_sidebar is not None
+
+    def _wait_until(predicate, timeout_s: float = 0.6) -> bool:
+        deadline = time.perf_counter() + timeout_s
+        while time.perf_counter() < deadline:
+            qapp.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.015)
+        qapp.processEvents()
+        return bool(predicate())
+
+    # Initially right drawer is closed
+    assert qml_session.app_state.drawerOpen is False
+
+    # Clicking every right-hand menu tab must actually make rightDrawer visible with width > 0
+    for tab in ("knowledge", "memory", "tasks", "diffs", "diagnostics"):
+        qml_session.app_state.openWorkspaceTab(tab)
+        assert _wait_until(lambda: bool(right_drawer.property("visible")) and float(right_drawer.property("width")) > 100.0)
+        assert qml_session.app_state.activeWorkspaceTab == tab
+
+    # Clicking the active tab again closes the drawer, and clicking it a third time reopens it
+    qml_session.app_state.openWorkspaceTab("diagnostics")
+    assert _wait_until(lambda: not bool(right_drawer.property("visible")) and float(right_drawer.property("width")) == 0.0)
+    qml_session.app_state.openWorkspaceTab("diagnostics")
+    assert _wait_until(lambda: bool(right_drawer.property("visible")) and float(right_drawer.property("width")) > 100.0)
+
+    # Collapsing and reopening dockedSidebar must not deadlock at visible=false
+    qml_session.app_state.setSidebarOpen(False)
+    assert _wait_until(lambda: not bool(docked_sidebar.property("visible")) and float(docked_sidebar.property("width")) == 0.0)
+    qml_session.app_state.setSidebarOpen(True)
+    assert _wait_until(lambda: bool(docked_sidebar.property("visible")) and float(docked_sidebar.property("width")) > 100.0)
+    assert qml_session.warnings == []
+
+
+def test_model_switching_updates_app_state_diagnostics_and_palette(qml_session, qapp: QApplication) -> None:
+    app_state = qml_session.app_state
+    ws = qml_session.workspace_vm
+    ov = qml_session.overlay_vm
+
+    models = app_state.availableModels
+    assert len(models) >= 2
+    initial_id = app_state.activeModelId
+    target = next(m for m in models if m["id"] != initial_id)
+
+    app_state.selectModel(target["id"])
+    qapp.processEvents()
+
+    assert app_state.activeModelId == target["id"]
+    assert app_state.modelName == target["name"]
+    assert any(m["id"] == target["id"] and m["active"] for m in app_state.availableModels)
+    assert any(row["label"] == "Active Model" and row["value"] == target["name"] for row in ws.diagnosticsRows)
+
+    # Command palette also exposes models and can switch back
+    ov.openPalette()
+    ov.setPaletteQuery(initial_id)
+    assert ov.paletteModel.rowCount() >= 1
+    ov.executePaletteIndex(0)
+    qapp.processEvents()
+    assert app_state.activeModelId == initial_id
+    assert qml_session.warnings == []
+
+
+def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None:
+    app_state = qml_session.app_state
+
+    # Switch to a MoE model and verify tuning metadata is exposed to QML
+    app_state.selectModel("gemma-4-26b-a4b")
+    qapp.processEvents()
+
+    tuning = app_state.activeModelTuning
+    assert tuning["modelId"] == "gemma-4-26b-a4b"
+    assert tuning["isMoe"] is True
+    assert tuning["moeLayers"] == 30
+    assert tuning["contextLength"] >= 8192
+
+    # Live preview returns fit summary and rejects out-of-range values
+    preview_ok = app_state.previewModelTuning(
+        {
+            "modelId": "gemma-4-26b-a4b",
+            "contextLength": 16384,
+            "gpuLayers": 99,
+            "moeCpuOffloadAll": False,
+            "moeCpuOffloadLayers": 18,
+            "kvCacheK": "q8_0",
+            "kvCacheV": "q8_0",
+        }
+    )
+    assert preview_ok["error"] == ""
+    assert preview_ok["fitSummary"]
+
+    preview_bad = app_state.previewModelTuning({"modelId": "gemma-4-26b-a4b", "contextLength": 999999})
+    assert preview_bad["fitStatus"] == "error"
+    assert preview_bad["error"]
+
+    # Apply custom context + partial MoE GPU/CPU split
+    app_state.applyModelTuning(
+        {
+            "modelId": "gemma-4-26b-a4b",
+            "contextLength": 16384,
+            "gpuLayers": 99,
+            "moeCpuOffloadAll": False,
+            "moeCpuOffloadLayers": 18,
+            "moeOverrideMode": "ot",
+            "kvCacheK": "q8_0",
+            "kvCacheV": "q8_0",
+            "flashAttn": "on",
+        }
+    )
+    qapp.processEvents()
+
+    updated = app_state.activeModelTuning
+    assert updated["contextLength"] == 16384
+    assert app_state.contextMaxTokens == 16384
+    assert updated["moeCpuOffloadAll"] is False
+    assert updated["moeCpuOffloadLayers"] == 18
+    assert updated["moeOverrideMode"] == "ot"
+
+    # Reset restores hardware-tuned defaults (>= 8192 context)
+    app_state.resetModelTuning("gemma-4-26b-a4b")
+    qapp.processEvents()
+    restored = app_state.activeModelTuning
+    assert restored["contextLength"] >= 8192
+    assert qml_session.warnings == []
+
+
+def test_knowledge_top_level_folder_tree_and_skip_empty_sync(
+    qml_session, qapp: QApplication, tmp_path: Path
+) -> None:
+    from jarvis.knowledge import Knowledge
+
+    ws_vm = qml_session.workspace_vm
+    kn = Knowledge(qml_session.context.state, enable_vectors=False)
+
+    # 1. Selecting an empty folder does not trigger a sync run
+    empty_dir = tmp_path / "empty_kb"
+    empty_dir.mkdir()
+    ws_vm.setKnowledgeFolder(str(empty_dir))
+    qapp.processEvents()
+    assert ws_vm._active_knowledge_sync_run_id is None
+    assert ws_vm.knowledgeDocCount == 0
+    assert ws_vm.knowledgeFolderCount == 0
+
+    # 2. Index a folder with top-level subfolders and a root file
+    kb_dir = tmp_path / "kb"
+    (kb_dir / "docs" / "guides").mkdir(parents=True)
+    (kb_dir / "notes").mkdir(parents=True)
+    (kb_dir / "README.md").write_text("# Root\nTop level overview.\n", encoding="utf-8")
+    (kb_dir / "docs" / "architecture.md").write_text("# Arch\nSystem architecture.\n", encoding="utf-8")
+    (kb_dir / "docs" / "guides" / "setup.md").write_text("# Setup\nHow to install.\n", encoding="utf-8")
+    (kb_dir / "notes" / "meeting.txt").write_text("Meeting notes from Tuesday.\n", encoding="utf-8")
+
+    kn.sync(kb_dir, select=True)
+    qml_session.app_state.openWorkspaceTab("knowledge")
+    ws_vm.refreshKnowledge()
+    qapp.processEvents()
+
+    folders = ws_vm.knowledgeFolders
+    assert [f["name"] for f in folders] == ["docs", "notes", "Root"]
+    assert [f["docCount"] for f in folders] == [2, 1, 1]
+    assert [d["displayPath"] for d in folders[0]["docs"]] == ["architecture.md", "guides/setup.md"]
+    assert folders[2]["isRoot"] is True
+
+    # Tree rows include 3 folder headers + 4 expanded docs = 7 rows
+    assert len(ws_vm.knowledgeTreeRows) == 7
+
+    # Collapsing 'docs' hides its 2 docs while keeping the header
+    ws_vm.toggleKnowledgeFolder("docs")
+    qapp.processEvents()
+    assert len(ws_vm.knowledgeTreeRows) == 5
+    docs_folder = next(f for f in ws_vm.knowledgeFolders if f["name"] == "docs")
+    assert docs_folder["expanded"] is False
+
+    # Re-expanding restores all 7 rows with zero QML warnings
+    ws_vm.toggleKnowledgeFolder("docs")
+    qapp.processEvents()
+    assert len(ws_vm.knowledgeTreeRows) == 7
+    assert qml_session.warnings == []
+
+
+def test_knowledge_multi_folder_code_sync_no_outdated_and_no_chat_pollution(
+    qml_session, qapp: QApplication, tmp_path: Path
+) -> None:
+    import time
+    from jarvis.knowledge import Knowledge
+
+    ws_vm = qml_session.workspace_vm
+    chat_vm = qml_session.chat_vm
+    app_state = qml_session.app_state
+    kn = Knowledge(qml_session.context.state, enable_vectors=False)
+
+    # Create two separate project folders with both docs and source code + a lockfile
+    folder_a = tmp_path / "Imaging"
+    (folder_a / "src").mkdir(parents=True)
+    (folder_a / "README.md").write_text("# Imaging\nAnatomy imaging toolkit.\n", encoding="utf-8")
+    (folder_a / "src" / "engine.py").write_text(
+        "def compute_radiance(intensity: float) -> float:\n    return intensity * 1.5\n",
+        encoding="utf-8",
+    )
+    (folder_a / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+
+    folder_b = tmp_path / "Storefront"
+    (folder_b / "app").mkdir(parents=True)
+    (folder_b / "app" / "metrics.ts").write_text(
+        "export function calculateSellThrough(sold: number, received: number): number { return sold / received; }\n",
+        encoding="utf-8",
+    )
+
+    # 1. Sync folder_a via adapter (real background knowledge_sync run) and verify ChatVM/AppState stay clean
+    initial_messages = chat_vm.messageCount
+    handle = qml_session.context.adapter.submit_knowledge_sync(kn, folder_a, add=True)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if not any(h.run_id == handle.run_id for h in qml_session.context.adapter.controller.active_runs()):
+            break
+        time.sleep(0.02)
+    qapp.processEvents()
+
+    assert chat_vm.messageCount == initial_messages
+    assert app_state.isStreaming is False
+
+    # Code file (.py) was synced and lockfile was excluded
+    with qml_session.context.state.transaction("BEGIN") as db:
+        hits = kn.search(db, "compute_radiance", limit=5)
+    assert any("engine.py" in h["path"] for h in hits)
+    ws_vm.refreshKnowledge()
+    qapp.processEvents()
+    assert ws_vm.knowledgeRootCount == 1
+    assert ws_vm.knowledgeDocCount == 2  # README.md + src/engine.py (not package-lock.json)
+    assert all(
+        row["flag"] == "ok"
+        for row in ws_vm.knowledgeTreeRows
+        if row["kind"] == "doc"
+    )
+
+    # 2. Add second folder (Storefront) alongside Imaging without replacing Imaging
+    kn.sync(folder_b, add=True)
+    ws_vm.refreshKnowledge()
+    qapp.processEvents()
+    assert ws_vm.knowledgeRootCount == 2
+    assert ws_vm.knowledgeDocCount == 3
+    assert [r["label"] for r in ws_vm.knowledgeRoots] == ["Imaging", "Storefront"]
+    assert all(
+        row["flag"] == "ok"
+        for row in ws_vm.knowledgeTreeRows
+        if row["kind"] == "doc"
+    )
+
+    # Both folders are searchable simultaneously (including .ts code in Storefront)
+    with qml_session.context.state.transaction("BEGIN") as db:
+        hits_a = kn.search(db, "compute_radiance", limit=5)
+        hits_b = kn.search(db, "calculateSellThrough", limit=5)
+    assert any("Imaging/src/engine.py" == h["path"] for h in hits_a)
+    assert any("Storefront/app/metrics.ts" == h["path"] for h in hits_b)
+
+    # 3. Remove first folder cleanly via WorkspaceVM slot and verify progress bar reaches 100%
+    ws_vm.removeKnowledgeFolder(str(folder_a))
+    assert ws_vm.knowledgeSyncActive is True
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if not ws_vm.knowledgeSyncActive:
+            break
+        time.sleep(0.02)
+    qapp.processEvents()
+    assert ws_vm.knowledgeSyncActive is False
+    assert ws_vm.knowledgeSyncProgress == 1.0
+    assert ws_vm.knowledgeSyncStage == "Done"
+    assert ws_vm.knowledgeRootCount == 1
+    assert ws_vm.knowledgeDocCount == 1
+    assert [r["label"] for r in ws_vm.knowledgeRoots] == ["Storefront"]
+    assert all(
+        row["flag"] == "ok"
+        for row in ws_vm.knowledgeTreeRows
+        if row["kind"] == "doc"
+    )
+    assert qml_session.warnings == []
+
+
+
+
+

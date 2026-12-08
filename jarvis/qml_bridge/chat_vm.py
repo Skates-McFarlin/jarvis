@@ -1,0 +1,654 @@
+"""Conversation stream, structured block parser, and history view-model for QML."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from typing import Any
+
+from PySide6.QtCore import Property, QModelIndex, QObject, QPersistentModelIndex, Qt, Signal, Slot
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QmlElement, QmlSingleton
+
+from ..context_budget import estimate_tokens
+from ..ui.history_model import HistoryFilterProxyModel, HistoryListModel
+from ..ui.markdown_stream import parse_markdown
+from ..ui.shell import ShellContext
+from ..ui.tokens import DARK_THEME, HIGH_CONTRAST_THEME, LIGHT_THEME, ThemeTokens
+from ..ui.transcript_model import TranscriptListModel, TranscriptMessage
+from ..ui.turn_elements import CitationItem, PermissionCard, ProposedFileChange, ToolActivityItem
+
+QML_IMPORT_NAME = "Jarvis.Bridge"
+QML_IMPORT_MAJOR_VERSION = 1
+
+
+def _theme_tokens_for(theme_mode: str) -> ThemeTokens:
+    if theme_mode == "light":
+        return LIGHT_THEME
+    if theme_mode == "high_contrast":
+        return HIGH_CONTRAST_THEME
+    return DARK_THEME
+
+
+def parse_structured_blocks(text: str, *, theme_mode: str = "dark") -> list[dict[str, Any]]:
+    """Parse Markdown into QML-friendly structured blocks (prose vs code).
+
+    Uses the existing `jarvis.ui.markdown_stream.parse_markdown` syntax highlighter
+    so QML renders syntax-highlighted code blocks with language headers and Copy
+    buttons without relying on QML Text.MarkdownText limitations.
+    """
+    if not text:
+        return []
+    tokens = _theme_tokens_for(theme_mode)
+    parsed = parse_markdown(text, tokens=tokens)
+    blocks: list[dict[str, Any]] = []
+    code_idx = 0
+    for block in parsed:
+        if block.kind == "code":
+            blocks.append(
+                {
+                    "kind": "code",
+                    "language": block.language or "text",
+                    "rawText": block.raw_text,
+                    "htmlBody": block.html_body,
+                    "codeIndex": code_idx,
+                    "lineCount": max(1, block.raw_text.count("\n") + 1),
+                }
+            )
+            code_idx += 1
+        else:
+            blocks.append(
+                {
+                    "kind": "prose",
+                    "subKind": block.kind,
+                    "language": "",
+                    "rawText": block.raw_text,
+                    "htmlBody": block.html_body,
+                    "codeIndex": -1,
+                    "lineCount": max(1, block.raw_text.count("\n") + 1),
+                }
+            )
+    return blocks
+
+
+class QmlTranscriptModel(TranscriptListModel):
+    """Subclass of TranscriptListModel adding QML roles for structured blocks, citations, and approvals.
+
+    All delegate visual state (hovered, approval diffExpanded, toolActivity expanded)
+    lives strictly in this Python model so recycled QML delegates never lose state.
+    """
+
+    BlocksRole = int(Qt.ItemDataRole.UserRole) + 20
+    CitationsRole = int(Qt.ItemDataRole.UserRole) + 21
+    PermissionRole = int(Qt.ItemDataRole.UserRole) + 22
+    HasPermissionRole = int(Qt.ItemDataRole.UserRole) + 23
+    HoveredRole = int(Qt.ItemDataRole.UserRole) + 24
+    RoutingSummaryRole = int(Qt.ItemDataRole.UserRole) + 25
+    ToolActivityRole = int(Qt.ItemDataRole.UserRole) + 26
+    BranchLabelRole = int(Qt.ItemDataRole.UserRole) + 27
+    HasBranchRole = int(Qt.ItemDataRole.UserRole) + 28
+    FileChangesRole = int(Qt.ItemDataRole.UserRole) + 29
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._theme_mode: str = "dark"
+        self._hovered_uid: str = ""
+        self._block_cache: OrderedDict[tuple[str, int, str], list[dict[str, Any]]] = OrderedDict()
+        self._max_block_cache = 128
+
+    def set_theme_mode(self, mode: str) -> None:
+        if mode == self._theme_mode:
+            return
+        self._theme_mode = mode
+        self._block_cache.clear()
+        if self.rowCount() > 0:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(self.rowCount() - 1, 0),
+                [self.BlocksRole],
+            )
+
+    def set_hovered_uid(self, uid: str) -> None:
+        if uid == self._hovered_uid:
+            return
+        old_uid = self._hovered_uid
+        self._hovered_uid = uid
+        for idx, msg in enumerate(self._messages):
+            if msg.uid == old_uid or msg.uid == uid:
+                qidx = self.index(idx, 0)
+                self.dataChanged.emit(qidx, qidx, [self.HoveredRole])
+
+    def roleNames(self) -> dict[int, bytes]:  # type: ignore[override]
+        names = super().roleNames()
+        names.update(
+            {
+                self.BlocksRole: b"blocks",
+                self.CitationsRole: b"citations",
+                self.PermissionRole: b"permission",
+                self.HasPermissionRole: b"hasPermission",
+                self.HoveredRole: b"isHovered",
+                self.RoutingSummaryRole: b"routingSummary",
+                self.ToolActivityRole: b"toolActivity",
+                self.BranchLabelRole: b"branchLabel",
+                self.HasBranchRole: b"hasBranch",
+                self.FileChangesRole: b"fileChanges",
+            }
+        )
+        return names
+
+    def _blocks_for(self, msg: TranscriptMessage) -> list[dict[str, Any]]:
+        if msg.role == "user":
+            return [{"kind": "prose", "subKind": "paragraph", "rawText": msg.text, "htmlBody": "", "language": ""}]
+        key = (msg.uid, msg.version, self._theme_mode)
+        cached = self._block_cache.get(key)
+        if cached is not None:
+            self._block_cache.move_to_end(key)
+            return cached
+        blocks = parse_structured_blocks(msg.text, theme_mode=self._theme_mode)
+        self._block_cache[key] = blocks
+        while len(self._block_cache) > self._max_block_cache:
+            self._block_cache.popitem(last=False)
+        return blocks
+
+    def _serialize_citations(self, msg: TranscriptMessage) -> list[dict[str, Any]]:
+        return [
+            {
+                "label": c.label,
+                "target": c.target,
+                "location": c.location,
+                "isLocal": c.is_local,
+            }
+            for c in msg.citations
+        ]
+
+    def _serialize_permission(self, msg: TranscriptMessage) -> dict[str, Any]:
+        card = msg.permission
+        if card is None:
+            return {}
+        return {
+            "requestId": card.request_id,
+            "runId": str(getattr(card, "run_id", "") or ""),
+            "tool": card.tool,
+            "title": str(getattr(card, "title", "") or card.summary or card.tool),
+            "summary": card.summary,
+            "details": card.details,
+            "status": card.status,
+            "decisionReason": card.decision_reason,
+            "diffExpanded": card.diff_expanded,
+            "fileChanges": [
+                {
+                    "path": fc.path,
+                    "operation": str(getattr(fc, "operation", "modify") or "modify"),
+                    "summary": fc.summary,
+                    "diffText": fc.diff_text,
+                    "addedLines": fc.added_lines,
+                    "removedLines": fc.removed_lines,
+                }
+                for fc in card.file_changes
+            ],
+        }
+
+    def _serialize_tool_activity(self, msg: TranscriptMessage) -> dict[str, Any]:
+        ta = msg.tool_activity
+        if ta is None or not ta.items:
+            return {"count": 0, "expanded": False, "items": []}
+        return {
+            "count": len(ta.items),
+            "expanded": ta.expanded,
+            "items": [
+                {
+                    "tool": item.tool,
+                    "label": str(getattr(item, "label", "") or item.stage or item.tool),
+                    "status": item.status,
+                    "detail": item.detail,
+                }
+                for item in ta.items
+            ],
+        }
+
+    def _routing_summary(self, msg: TranscriptMessage) -> str:
+        parts: list[str] = []
+        if msg.status:
+            parts.append(msg.status)
+        if msg.citations:
+            n = len(msg.citations)
+            parts.append(f"{n} {'doc' if n == 1 else 'docs'} cited")
+        if msg.tool_activity and msg.tool_activity.items:
+            n = len(msg.tool_activity.items)
+            parts.append(f"{n} {'tool' if n == 1 else 'tools'}")
+        return " · ".join(parts)
+
+    def data(
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        role: int = int(Qt.ItemDataRole.DisplayRole),
+    ) -> Any:
+        if not index.isValid():
+            return None
+        row = index.row()
+        if row < 0 or row >= len(self._messages):
+            return None
+        msg = self._messages[row]
+        if role == self.BlocksRole:
+            return self._blocks_for(msg)
+        if role == self.CitationsRole:
+            return self._serialize_citations(msg)
+        if role == self.PermissionRole:
+            return self._serialize_permission(msg)
+        if role == self.HasPermissionRole:
+            return msg.permission is not None
+        if role == self.HoveredRole:
+            return msg.uid == self._hovered_uid
+        if role == self.RoutingSummaryRole:
+            return self._routing_summary(msg)
+        if role == self.ToolActivityRole:
+            return self._serialize_tool_activity(msg)
+        if role == self.BranchLabelRole:
+            if msg.branch is not None and msg.branch.has_siblings:
+                return f"{msg.branch.sibling_index + 1}/{msg.branch.sibling_count}"
+            return ""
+        if role == self.HasBranchRole:
+            return bool(msg.branch is not None and msg.branch.has_siblings)
+        if role == self.FileChangesRole:
+            return [
+                {
+                    "path": fc.path,
+                    "operation": str(getattr(fc, "operation", "modify") or "modify"),
+                    "summary": fc.summary,
+                    "diffText": fc.diff_text,
+                    "addedLines": fc.added_lines,
+                    "removedLines": fc.removed_lines,
+                }
+                for fc in msg.file_changes
+            ]
+        return super().data(index, role)
+
+    def append_streaming_delta(self, turn_id: str, delta: str) -> int:
+        row = super().append_streaming_delta(turn_id, delta)
+        if row >= 0:
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [self.TextRole, self.BlocksRole, self.VersionRole])
+        return row
+
+    def finish_streaming(
+        self,
+        turn_id: str,
+        *,
+        final_text: str | None = None,
+        status: str = "",
+    ) -> int:
+        row = super().finish_streaming(turn_id, final_text=final_text, status=status)
+        if row >= 0:
+            idx = self.index(row, 0)
+            self.dataChanged.emit(
+                idx,
+                idx,
+                [self.TextRole, self.BlocksRole, self.StatusRole, self.StreamingRole, self.RoutingSummaryRole],
+            )
+        return row
+
+    def _bump_row(self, row: int) -> int:
+        res = super()._bump_row(row)
+        if res >= 0:
+            idx = self.index(res, 0)
+            self.dataChanged.emit(
+                idx,
+                idx,
+                [
+                    self.BlocksRole,
+                    self.CitationsRole,
+                    self.PermissionRole,
+                    self.HasPermissionRole,
+                    self.RoutingSummaryRole,
+                    self.ToolActivityRole,
+                    self.FileChangesRole,
+                ],
+            )
+        return res
+
+
+@QmlElement
+@QmlSingleton
+class ChatVM(QObject):
+    """View-model managing the active conversation, history proxy, citations, and inline approvals."""
+
+    activeTaskIdChanged = Signal()
+    activeTitleChanged = Signal()
+    historyQueryChanged = Signal()
+    historyCountChanged = Signal()
+    messageCountChanged = Signal()
+    citationOpened = Signal(str, str, str)  # label, target, location
+    editMessageRequested = Signal(str)  # text to populate in composer
+    regenerateRequested = Signal(int)  # task_id
+    scrollToBottomRequested = Signal()
+
+    def __init__(
+        self,
+        context: ShellContext | None = None,
+        app_state: Any | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._context = context
+        self._app_state = app_state
+        self._active_task_id: int | None = None
+        self._active_title: str = "New conversation"
+        self._history_query: str = ""
+        self._background_run_turn_ids: set[str] = set()
+
+        # Reuse existing virtualized models directly!
+        self._history_source = HistoryListModel(self)
+        self._history_proxy = HistoryFilterProxyModel(self)
+        self._history_proxy.setSourceModel(self._history_source)
+
+        self._transcript_model = QmlTranscriptModel(self)
+
+        if self._app_state is not None:
+            self._app_state.themeModeChanged.connect(self._on_theme_changed)
+
+        if self._context is not None:
+            self._wire_context(self._context)
+            self.refreshHistory()
+
+    def _wire_context(self, context: ShellContext) -> None:
+        adapter = context.adapter
+        adapter.run_started.connect(self._on_run_started)
+        adapter.phase_changed.connect(self._on_phase_changed)
+        adapter.token_delta.connect(self._on_token_delta)
+        adapter.evidence_ready.connect(self._on_evidence_ready)
+        adapter.tool_progress.connect(self._on_tool_progress)
+        adapter.permission_requested.connect(self._on_permission_requested)
+        adapter.permission_resolved.connect(self._on_permission_resolved)
+        adapter.run_completed.connect(self._on_run_completed)
+        adapter.run_canceled.connect(self._on_run_canceled)
+        adapter.run_error.connect(self._on_run_error)
+
+    @Slot()
+    def _on_theme_changed(self) -> None:
+        if self._app_state is not None:
+            self._transcript_model.set_theme_mode(self._app_state.themeMode)
+
+    # -- Properties --------------------------------------------------------
+
+    @Property(QObject, constant=True)
+    def historyModel(self) -> HistoryFilterProxyModel:
+        return self._history_proxy
+
+    @Property(QObject, constant=True)
+    def transcriptModel(self) -> QmlTranscriptModel:
+        return self._transcript_model
+
+    @Property(int, notify=activeTaskIdChanged)
+    def activeTaskId(self) -> int:
+        return -1 if self._active_task_id is None else int(self._active_task_id)
+
+    @Property(str, notify=activeTitleChanged)
+    def activeTitle(self) -> str:
+        return self._active_title
+
+    @Property(str, notify=historyQueryChanged)
+    def historyQuery(self) -> str:
+        return self._history_query
+
+    @Property(int, notify=historyCountChanged)
+    def historyCount(self) -> int:
+        return self._history_proxy.rowCount()
+
+    @Property(int, notify=messageCountChanged)
+    def messageCount(self) -> int:
+        return self._transcript_model.rowCount()
+
+    # -- History & Conversation Slots --------------------------------------
+
+    @Slot()
+    def refreshHistory(self) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        self._history_source.load_from_state(self._context.state)
+        self.historyCountChanged.emit()
+
+    @Slot(str)
+    def setHistoryQuery(self, query: str) -> None:
+        cleaned = query.strip()
+        if cleaned == self._history_query:
+            return
+        self._history_query = cleaned
+        self._history_proxy.set_query(cleaned)
+        self.historyQueryChanged.emit()
+        self.historyCountChanged.emit()
+
+    @Slot(int)
+    def openConversation(self, task_id: int) -> None:
+        if task_id < 0 or self._context is None or self._context.state is None:
+            return
+        self._active_task_id = int(task_id)
+        try:
+            task = self._context.state.status(task_id)
+            title = str(task.get("goal") or f"Conversation #{task_id}").strip()
+        except Exception:
+            title = f"Conversation #{task_id}"
+        self._active_title = title
+        try:
+            turns = self._context.state.history(task_id)
+        except Exception:
+            turns = []
+        self._transcript_model.load_from_turns(turns)
+        self.activeTaskIdChanged.emit()
+        self.activeTitleChanged.emit()
+        self.messageCountChanged.emit()
+        self.scrollToBottomRequested.emit()
+        self._recompute_context_budget()
+
+    @Slot()
+    def startNewConversation(self) -> None:
+        self._active_task_id = None
+        self._active_title = "New conversation"
+        self._transcript_model.clear()
+        self.activeTaskIdChanged.emit()
+        self.activeTitleChanged.emit()
+        self.messageCountChanged.emit()
+        self._recompute_context_budget()
+
+    def ensure_active_task(self, prompt: str, role: str = "admin") -> int | None:
+        if self._active_task_id is not None:
+            return self._active_task_id
+        if self._context is None or self._context.state is None:
+            return None
+        goal = " ".join(prompt.strip().split())[:72] or "New conversation"
+        task_id = int(self._context.state.create(role, goal))
+        self._active_task_id = task_id
+        self._active_title = goal
+        self.activeTaskIdChanged.emit()
+        self.activeTitleChanged.emit()
+        self.refreshHistory()
+        return task_id
+
+    def append_user_message(self, text: str, turn_id: str | None = None) -> None:
+        msg = TranscriptMessage.create("user", text, turn_id=turn_id)
+        self._transcript_model.append_message(msg)
+        self.messageCountChanged.emit()
+        self.scrollToBottomRequested.emit()
+        self._recompute_context_budget()
+
+    def _recompute_context_budget(self) -> None:
+        if self._app_state is None:
+            return
+        history_tok = sum(estimate_tokens(m.text) for m in self._transcript_model.messages())
+        system_tok = 320
+        objective_tok = estimate_tokens(self._active_title) if self._active_task_id is not None else 0
+        knowledge_tok = 0
+        for m in self._transcript_model.messages():
+            knowledge_tok += len(m.citations) * 140
+        max_tok = self._app_state.contextMaxTokens or 4096
+        self._app_state.updateContextBudget(system_tok, objective_tok, knowledge_tok, history_tok, max_tok)
+
+    # -- Delegate interaction slots (stateless QML delegates call these) ---
+
+    @Slot(str)
+    def setHoveredUid(self, uid: str) -> None:
+        self._transcript_model.set_hovered_uid(uid)
+
+    @Slot(str)
+    def copyText(self, text: str) -> None:
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+            if self._app_state is not None:
+                self._app_state.showBanner("Copied to clipboard", "info")
+
+    @Slot(str)
+    def editMessage(self, text: str) -> None:
+        if text:
+            self.editMessageRequested.emit(text)
+
+    @Slot()
+    def regenerateLast(self) -> None:
+        if self._active_task_id is not None:
+            self.regenerateRequested.emit(self._active_task_id)
+
+    @Slot(str, str, str)
+    def openCitation(self, label: str, target: str, location: str) -> None:
+        self.citationOpened.emit(label, target, location)
+        if self._app_state is not None:
+            self._app_state.openWorkspaceTab("knowledge")
+
+    @Slot(int)
+    def toggleToolActivity(self, row: int) -> None:
+        self._transcript_model.toggle_tool_activity(row)
+
+    @Slot(int)
+    def togglePermissionDiff(self, row: int) -> None:
+        self._transcript_model.toggle_permission_diff(row)
+
+    @Slot(str)
+    def approvePermission(self, request_id: str) -> None:
+        if self._context is None or not request_id:
+            return
+        self._context.adapter.approve_permission(request_id)
+
+    @Slot(str)
+    def denyPermission(self, request_id: str) -> None:
+        if self._context is None or not request_id:
+            return
+        self._context.adapter.deny_permission(request_id)
+
+    # -- QtRuntimeAdapter event handlers -----------------------------------
+
+    @Slot(object)
+    def _on_run_started(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        kind = str(getattr(event, "kind", "") or "")
+        if kind == "knowledge_sync":
+            if turn_id:
+                self._background_run_turn_ids.add(turn_id)
+            return
+        if not turn_id:
+            return
+        self._transcript_model.start_streaming_assistant(turn_id, initial_status="Thinking")
+        self.messageCountChanged.emit()
+        self.scrollToBottomRequested.emit()
+
+    @Slot(object)
+    def _on_phase_changed(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            return
+        label = str(getattr(event, "label", "") or getattr(event, "phase", "") or "")
+        if turn_id and label:
+            self._transcript_model.update_streaming_status(turn_id, label)
+
+    @Slot(object)
+    def _on_token_delta(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            return
+        text = str(getattr(event, "text", "") or "")
+        if not turn_id or not text:
+            return
+        if self._transcript_model.streaming_row_for(turn_id) < 0:
+            self._transcript_model.start_streaming_assistant(turn_id, initial_status="Streaming")
+            self.messageCountChanged.emit()
+        self._transcript_model.append_streaming_delta(turn_id, text)
+        self.scrollToBottomRequested.emit()
+
+    @Slot(object)
+    def _on_evidence_ready(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            return
+        row = self._transcript_model.row_for_turn(turn_id) if turn_id else self._transcript_model.rowCount() - 1
+        links = getattr(event, "links", None) or getattr(event, "sources", None) or ()
+        if row >= 0 and links:
+            self._transcript_model.attach_citations(row, links)
+            self._recompute_context_budget()
+
+    @Slot(object)
+    def _on_tool_progress(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            return
+        row = self._transcript_model.row_for_turn(turn_id) if turn_id else self._transcript_model.rowCount() - 1
+        if row >= 0:
+            item = ToolActivityItem(
+                tool=str(getattr(event, "tool", "") or "tool"),
+                stage=str(getattr(event, "stage", "") or getattr(event, "label", "") or ""),
+                status=str(getattr(event, "status", "") or "running"),
+                target=str(getattr(event, "target", "") or ""),
+                detail=str(getattr(event, "detail", "") or ""),
+            )
+            self._transcript_model.record_tool_activity(row, item)
+
+    @Slot(object)
+    def _on_permission_requested(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            return
+        row = self._transcript_model.row_for_turn(turn_id) if turn_id else self._transcript_model.rowCount() - 1
+        if row < 0:
+            row = self._transcript_model.start_streaming_assistant(
+                turn_id or f"perm-{getattr(event, 'request_id', '')}",
+                initial_status="Awaiting Approval",
+            )
+            self.messageCountChanged.emit()
+        card = PermissionCard.from_event(event)
+        self._transcript_model.attach_permission_card(row, card)
+        self.scrollToBottomRequested.emit()
+
+    @Slot(object)
+    def _on_permission_resolved(self, event: Any) -> None:
+        req_id = str(getattr(event, "request_id", "") or "")
+        decision = str(getattr(event, "decision", "denied") or "denied")
+        reason = str(getattr(event, "reason", "") or "")
+        if req_id:
+            status = "approved" if decision == "approved" else ("canceled" if decision == "canceled" else "denied")
+            self._transcript_model.resolve_permission_card(req_id, status, reason=reason)  # type: ignore[arg-type]
+
+    @Slot(object)
+    def _on_run_completed(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            self._background_run_turn_ids.discard(turn_id)
+            return
+        final_text = getattr(event, "text", None) or getattr(event, "final_text", None)
+        if turn_id:
+            self._transcript_model.finish_streaming(turn_id, final_text=final_text, status="")
+        self._recompute_context_budget()
+        self.refreshHistory()
+
+    @Slot(object)
+    def _on_run_canceled(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            self._background_run_turn_ids.discard(turn_id)
+            return
+        if turn_id:
+            self._transcript_model.finish_streaming(turn_id, status="Canceled")
+
+    @Slot(object)
+    def _on_run_error(self, event: Any) -> None:
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if turn_id in self._background_run_turn_ids:
+            self._background_run_turn_ids.discard(turn_id)
+            return
+        msg = str(getattr(event, "user_message", "") or getattr(event, "detail", "") or "Error")
+        if turn_id:
+            self._transcript_model.finish_streaming(turn_id, final_text=f"Error: {msg}", status="Error")

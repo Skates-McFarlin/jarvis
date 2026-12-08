@@ -1,0 +1,31 @@
+{
+  "title": "Export indexed document counts",
+  "objective": "Let a project owner capture a count of locally indexed documents for a sync check.",
+  "target_ref": "main",
+  "requirements": [
+    "Show the selected project's document count.",
+    "Return zero for a newly created project."
+  ],
+  "edit_scope": [
+    "jarvis/project_cli.py",
+    "tests/test_project_data.py"
+  ],
+  "exclusions": [
+    "Network services and the database schema"
+  ],
+  "acceptance": [
+    {
+      "id": "AC-1",
+      "check": "Run the command in a project with three indexed documents and a second project with one.",
+      "expected": "The command returns three for the first project and one for the second."
+    },
+    {
+      "id": "AC-2",
+      "check": "Run the command before the first sync in a new project.",
+      "expected": "The command returns zero and exits successfully."
+    }
+  ],
+  "open_decisions": [],
+  "approved_inputs": [],
+  "expected_output": "A patch limited to the two approved files and the results of the acceptance tests."
+}

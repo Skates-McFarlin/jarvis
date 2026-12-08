@@ -1,0 +1,15 @@
+{
+  "organizations": [
+    {"domain": "alderbridge.example", "name": "Alderbridge College", "source": "synthetic directory / Alderbridge"},
+    {"domain": "juniper.example", "name": "Juniper Institute", "source": "synthetic directory / Juniper"}
+  ],
+  "contacts": [
+    {"email": "mira@alderbridge.example", "domain": "alderbridge.example", "name": "Mira Bell", "role": "Peer Tutoring Coordinator", "source": "synthetic directory / Mira Bell"},
+    {"email": "leo@alderbridge.example", "domain": "alderbridge.example", "name": "Leo Park", "role": "Tutor Training Lead", "source": "synthetic directory / Leo Park"},
+    {"email": "aya@juniper.example", "domain": "juniper.example", "name": "Aya Reed", "role": "Anatomy Lab Coordinator", "source": "synthetic directory / Aya Reed"}
+  ],
+  "events": [
+    {"event_key": "mira-initial", "email": "mira@alderbridge.example", "day": "2026-11-20", "kind": "contacted", "note": "Historical introduction about a facial anatomy tutoring exercise.", "source": "synthetic correspondence / thread A1 / message 1"},
+    {"event_key": "aya-bounce", "email": "aya@juniper.example", "day": "2026-11-22", "kind": "bounced", "note": "The directory address returned to sender.", "source": "synthetic correspondence / Juniper bounce"}
+  ]
+}

@@ -1,0 +1,911 @@
+"""Global application state and telemetry view-model for the Jarvis QML shell."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from PySide6.QtQml import QmlElement, QmlSingleton
+
+from ..model_registry import ModelTuningConfig, infer_model_source
+from ..model_switcher import NoOpBackendLifecycle
+from ..ui.shell import ShellContext
+
+QML_IMPORT_NAME = "Jarvis.Bridge"
+QML_IMPORT_MAJOR_VERSION = 1
+
+_LAYOUT_MODES = ("compact", "standard", "expanded")
+_THEME_MODES = ("dark", "light", "high_contrast")
+_WORKSPACE_TABS = ("knowledge", "memory", "tasks", "diffs", "diagnostics")
+
+
+def format_relative_time(iso_ts: str) -> str:
+    """Format an ISO-8601 timestamp into a compact human-readable relative label."""
+    if not iso_ts:
+        return "Never"
+    from datetime import datetime, timezone
+
+    raw = iso_ts.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta_s = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
+    except ValueError:
+        return raw[:16]
+    if delta_s < 10:
+        return "just now"
+    if delta_s < 60:
+        return f"{delta_s}s ago"
+    mins = delta_s // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    days = hours // 24
+    return f"{days}d ago"
+
+
+def format_tokens_short(tokens: int) -> str:
+    if tokens >= 1000:
+        return f"{tokens / 1000.0:.1f}k"
+    return str(tokens)
+
+
+@QmlElement
+@QmlSingleton
+class AppState(QObject):
+    """Global QML singleton exposing shell layout, theme, status, and live telemetry."""
+
+    layoutModeChanged = Signal()
+    sidebarOpenChanged = Signal()
+    drawerOpenChanged = Signal()
+    activeWorkspaceTabChanged = Signal()
+    themeModeChanged = Signal()
+    windowTitleChanged = Signal()
+    projectNameChanged = Signal()
+    runtimeStatusChanged = Signal()
+    telemetryChanged = Signal()
+    activeModelTuningChanged = Signal()
+    contextBudgetChanged = Signal()
+    bannerChanged = Signal()
+    micaEnabledChanged = Signal()
+
+    # Internal thread-safe bridge for background model downloads
+    _downloadStateUpdated = Signal(object)
+
+    def __init__(self, context: ShellContext | None = None, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._context = context
+        self._layout_mode: str = "standard"
+        self._sidebar_open: bool = True
+        self._drawer_open: bool = False
+        self._active_workspace_tab: str = "knowledge"
+        self._theme_mode: str = "dark"
+        self._window_title: str = "Jarvis"
+        self._project_name: str = context.config.project if context is not None else "default"
+
+        # Runtime status
+        self._runtime_status: str = "ready"
+        self._runtime_status_label: str = "Ready"
+        self._runtime_status_detail: str = ""
+        self._is_streaming: bool = False
+        self._background_run_ids: set[str] = set()
+
+        # Banner / toast notification
+        self._banner_text: str = ""
+        self._banner_tone: str = "info"
+
+        # Model & Hardware telemetry
+        self._active_model_id: str = ""
+        self._pending_model_id: str = ""
+        self._available_models: list[dict[str, Any]] = []
+        self._active_model_tuning: dict[str, Any] = {}
+        self._model_name: str = ""
+        self._quantization: str = ""
+        self._vram_used_gb: float = 0.0
+        self._vram_total_gb: float = 0.0
+        self._tokens_per_sec: float = 0.0
+        self._stream_start_ts: float = 0.0
+        self._stream_chars: int = 0
+
+        # Context Meter telemetry
+        self._context_used_tokens: int = 0
+        self._context_max_tokens: int = 8192
+        self._context_breakdown: dict[str, int] = {
+            "system": 0,
+            "objective": 0,
+            "knowledge": 0,
+            "history": 0,
+        }
+
+        # Windows 11 Mica backdrop flag
+        self._mica_enabled: bool = False
+
+        self._banner_timer = QTimer(self)
+        self._banner_timer.setSingleShot(True)
+        self._banner_timer.setInterval(4000)
+        self._banner_timer.timeout.connect(self.clearBanner)
+
+        self._downloadStateUpdated.connect(self._on_download_state_updated)
+
+        if context is not None:
+            self._wire_context(context)
+
+    def _wire_context(self, context: ShellContext) -> None:
+        self._project_name = str(context.config.project or "default")
+        self._context_max_tokens = int(getattr(context.config, "context", 8192) or 8192)
+        downloader = getattr(context, "model_downloader", None)
+        if downloader is not None:
+            downloader._on_state_changed = lambda st: self._downloadStateUpdated.emit(st)
+        self._refresh_hardware_telemetry()
+
+        adapter = context.adapter
+        adapter.run_started.connect(self._on_run_started)
+        adapter.phase_changed.connect(self._on_phase_changed)
+        adapter.token_delta.connect(self._on_token_delta)
+        adapter.run_completed.connect(self._on_run_completed)
+        adapter.run_canceled.connect(self._on_run_canceled)
+        adapter.run_error.connect(self._on_run_error)
+        adapter.permission_requested.connect(self._on_permission_requested)
+        adapter.permission_resolved.connect(self._on_permission_resolved)
+        if hasattr(adapter, "context_budget_updated"):
+            adapter.context_budget_updated.connect(self._on_context_budget_updated)
+
+    def _refresh_hardware_telemetry(self) -> None:
+        if self._context is None:
+            return
+        cfg = self._context.config
+        registry = getattr(self._context, "model_registry", None)
+        switcher = getattr(self._context, "model_switcher", None)
+        downloader = getattr(self._context, "model_downloader", None)
+        gov = self._context.governor
+
+        if registry is not None:
+            try:
+                active = registry.active_profile
+                self._active_model_id = str(active.id)
+                self._model_name = str(active.name)
+                self._context_max_tokens = int(getattr(active.tuning, "context_length", 8192) or 8192)
+                self._active_model_tuning = self._build_tuning_dict(registry, active)
+                self._pending_model_id = str(switcher.pending_model_id or "") if switcher is not None else ""
+                ready_models: list[dict[str, Any]] = []
+                catalog_models: list[dict[str, Any]] = []
+                for prof in registry.list_profiles():
+                    caps = prof.effective_capabilities()
+                    fit_label = ""
+                    fit_level = "ok"
+                    try:
+                        fit = registry.estimate_fit(prof.id)
+                        fit_label = fit.summary_text()
+                        fit_level = str(getattr(fit, "overall_status", "ok") or "ok")
+                    except Exception:
+                        pass
+                    gguf_path, mmproj_path = registry.resolve_local_files(prof.id)
+                    downloaded = bool(gguf_path is not None and gguf_path.is_file())
+                    source_label = infer_model_source(gguf_path)
+                    if downloaded and gguf_path is not None:
+                        try:
+                            total_bytes = gguf_path.stat().st_size
+                            if mmproj_path is not None and mmproj_path.is_file():
+                                total_bytes += mmproj_path.stat().st_size
+                            size_label = f"{total_bytes / (1024 ** 3):.1f} GB"
+                        except OSError:
+                            size_label = f"~{prof.estimated_weights_mib / 1024.0:.1f} GB"
+                    else:
+                        est_mib = prof.estimated_weights_mib + (
+                            prof.estimated_mmproj_mib if prof.capabilities.vision else 0
+                        )
+                        size_label = f"~{est_mib / 1024.0:.1f} GB"
+                    dl_state = downloader.get_state(prof.id) if downloader is not None else None
+                    downloading = bool(dl_state is not None and dl_state.status == "downloading")
+                    item = {
+                        "id": str(prof.id),
+                        "name": str(prof.name),
+                        "architecture": "MoE" if prof.is_moe else "Dense",
+                        "contextLength": int(getattr(prof.tuning, "context_length", 4096) or 4096),
+                        "vision": bool(caps.vision),
+                        "thinking": bool(caps.thinking_mode),
+                        "active": prof.id == active.id,
+                        "pending": bool(self._pending_model_id and prof.id == self._pending_model_id),
+                        "description": str(prof.description or ""),
+                        "fitLabel": fit_label,
+                        "fitLevel": fit_level,
+                        "downloaded": downloaded,
+                        "sourceLabel": source_label,
+                        "sizeLabel": size_label,
+                        "downloadable": bool(prof.download_repo and prof.download_gguf_file),
+                        "downloading": downloading,
+                        "downloadProgress": float(dl_state.progress) if downloading and dl_state is not None else 0.0,
+                        "downloadDetail": dl_state.detail_text if dl_state is not None else "",
+                    }
+                    if downloaded:
+                        ready_models.append(item)
+                    else:
+                        catalog_models.append(item)
+                self._available_models = ready_models + catalog_models
+            except Exception:
+                self._model_name = str(getattr(cfg, "model", "") or "")
+        else:
+            self._model_name = str(getattr(cfg, "model", "") or "")
+
+        if gov is not None:
+            profile = getattr(gov, "active_profile", None)
+            if profile is not None:
+                self._quantization = str(getattr(profile, "quant", "") or "")
+                if registry is None:
+                    self._context_max_tokens = int(getattr(profile, "context_size", 4096) or 4096)
+            hw = getattr(gov, "hardware", None)
+            if hw is not None:
+                total_mib = float(getattr(hw, "total_vram_mib", 0) or 0)
+                free_mib = float(getattr(hw, "free_vram_mib", 0) or 0)
+                self._vram_total_gb = round(total_mib / 1024.0, 1)
+                self._vram_used_gb = round(max(0.0, total_mib - free_mib) / 1024.0, 1)
+        self.telemetryChanged.emit()
+        self.activeModelTuningChanged.emit()
+        self.contextBudgetChanged.emit()
+
+    def _build_tuning_dict(self, registry: Any, profile: Any) -> dict[str, Any]:
+        t = profile.tuning
+        caps = profile.effective_capabilities()
+        hw = getattr(registry, "hardware", None)
+        max_threads = max(1, int(getattr(hw, "cpu_count", 16) or 16))
+        fit_summary = ""
+        fit_status = "ok"
+        est_vram = 0
+        est_ram = 0
+        try:
+            fit = registry.estimate_fit(profile.id)
+            fit_summary = fit.summary_text()
+            fit_status = str(getattr(fit, "overall_status", "ok") or "ok")
+            est_vram = int(getattr(fit, "total_vram_mib", 0) or 0)
+            est_ram = int(getattr(fit, "total_ram_mib", 0) or 0)
+        except Exception:
+            pass
+        return {
+            "modelId": str(profile.id),
+            "modelName": str(profile.name),
+            "isMoe": bool(profile.is_moe),
+            "totalLayers": int(getattr(profile, "total_layers", 36) or 36),
+            "moeLayers": int(getattr(profile, "moe_layers", 0) or 0),
+            "maxContextLimit": int(getattr(profile, "max_context_limit", 32768) or 32768),
+            "hasVision": bool(caps.vision),
+            "hasThinking": bool(caps.thinking_mode),
+            "maxCpuThreads": max_threads,
+            "gpuLayers": int(t.gpu_layers),
+            "moeCpuOffloadAll": bool(t.moe_cpu_offload_all),
+            "moeCpuOffloadLayers": int(t.moe_cpu_offload_layers),
+            "moeOverrideMode": str(t.moe_override_mode or "flag"),
+            "contextLength": int(t.context_length),
+            "kvCacheK": str(t.kv_cache_k or "q8_0"),
+            "kvCacheV": str(t.kv_cache_v or "q8_0"),
+            "flashAttn": str(t.flash_attn or "auto"),
+            "mmprojPlacement": str(t.mmproj_placement or "disabled"),
+            "batchSize": int(t.batch_size),
+            "ubatchSize": int(t.ubatch_size),
+            "cpuThreads": int(t.cpu_threads),
+            "useMmap": bool(t.use_mmap),
+            "thinkingEnabled": bool(t.thinking_enabled),
+            "fitSummary": fit_summary,
+            "fitStatus": fit_status,
+            "estimatedVramMib": est_vram,
+            "estimatedRamMib": est_ram,
+        }
+
+    def _tuning_from_map(self, base: ModelTuningConfig, raw: dict[str, Any]) -> ModelTuningConfig:
+        batch = int(raw.get("batchSize", base.batch_size))
+        ubatch = min(batch, int(raw.get("ubatchSize", base.ubatch_size)))
+        return ModelTuningConfig(
+            gpu_layers=int(raw.get("gpuLayers", base.gpu_layers)),
+            moe_cpu_offload_all=bool(raw.get("moeCpuOffloadAll", base.moe_cpu_offload_all)),
+            moe_cpu_offload_layers=int(raw.get("moeCpuOffloadLayers", base.moe_cpu_offload_layers)),
+            moe_override_mode=str(raw.get("moeOverrideMode", base.moe_override_mode) or "flag"),
+            mmproj_placement=str(raw.get("mmprojPlacement", base.mmproj_placement) or "disabled"),
+            context_length=int(raw.get("contextLength", base.context_length)),
+            kv_cache_k=str(raw.get("kvCacheK", base.kv_cache_k) or "q8_0"),
+            kv_cache_v=str(raw.get("kvCacheV", base.kv_cache_v) or "q8_0"),
+            flash_attn=str(raw.get("flashAttn", base.flash_attn) or "auto"),
+            batch_size=batch,
+            ubatch_size=ubatch,
+            cpu_threads=int(raw.get("cpuThreads", base.cpu_threads)),
+            use_mmap=bool(raw.get("useMmap", base.use_mmap)),
+            thinking_enabled=bool(raw.get("thinkingEnabled", base.thinking_enabled)),
+        )
+
+    def _drain_pending_model_switch(self) -> None:
+        if self._context is None:
+            return
+        switcher = getattr(self._context, "model_switcher", None)
+        if switcher is None or switcher.is_turn_active or not switcher.pending_model_id:
+            return
+        try:
+            decision = switcher.apply_pending_if_idle()
+            if decision is not None and decision.status in ("switched", "reloaded"):
+                reg = getattr(self._context, "model_registry", None)
+                prof = reg.get(decision.active_model_id) if reg is not None else None
+                name = prof.name if prof is not None else decision.active_model_id
+                self.showBanner(f"Switched model to {name}", "info")
+        except Exception as exc:
+            self.showBanner(f"Model switch failed: {exc}", "danger")
+
+    # -- Runtime adapter event handlers ------------------------------------
+
+    @Slot(object)
+    def _on_run_started(self, event: Any) -> None:
+        kind = str(getattr(event, "kind", "") or "")
+        run_id = str(getattr(event, "run_id", "") or "")
+        if kind == "knowledge_sync":
+            if run_id:
+                self._background_run_ids.add(run_id)
+            return
+        self._is_streaming = True
+        self._stream_start_ts = time.monotonic()
+        self._stream_chars = 0
+        self._tokens_per_sec = 0.0
+        self._set_runtime_status("running", "Working…", kind)
+        self.telemetryChanged.emit()
+
+    @Slot(object)
+    def _on_phase_changed(self, event: Any) -> None:
+        run_id = str(getattr(event, "run_id", "") or "")
+        if run_id in self._background_run_ids:
+            return
+        label = str(getattr(event, "label", "") or getattr(event, "phase", "") or "Working…")
+        detail = str(getattr(event, "detail", "") or "")
+        self._set_runtime_status("running", label, detail)
+
+    @Slot(object)
+    def _on_token_delta(self, event: Any) -> None:
+        text = str(getattr(event, "text", "") or "")
+        if not text:
+            return
+        self._stream_chars += len(text)
+        elapsed = max(0.05, time.monotonic() - self._stream_start_ts)
+        # Approximate BPE tokens from chars (~3.5 chars/token)
+        est_tokens = self._stream_chars / 3.5
+        self._tokens_per_sec = round(est_tokens / elapsed, 1)
+        self.telemetryChanged.emit()
+
+    @Slot(object)
+    def _on_run_completed(self, event: Any) -> None:
+        run_id = str(getattr(event, "run_id", "") or "")
+        if run_id in self._background_run_ids:
+            self._background_run_ids.discard(run_id)
+            return
+        self._is_streaming = False
+        self._set_runtime_status("ready", "Ready", "")
+        self._drain_pending_model_switch()
+        self._refresh_hardware_telemetry()
+
+    @Slot(object)
+    def _on_run_canceled(self, event: Any) -> None:
+        run_id = str(getattr(event, "run_id", "") or "")
+        if run_id in self._background_run_ids:
+            self._background_run_ids.discard(run_id)
+            return
+        self._is_streaming = False
+        self._tokens_per_sec = 0.0
+        self._set_runtime_status("ready", "Canceled", "")
+        self._drain_pending_model_switch()
+        self._refresh_hardware_telemetry()
+
+    @Slot(object)
+    def _on_run_error(self, event: Any) -> None:
+        run_id = str(getattr(event, "run_id", "") or "")
+        if run_id in self._background_run_ids:
+            self._background_run_ids.discard(run_id)
+            return
+        self._is_streaming = False
+        self._tokens_per_sec = 0.0
+        msg = str(getattr(event, "user_message", "") or getattr(event, "detail", "") or "Runtime error")
+        self._set_runtime_status("error", "Error", msg)
+        self.showBanner(msg, "danger")
+        self._drain_pending_model_switch()
+        self._refresh_hardware_telemetry()
+
+    @Slot(object)
+    def _on_permission_requested(self, event: Any) -> None:
+        summary = str(getattr(event, "summary", "") or "Approval required")
+        self._set_runtime_status("attention", "Awaiting Approval", summary)
+
+    @Slot(object)
+    def _on_permission_resolved(self, _event: Any) -> None:
+        if self._is_streaming:
+            self._set_runtime_status("running", "Working…", "")
+        else:
+            self._set_runtime_status("ready", "Ready", "")
+
+    def _set_runtime_status(self, key: str, label: str, detail: str) -> None:
+        if (
+            self._runtime_status == key
+            and self._runtime_status_label == label
+            and self._runtime_status_detail == detail
+        ):
+            return
+        self._runtime_status = key
+        self._runtime_status_label = label
+        self._runtime_status_detail = detail
+        self.runtimeStatusChanged.emit()
+
+    # -- Properties --------------------------------------------------------
+
+    @Property(str, notify=layoutModeChanged)
+    def layoutMode(self) -> str:
+        return self._layout_mode
+
+    @Property(bool, notify=sidebarOpenChanged)
+    def sidebarOpen(self) -> bool:
+        return self._sidebar_open
+
+    @Property(bool, notify=drawerOpenChanged)
+    def drawerOpen(self) -> bool:
+        return self._drawer_open
+
+    @Property(str, notify=activeWorkspaceTabChanged)
+    def activeWorkspaceTab(self) -> str:
+        return self._active_workspace_tab
+
+    @Property(str, notify=themeModeChanged)
+    def themeMode(self) -> str:
+        return self._theme_mode
+
+    @Property(str, notify=windowTitleChanged)
+    def windowTitle(self) -> str:
+        return self._window_title
+
+    @Property(str, notify=projectNameChanged)
+    def projectName(self) -> str:
+        return self._project_name
+
+    @Property(str, notify=runtimeStatusChanged)
+    def runtimeStatus(self) -> str:
+        return self._runtime_status
+
+    @Property(str, notify=runtimeStatusChanged)
+    def runtimeStatusLabel(self) -> str:
+        return self._runtime_status_label
+
+    @Property(str, notify=runtimeStatusChanged)
+    def runtimeStatusDetail(self) -> str:
+        return self._runtime_status_detail
+
+    @Property(bool, notify=runtimeStatusChanged)
+    def isStreaming(self) -> bool:
+        return self._is_streaming
+
+    @Property(str, notify=telemetryChanged)
+    def activeModelId(self) -> str:
+        return self._active_model_id
+
+    @Property(str, notify=telemetryChanged)
+    def pendingModelId(self) -> str:
+        return self._pending_model_id
+
+    @Property("QVariantList", notify=telemetryChanged)
+    def availableModels(self) -> list[dict[str, Any]]:
+        return list(self._available_models)
+
+    @Property(str, notify=telemetryChanged)
+    def modelName(self) -> str:
+        return self._model_name
+
+    @Property(str, notify=telemetryChanged)
+    def quantization(self) -> str:
+        return self._quantization
+
+    @Property(float, notify=telemetryChanged)
+    def vramUsedGb(self) -> float:
+        return self._vram_used_gb
+
+    @Property(float, notify=telemetryChanged)
+    def vramTotalGb(self) -> float:
+        return self._vram_total_gb
+
+    @Property(str, notify=telemetryChanged)
+    def vramSummary(self) -> str:
+        if self._vram_total_gb <= 0:
+            return "CPU"
+        return f"{self._vram_used_gb:.1f}/{self._vram_total_gb:.1f} GB"
+
+    @Property(float, notify=telemetryChanged)
+    def tokensPerSec(self) -> float:
+        return self._tokens_per_sec
+
+    @Property("QVariantMap", notify=activeModelTuningChanged)
+    def activeModelTuning(self) -> dict[str, Any]:
+        return dict(self._active_model_tuning)
+
+    @Property(str, notify=telemetryChanged)
+    def modelPillText(self) -> str:
+        parts = [self._model_name, self._quantization]
+        if self._vram_total_gb > 0:
+            parts.append(self.vramSummary)
+        if self._is_streaming and self._tokens_per_sec > 0:
+            parts.append(f"{self._tokens_per_sec:.1f} tok/s")
+        return " · ".join(p for p in parts if p)
+
+    @Property(int, notify=contextBudgetChanged)
+    def contextUsedTokens(self) -> int:
+        return self._context_used_tokens
+
+    @Property(int, notify=contextBudgetChanged)
+    def contextMaxTokens(self) -> int:
+        return self._context_max_tokens
+
+    @Property(float, notify=contextBudgetChanged)
+    def contextUsageRatio(self) -> float:
+        if self._context_max_tokens <= 0:
+            return 0.0
+        return min(1.0, max(0.0, self._context_used_tokens / float(self._context_max_tokens)))
+
+    @Property(str, notify=contextBudgetChanged)
+    def contextSummary(self) -> str:
+        return f"{format_tokens_short(self._context_used_tokens)} / {format_tokens_short(self._context_max_tokens)} tok"
+
+    @Property("QVariantMap", notify=contextBudgetChanged)
+    def contextBreakdown(self) -> dict[str, int]:
+        return dict(self._context_breakdown)
+
+    @Property(str, notify=bannerChanged)
+    def bannerText(self) -> str:
+        return self._banner_text
+
+    @Property(str, notify=bannerChanged)
+    def bannerTone(self) -> str:
+        return self._banner_tone
+
+    @Property(bool, notify=micaEnabledChanged)
+    def micaEnabled(self) -> bool:
+        return self._mica_enabled
+
+    # -- Slots -------------------------------------------------------------
+
+    @Slot(str)
+    def setLayoutMode(self, mode: str) -> None:
+        normalized = mode.strip().lower()
+        if normalized not in _LAYOUT_MODES or normalized == self._layout_mode:
+            return
+        self._layout_mode = normalized
+        if normalized == "compact":
+            self.setSidebarOpen(False)
+            self.setDrawerOpen(False)
+        elif normalized == "standard":
+            self.setSidebarOpen(True)
+        elif normalized == "expanded":
+            self.setSidebarOpen(True)
+            self.setDrawerOpen(True)
+        self.layoutModeChanged.emit()
+
+    @Slot()
+    def cycleLayoutMode(self) -> None:
+        idx = _LAYOUT_MODES.index(self._layout_mode)
+        self.setLayoutMode(_LAYOUT_MODES[(idx + 1) % len(_LAYOUT_MODES)])
+
+    @Slot(bool)
+    def setSidebarOpen(self, opened: bool) -> None:
+        val = bool(opened)
+        if val == self._sidebar_open:
+            return
+        self._sidebar_open = val
+        self.sidebarOpenChanged.emit()
+
+    @Slot()
+    def toggleSidebar(self) -> None:
+        self.setSidebarOpen(not self._sidebar_open)
+
+    @Slot(bool)
+    def setDrawerOpen(self, opened: bool) -> None:
+        val = bool(opened)
+        if val == self._drawer_open:
+            return
+        self._drawer_open = val
+        self.drawerOpenChanged.emit()
+
+    @Slot(str)
+    def openWorkspaceTab(self, tab: str) -> None:
+        normalized = tab.strip().lower()
+        if normalized not in _WORKSPACE_TABS:
+            return
+        if self._drawer_open and self._active_workspace_tab == normalized:
+            self.setDrawerOpen(False)
+            return
+        if self._active_workspace_tab != normalized:
+            self._active_workspace_tab = normalized
+            self.activeWorkspaceTabChanged.emit()
+        self.setDrawerOpen(True)
+
+    @Slot(str)
+    def setActiveWorkspaceTab(self, tab: str) -> None:
+        normalized = tab.strip().lower()
+        if normalized not in _WORKSPACE_TABS or normalized == self._active_workspace_tab:
+            return
+        self._active_workspace_tab = normalized
+        self.activeWorkspaceTabChanged.emit()
+
+    @Slot(str)
+    def setThemeMode(self, mode: str) -> None:
+        normalized = mode.strip().lower()
+        if normalized == "system":
+            normalized = "dark"
+        if normalized not in _THEME_MODES or normalized == self._theme_mode:
+            return
+        self._theme_mode = normalized
+        self.themeModeChanged.emit()
+
+    @Slot()
+    def cycleThemeMode(self) -> None:
+        idx = _THEME_MODES.index(self._theme_mode)
+        self.setThemeMode(_THEME_MODES[(idx + 1) % len(_THEME_MODES)])
+
+    @Slot(str)
+    def setWindowTitle(self, title: str) -> None:
+        cleaned = title.strip() or "Jarvis"
+        if cleaned == self._window_title:
+            return
+        self._window_title = cleaned
+        self.windowTitleChanged.emit()
+
+    @Slot(int, int, int, int, int)
+    def updateContextBudget(
+        self,
+        system_tok: int,
+        objective_tok: int,
+        knowledge_tok: int,
+        history_tok: int,
+        max_tok: int = 4096,
+    ) -> None:
+        self._context_breakdown = {
+            "system": max(0, int(system_tok)),
+            "objective": max(0, int(objective_tok)),
+            "knowledge": max(0, int(knowledge_tok)),
+            "history": max(0, int(history_tok)),
+        }
+        self._context_used_tokens = sum(self._context_breakdown.values())
+        self._context_max_tokens = max(256, int(max_tok))
+        self.contextBudgetChanged.emit()
+
+    @Slot(object)
+    def _on_context_budget_updated(self, event: Any) -> None:
+        ctx_limit = int(getattr(event, "context_limit_tokens", 0) or 0)
+        if ctx_limit > 0:
+            self._context_max_tokens = max(256, ctx_limit)
+        used = getattr(event, "used", None) or {}
+        if used:
+            self._context_breakdown = {
+                "system": max(0, int(used.get("system", 0))),
+                "objective": max(0, int(used.get("tool_outputs", 0))),
+                "knowledge": max(0, int(used.get("knowledge", 0))),
+                "history": max(0, int(used.get("history", 0))),
+            }
+            total_used = int(getattr(event, "used_tokens", 0) or 0)
+            self._context_used_tokens = max(total_used, sum(self._context_breakdown.values()))
+        elif getattr(event, "used_tokens", 0):
+            self._context_used_tokens = max(0, int(event.used_tokens))
+        self.contextBudgetChanged.emit()
+
+    @Slot(str, str)
+    def showBanner(self, text: str, tone: str = "info") -> None:
+        self._banner_text = text.strip()
+        self._banner_tone = tone.strip() or "info"
+        self.bannerChanged.emit()
+        if self._banner_text:
+            self._banner_timer.start()
+
+    @Slot()
+    def clearBanner(self) -> None:
+        if not self._banner_text:
+            return
+        self._banner_text = ""
+        self.bannerChanged.emit()
+
+    def set_mica_enabled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if val != self._mica_enabled:
+            self._mica_enabled = val
+            self.micaEnabledChanged.emit()
+
+    @Slot()
+    def refreshTelemetry(self) -> None:
+        self._refresh_hardware_telemetry()
+
+    @Slot(object)
+    def _on_download_state_updated(self, state: Any) -> None:
+        self._refresh_hardware_telemetry()
+        status = getattr(state, "status", "")
+        mid = getattr(state, "model_id", "")
+        registry = getattr(self._context, "model_registry", None) if self._context is not None else None
+        prof = registry.get(mid) if registry is not None else None
+        name = prof.name if prof is not None else mid
+        if status == "completed":
+            self.showBanner(f"Downloaded {name} — ready for offline use", "info")
+        elif status == "failed":
+            err = getattr(state, "error", "") or "Download failed"
+            self.showBanner(f"Failed to download {name}: {err}", "danger")
+        elif status == "canceled":
+            self.showBanner(f"Canceled download for {name}", "warning")
+
+    @Slot(str)
+    def downloadModel(self, model_id: str) -> None:
+        cleaned = model_id.strip()
+        if not cleaned or self._context is None:
+            return
+        registry = getattr(self._context, "model_registry", None)
+        downloader = getattr(self._context, "model_downloader", None)
+        if registry is None or downloader is None:
+            self.showBanner("Model downloader is not available.", "warning")
+            return
+        prof = registry.get(cleaned)
+        if prof is None:
+            self.showBanner(f"Unknown model: {cleaned}", "danger")
+            return
+        if registry.is_model_downloaded(cleaned):
+            self.showBanner(f"{prof.name} is already downloaded locally.", "info")
+            self._refresh_hardware_telemetry()
+            return
+        try:
+            downloader.start_download(prof)
+            self.showBanner(f"Downloading {prof.name} to ~/JarvisModels…", "info")
+            self._refresh_hardware_telemetry()
+        except Exception as exc:
+            self.showBanner(f"Could not start download: {exc}", "danger")
+
+    @Slot(str)
+    def cancelModelDownload(self, model_id: str) -> None:
+        cleaned = model_id.strip()
+        if not cleaned or self._context is None:
+            return
+        downloader = getattr(self._context, "model_downloader", None)
+        if downloader is not None:
+            downloader.cancel_download(cleaned)
+            self._refresh_hardware_telemetry()
+
+    @Slot(str)
+    def selectModel(self, model_id: str) -> None:
+        cleaned = model_id.strip()
+        if not cleaned or self._context is None:
+            return
+        registry = getattr(self._context, "model_registry", None)
+        switcher = getattr(self._context, "model_switcher", None)
+        downloader = getattr(self._context, "model_downloader", None)
+        has_real_lifecycle = switcher is not None and not isinstance(
+            getattr(switcher, "_lifecycle", None), NoOpBackendLifecycle
+        )
+        if registry is not None and has_real_lifecycle:
+            prof = registry.get(cleaned)
+            if prof is not None and not registry.is_model_downloaded(cleaned):
+                if downloader is not None and downloader.is_downloading(cleaned):
+                    self.showBanner(f"{prof.name} is currently downloading…", "info")
+                    return
+                if prof.download_repo and prof.download_gguf_file and downloader is not None:
+                    self.downloadModel(cleaned)
+                    return
+                self.showBanner(f"{prof.name} is not downloaded locally yet.", "warning")
+                return
+        if switcher is not None:
+            try:
+                decision = switcher.request_switch(cleaned, reason="qml_ui")
+            except Exception as exc:
+                self.showBanner(f"Could not switch model: {exc}", "danger")
+                return
+            target_prof = registry.get(decision.target_model_id) if registry is not None else None
+            active_prof = registry.get(decision.active_model_id) if registry is not None else None
+            target_name = target_prof.name if target_prof is not None else decision.target_model_id
+            active_name = active_prof.name if active_prof is not None else decision.active_model_id
+            if decision.status in ("switched", "reloaded"):
+                self.showBanner(f"Switched model to {active_name}", "info")
+            elif decision.status == "queued":
+                self.showBanner(f"Queued switch to {target_name} after current turn", "warning")
+            elif decision.status in ("rolled_back", "failed"):
+                err_msg = (
+                    decision.error.user_message
+                    if decision.error is not None and getattr(decision.error, "user_message", "")
+                    else f"Failed to load {target_name}; kept {active_name}"
+                )
+                self.showBanner(err_msg, "danger")
+            self._refresh_hardware_telemetry()
+            return
+        if registry is not None:
+            try:
+                prof = registry.set_active_model(cleaned)
+                self.showBanner(f"Switched model to {prof.name}", "info")
+            except Exception as exc:
+                self.showBanner(f"Could not switch model: {exc}", "danger")
+            self._refresh_hardware_telemetry()
+
+    @Slot("QVariantMap", result="QVariantMap")
+    def previewModelTuning(self, tuning_map: dict[str, Any]) -> dict[str, Any]:
+        if self._context is None:
+            return {"fitSummary": "", "fitStatus": "ok", "error": ""}
+        registry = getattr(self._context, "model_registry", None)
+        if registry is None:
+            return {"fitSummary": "", "fitStatus": "ok", "error": ""}
+        try:
+            model_id = str(tuning_map.get("modelId") or self._active_model_id or registry.active_model_id)
+            prof = registry.require(model_id)
+            draft = self._tuning_from_map(prof.tuning, dict(tuning_map))
+            hw = getattr(registry, "hardware", None)
+            draft.validate(
+                max_context_limit=prof.max_context_limit,
+                max_moe_layers=max(prof.moe_layers, prof.total_layers),
+                max_cpu_threads=max(1, int(hw.cpu_count)) if hw is not None else None,
+            )
+            fit = registry.estimate_fit(prof.id, tuning=draft)
+            return {
+                "fitSummary": fit.summary_text(),
+                "fitStatus": str(getattr(fit, "overall_status", "ok") or "ok"),
+                "estimatedVramMib": int(getattr(fit, "total_vram_mib", 0) or 0),
+                "estimatedRamMib": int(getattr(fit, "total_ram_mib", 0) or 0),
+                "error": "",
+            }
+        except Exception as exc:
+            return {"fitSummary": "", "fitStatus": "error", "error": str(exc)}
+
+    @Slot("QVariantMap")
+    def applyModelTuning(self, tuning_map: dict[str, Any]) -> None:
+        if self._context is None:
+            return
+        registry = getattr(self._context, "model_registry", None)
+        switcher = getattr(self._context, "model_switcher", None)
+        if registry is None:
+            self.showBanner("Model registry is not available.", "warning")
+            return
+        try:
+            model_id = str(tuning_map.get("modelId") or self._active_model_id or registry.active_model_id)
+            prof = registry.require(model_id)
+            new_tuning = self._tuning_from_map(prof.tuning, dict(tuning_map))
+            if switcher is not None:
+                decision = switcher.apply_tuning_and_reload(
+                    model_id,
+                    new_tuning,
+                    reason="qml_tuning_apply",
+                )
+                if decision.status in ("switched", "reloaded"):
+                    self.showBanner(f"Applied tuning & reloaded {prof.name}", "info")
+                elif decision.status == "queued":
+                    self.showBanner(f"Saved tuning; reload of {prof.name} queued after current turn", "warning")
+                else:
+                    err_msg = (
+                        decision.error.user_message
+                        if decision.error is not None and getattr(decision.error, "user_message", "")
+                        else f"Failed to reload {prof.name} with new tuning; rolled back"
+                    )
+                    self.showBanner(err_msg, "danger")
+            else:
+                registry.update_tuning(model_id, new_tuning)
+                self.showBanner(f"Saved tuning for {prof.name}", "info")
+        except Exception as exc:
+            self.showBanner(f"Invalid tuning: {exc}", "danger")
+        self._refresh_hardware_telemetry()
+
+    @Slot(str)
+    def resetModelTuning(self, model_id: str = "") -> None:
+        if self._context is None:
+            return
+        registry = getattr(self._context, "model_registry", None)
+        switcher = getattr(self._context, "model_switcher", None)
+        if registry is None:
+            return
+        try:
+            target_id = model_id.strip() or self._active_model_id or registry.active_model_id
+            reset_prof = registry.reset_profile_to_defaults(target_id)
+            if switcher is not None and target_id == registry.active_model_id:
+                decision = switcher.request_switch(
+                    target_id,
+                    force_reload=True,
+                    reason="qml_tuning_reset",
+                )
+                if decision.status in ("switched", "reloaded"):
+                    self.showBanner(f"Restored defaults & reloaded {reset_prof.name}", "info")
+                elif decision.status == "queued":
+                    self.showBanner(f"Restored defaults; reload queued after current turn", "warning")
+                else:
+                    self.showBanner(f"Restored defaults for {reset_prof.name}", "warning")
+            else:
+                self.showBanner(f"Restored defaults for {reset_prof.name}", "info")
+        except Exception as exc:
+            self.showBanner(f"Could not reset defaults: {exc}", "danger")
+        self._refresh_hardware_telemetry()

@@ -1,0 +1,285 @@
+# Jarvis reference
+
+Detailed behaviour, configuration and command line use. Start with the [README](../README.md) to install Jarvis.
+
+Run the commands from the Jarvis folder. After using the installer, replace `py -3.11` with `.\.venv\Scripts\python.exe`.
+
+Jarvis opens as a single dark window. The **Workspace**, **Windows apps**, **Screen** and **Voice** panels described below belong to the earlier interface, which you can open with `.\.venv\Scripts\python.exe -m jarvis.desktop_app`.
+
+## Try it without a model
+
+Run these commands from the Jarvis folder in PowerShell. The tool layer uses pinned Pydantic dependencies. The recorded inference baseline used CPython 3.11.0 and SQLite 3.38.4.
+
+```powershell
+py -3.11 -m pip install -r requirements.txt
+py -3.11 -m jarvis roles
+py -3.11 -X utf8 -m unittest discover -s tests -v
+py -3.11 -X utf8 -m tests.baseline --out .jarvis/fixture.jsonl --demo-out .jarvis/demo.txt
+```
+
+Use fresh output paths for a repeat of the synthetic run. The command starts a local HTTP fixture and calls the normal CLI for `probe`, `demo` and `bench` against both protocols. The resulting JSONL labels every row `synthetic_http_fixture`.
+
+## Use the local CLI
+
+Start a resident server in its own PowerShell terminal. This example uses Q4_K_M. For the smaller profile, substitute the IQ4_XS file.
+
+```powershell
+$jarvisServer = Join-Path $env:LOCALAPPDATA 'JarvisRuntime\b12977\llama-server.exe'
+$jarvisModel = Join-Path $env:USERPROFILE 'JarvisModels\Qwen3.5-9B-Q4_K_M.gguf'
+& $jarvisServer --model $jarvisModel --alias jarvis --host 127.0.0.1 --port 8080 --ctx-size 4096 --parallel 1 --n-gpu-layers 99 --device CUDA0 --jinja --no-mmproj --no-context-shift --cache-type-k f16 --cache-type-v f16 --flash-attn auto --reasoning-format deepseek --slots
+```
+
+Then open another PowerShell terminal in this folder. Replace `1` with the task ID returned by `task start`.
+
+```powershell
+py -3.11 -m jarvis probe
+py -3.11 -m jarvis demo
+py -3.11 -m jarvis task start "Record the pilot opening date" --role '@admin'
+py -3.11 -m jarvis task update 1 --file fixtures/objective-state.json
+py -3.11 -m jarvis ask 1 --mode fast --text "What opening date is recorded?"
+py -3.11 -m jarvis ask 1 --mode thinking --text "If opening moves one week later, what would the date be?"
+py -3.11 -m jarvis task complete 1
+py -3.11 -m jarvis sprint
+```
+
+Use `Ctrl+C` during `ask` to close the HTTP stream and leave the objective open. A canceled, truncated or failed turn leaves no usable history entry. If a clarification is outstanding, use `task update ID --status waiting` and record `pending_questions` in a JSON patch. Follow up on the same task, then set it back to `active`. Only `task complete ID` counts an objective. `task cancel ID` closes an objective without consuming a sprint completion. Terminal tasks are read-only. Create a follow-on objective with `task start ... --from-task ID` to bring forward a completed objective's explicit state.
+
+The third completion commits the task and increments the project’s context generation atomically. Open objectives keep their explicit record and use history only from the new generation. A new objective with a linked source gets that source’s explicit record. Ordinary history stores only user and final texts. Task JSON patches accept `facts`, `constraints`, `artifacts` and `pending_questions` as string arrays and `pending_action` as a string or null. Jarvis treats these fields as context and displays them in `task show`. It bounds history by recent turn pairs and prompt bytes. The byte ceiling is a local guard, and the server applies the actual token limit.
+
+Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `local.project` for an independent sprint. Relative state and fixture paths are relative to the configuration file. The default SQLite database and server logs are under `.jarvis/`. Any `--config` or `--backend` selector goes before the subcommand.
+
+## Review changes to a local project
+
+Open **Knowledge → Workspace** from the Jarvis tray, choose a project folder, and enter a goal. **Inspect and preview** reads small source ranges and prepares the diff. Review the proposed changes and project checks, then select **Approve and run**. **Stop** dismisses an unapproved preview or cancels the current operation. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
+
+Use the same workflow from a terminal with a local text model running.
+
+```powershell
+py -3.11 -X utf8 -m jarvis workspace 'C:\Projects\sample' 'Fix the mismatch between the config and the UI'
+```
+
+The workspace tools read UTF-8 source inside the selected local folder. Git inspection supports a standalone checkout selected at its root. Approvals apply to existing files and exact replacements. Jarvis compares the current file bytes with the inspected version before editing. Close an editor's exclusive lock and inspect again if an approved file is busy. The built-in Python source check validates syntax and named imports from local modules using a bounded source snapshot. Project-specific commands such as `pytest` are shown for manual execution when Jarvis cannot enforce their scope.
+
+## Try Windows app interaction
+
+Open **Knowledge → Windows apps** and select **Jarvis Settings Test**. Enter a display name and choose **Inspect and preview**. Jarvis opens the local test app, reads its current display name, and shows the window and planned actions. **Approve and run** enters the value, saves it, closes and reopens the app, and reads the saved value through Windows UI Automation. **Stop** stays available during the workflow. If a window changes, a control is missing or ambiguous, or a dialog appears, Jarvis pauses and lists the completed actions. **Review selected window** opens that window in the screenshot and OCR workflow.
+
+The release replay exercises the desktop controls and the workspace CLI. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured Qwen server is running to measure real inference.
+
+```powershell
+py -3.11 -X utf8 -m tests.workflow_regression --out .jarvis/release.json
+py -3.11 -X utf8 -m tests.workspace_timing --repeats 3 --out .jarvis/workspace-fixture.jsonl
+py -3.11 -X utf8 -m tests.workspace_timing --live --repeats 3 --out .jarvis/workspace-live.jsonl
+```
+
+## Use scoped tools
+
+Start an objective and use its returned ID. Explicit tools work with the model server stopped. Pass JSON in a UTF-8 file in Windows PowerShell to preserve quotes.
+
+```powershell
+py -3.11 -m jarvis task start "Review the pilot and draft a note"
+'{"path":"pilot-notes.md"}' | Set-Content -Encoding utf8 .jarvis/read-args.json
+py -3.11 -m jarvis ask 1 --tool file_read --arguments-file .jarvis/read-args.json
+'{"name":"pilot-draft.md","content":"The pilot opens on January 14."}' | Set-Content -Encoding utf8 .jarvis/draft-args.json
+py -3.11 -m jarvis ask 1 --tool draft_create --arguments-file .jarvis/draft-args.json --intent-id pilot-draft-v1
+py -3.11 -m jarvis tool-events 1
+```
+
+With a compatible model running, try `ask 1 --text "Read pilot-notes.md and tell me the opening date"`. The default uses one typed JSON envelope. Use `--tool-mode native` to test streamed llama.cpp function calls with a compatible template, or `--tool-mode off` for a text-only turn. The router uses only your current request and shortlists at most three role-allowed tools. When it finds multiple operations or filenames, specify one of each. Include a relative filename in the first line for a local file action. Quote filenames with spaces.
+
+| Tool | Scope |
+| --- | --- |
+| `file_read` | UTF-8 .md and .txt in `tools.source_root`, initially `fixtures/tool-inputs`. |
+| `draft_create` | A single .md or .txt basename in `tools.draft_root`, initially `.jarvis/drafts`. Existing different content produces a conflict. |
+| `clipboard_read` and `clipboard_write` | Explicit commands. Enable each operation separately in local TOML. Reads use empty arguments. Writes take a JSON `text` field and replace the Windows clipboard with plain text. |
+| `mcp_read` | One explicitly selected alias for a configured MCP text resource. |
+
+Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. Check the resource before creating a new intent.
+
+By default, each role shares the enabled capabilities. Set a role's complete allowlist under `[tools.roles]`, for example `admin = ["file_read", "draft_create"]`. Configure MCP in local TOML with a trusted stdio server that speaks MCP 2025-11-25 and serves the resource as one text item.
+
+```toml
+[tools.mcp]
+command = ["C:/Path/To/mcp-server.exe"]
+alias = "manual"
+uri = "reference://team/manual"
+```
+
+Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file. Jarvis sends only initialization, the initialized notification and `resources/read`. The fixed executable runs under your account. Select a server you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+
+Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
+
+## Ollama comparison
+
+With a local Ollama server running and the comparison tag installed, use the same 4K fixture suite.
+
+```powershell
+ollama pull qwen3.5:9b
+py -3.11 -m jarvis --backend ollama probe
+py -3.11 -m jarvis --backend ollama bench --out .jarvis/ollama-4k.jsonl
+```
+
+The adapter records the installed tag's digest, reported quant, context and VRAM bytes when available. Treat the tag run as a comparison of complete runtime configurations. Keep it separate from the matched CUDA GGUF comparison. See the [Ollama chat API](https://docs.ollama.com/api/chat) and [running-model metadata](https://docs.ollama.com/api/ps).
+
+## Public web search
+
+Set `BRAVE_SEARCH_API_KEY` in the process environment before running Jarvis. Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
+
+```powershell
+py -3.11 -X utf8 -m jarvis search "Government of Canada prime minister"
+py -3.11 -X utf8 -m jarvis task start "Check current public information"
+py -3.11 -X utf8 -m jarvis ask 1 --text "Who is Canada's current prime minister?"
+py -3.11 -X utf8 -m jarvis ask 1 --text "Verify the latest stable Python release"
+py -3.11 -X utf8 -m jarvis ask 1 --text "Explain binary search" --offline
+```
+
+Use your objective ID in place of `1`. `search` returns JSON with extracted evidence, source metadata, request counts and elapsed lookup time. `ask` uses the local model to select source-backed lines and places clickable citations next to them. All four role presets can search.
+
+Jarvis recognizes requests such as “search,” “look up” and “verify.” Automatic routing combines a small list of freshness words with topics like versions, fares, results and officeholders. `--online` forces a lookup and `--offline` disables it for the turn. Set `[search].automatic = false` to keep explicit lookup available and turn off freshness routing. Set the provider to `off` to disable search for the project.
+
+Only standalone public terms belong in a search. Jarvis builds its default query from the current single-line request and screens for common private references. `--public-query` supplies the exact public topic when the local prompt includes private context. It can be used up to twice. File-backed prompts and multiline messages require separate public terms for a lookup. For example, `ask 1 --file private-notes.txt --public-query "Ontario public ferry fare policy"` keeps the file out of the provider request. For `search`, add a second query with `--also`.
+
+The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. Web evidence and search turns stay out of saved task history and durable memory. Tool events record route and outcome codes.
+
+Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. The Windows Knowledge panel handles local files. Voice and desktop chat clients can use this same turn entry point.
+
+For a no-network run, copy the config to a temporary file in the project folder and set `[search].provider = "fixture"`. The fixture question `What is the current Cedar Ferry fare?` uses synthetic evidence. Run `py -3.11 -X utf8 -m unittest tests.test_web_search -v` to test the CLI against the deterministic provider and model-response fixtures without credentials or model weights.
+
+## Windows screenshot review
+
+Open **Jarvis.pyw** and click **Screen**. Select a visible window or monitor, choose **Preview capture**, and inspect the image before choosing **Use this capture**. To capture the foreground window, focus it and press **Ctrl+Alt+Shift+S**. The panel displays the registered shortcut if Windows requires the fallback. While a review is running, press the shortcut again or click **Cancel**.
+
+Leave the crop field blank for an overview. For a native-resolution crop, enter `x, y, width, height` in physical pixels relative to the selected window or monitor's top-left corner. The answer cites regions in absolute desktop pixels, where monitors to the left or above can have negative coordinates. Window capture requires the requested pixels to be onscreen and unobstructed. Monitor capture shows the composed desktop on that display.
+
+```powershell
+py -3.11 -m jarvis screenshot-targets
+py -3.11 -m jarvis screenshot "What is the exact button label?" --monitor 1 --crop 200 100 600 350 --ocr-only
+py -3.11 -m jarvis screenshot "Review this layout" --window 0x104F2
+py -3.11 -m jarvis ask 1 --text "/screenshot Review the foreground window"
+py -3.11 -m jarvis screenshot-events
+```
+
+Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. **OCR only** uses a Windows OCR language from your profile. Screenshot answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether OCR, vision, or both contributed. Only **Save audit for this capture** or `--audit` writes the image and answer to `.jarvis/screen-audits`.
+
+For layout analysis, provision the verified Unsloth IQ4_XS text GGUF and F16 projector, then start the shared local llama.cpp server. The CPU projector is the default starting profile. The pair requires about 6.1 GB of model downloads in addition to the runtime.
+
+```powershell
+py -3.11 -m pip install -r requirements.txt
+& .\scripts\setup-runtime.ps1 -Vision
+py -3.11 -m jarvis vision-serve
+```
+
+Run the comparison with the text or vision server stopped and leave the apps you normally use open. The comparison starts each profile separately and displays a synthetic window briefly for MSS capture. It records the text and visual fixture verdicts, before and peak VRAM, process memory, observed placement, latency, and any OOM signal. Use `--capture-mode monitor --monitor 2` to exercise a second display, or `--capture-mode fixture` to feed synthetic pixels directly while diagnosing inference.
+
+```powershell
+py -3.11 -m jarvis vision-bench --out .jarvis/vision-comparison.jsonl --desktop-load "Browser and editor open"
+```
+
+## Windows Voice tray
+
+Double-click **Jarvis.pyw** to open Jarvis and add it to the Windows notification area. Select a conversation, hold **Ctrl+Shift+F9** and release to send, or choose **Talk** followed by **Finish recording**. **Stop** and **Esc** interrupt a turn. The status shows when the microphone is active. The tray menu can reopen Jarvis and Knowledge, stop work, export a spec, or quit. See the [Windows desktop setup guide](Windows-Desktop-Setup.md) for installation and the Start menu shortcut.
+
+Voice uses the configured local Qwen server, faster-whisper `small.en` on CPU in INT8, and Kokoro ONNX on CPU. The first spoken turn loads the local speech models. Set the composer to **Offline** to keep spoken requests local. Microphone PCM stays in memory. Normal successful answers use the existing local objective history.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small.en', local_dir='.jarvis/voice-models/small.en')"
+~~~
+
+Download `kokoro-v1.0.onnx` and `voices-v1.0.bin` from the [Kokoro model release](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0) into `.jarvis/voice-models/`. Start the configured Qwen server before trying voice.
+
+Optional settings go in `jarvis.local.toml`. WASAPI defaults are used when available. Use `.\.venv\Scripts\python.exe -m sounddevice` to look up input and output device numbers.
+
+~~~toml
+[voice]
+cpu_threads = 4
+kokoro_voice = "af_heart"
+ptt_vad = false
+wake_threshold = 0.65
+# input_device = 12
+# output_device = 10
+# whisper_model = "D:/models/whisper/small.en"
+# kokoro_model = "D:/models/kokoro/kokoro-v1.0.onnx"
+# kokoro_voices = "D:/models/kokoro/voices-v1.0.bin"
+~~~
+
+Push-to-talk uses the release as its endpoint. Set `ptt_vad = true` to filter PTT recordings with Silero. To try hands-free voice, install the optional listener, provision its assets once, then check **Hey Jarvis** in the Voice window.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-wake.txt
+.\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models()"
+~~~
+
+Say “Hey Jarvis,” pause briefly, then ask your question. Silero ends the command after about 640 ms of quiet. Wake listening is off on launch, stays local, and can answer questions. For tool actions or a live lookup, use push-to-talk. The microphone closes during an answer and waits at least 800 ms before listening again. Use push-to-talk or Cancel to interrupt during playback. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
+
+### Antigravity handoff
+
+Start with [fixtures/spec.json](../fixtures/spec.json) or print the input schema with `jarvis spec schema`. Set the objective, target ref, requirements, edit scope, acceptance checks and expected output. List only the project-relative inputs you approve for review. Select **Export Antigravity spec** and choose the completed JSON, or run the CLI.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m jarvis spec export fixtures/spec.json
+.\.venv\Scripts\python.exe -m jarvis spec verify docs/specs/<job-id>
+~~~
+
+Each export writes `docs/specs/<job-id>/spec.md` and `manifest.json` together under the selected project configuration directory. The manifest records the project, target ref, allowed edits, acceptance checks, input digests and a **prepared** state. `verify` checks the Markdown against the manifest and detects changed input files. Review the bundle before taking it into Antigravity manually.
+
+## Project knowledge, memory and outreach
+
+### Windows Knowledge panel
+
+After the one-time dependency install, double-click **Jarvis.pyw** in File Explorer and open **Knowledge**. Click **Choose folder…**, select a folder on a local drive, and use **Search** to retrieve cited passages. The panel shows the selected folder, indexed document count, last successful sync and any file issues. **Sync now** reconciles immediately on demand. The panel uses the active `local.project` and defaults to `jarvis.local.toml` when present. To open Knowledge directly, run `.\.venv\Scripts\python.exe -m jarvis.desktop`.
+
+Jarvis remembers the folder per project in the local state database. A folder chosen in the panel takes precedence over the TOML fallback below. Search uses the last indexed folder until the new folder has been scanned and published. Each project has independent FTS5 search results and BM25 statistics.
+
+The main app watches every indexed folder while it is open. It syncs shortly after startup and a few seconds after edits settle, and it waits while Jarvis is answering. Canceling a sync pauses automatic syncing until you next sync, add or remove a folder. A folder that is unavailable syncs again when it returns. The standalone panel also reconciles every 60 seconds. Jarvis hashes files to skip parsing unchanged bytes. Index publication is atomic, and desktop sync and CLI sync for a project serialize across processes. Locked files retain their last indexed passages while Jarvis retries. An unavailable folder retains the previous snapshot. Format errors appear per file while readable documents continue to index. The indexed document count includes files with searchable passages.
+
+The desktop app can index several folders at once. Adding or removing one keeps the passages and vectors of unchanged files in the others. Passages are embedded on the CPU after the text index is saved. A canceled or interrupted sync keeps its finished vectors, and the next sync embeds the rest. Removing the last folder also returns the index's disk space.
+
+Source code is split at functions, classes and other definitions, and each passage carries the name of the code it belongs to. HTML pages are indexed by their visible text and inline scripts. A single file fills at most half of the search results while other files also match, with a minimum of two places.
+
+Semantic search uses the BGE-small weights, which download once to `%LOCALAPPDATA%\JarvisRuntimeastembed`. Set `FASTEMBED_CACHE_PATH` to keep them elsewhere. Text search still works without them.
+
+`retrieval_verification` under `[system_one.gates]` is off. With it on, a small classifier removes retrieved passages it rates as irrelevant. On 60 questions over two real folders it discarded 37 of the 47 correct passages that search had found.
+
+Indexing skips dependency, build, `vendor`, `backup` and `backups` folders, Python virtual environments under any name, and hidden folders other than `.github`. JSON, CSV, XML and YAML files over 64 KiB are listed as skipped data files. The rules are the constants at the top of `jarvis/knowledge.py`.
+
+| Source | Citation |
+| --- | --- |
+| UTF-8 Markdown and plain text | Section and inclusive line range |
+| PDF | Page number, counted from the first page |
+| Word `.docx` | Heading and main-body paragraph number, or heading and table row |
+
+A PDF with scanned pages shows an OCR issue in Knowledge, and any readable pages remain searchable. Save legacy `.doc` files as `.docx`. Jarvis reads local text and skips linked filesystem entries. Extraction limits include 1 MiB per text or source file, 64 KiB per structured data file, 25 MiB per PDF or Word file, 300 PDF pages and bounded decompressed streams and XML. Ingestion reads text without running macros or opening embedded links.
+
+### Configuration and CLI recovery
+
+Set `local.project` and optionally configure a local source directory as a fallback. Relative paths use the configuration directory. `knowledge sync` reconciles the same project and folder used by the desktop. Both CLI and desktop evidence include a path, citation location and content hash.
+
+```toml
+[knowledge]
+source_root = "knowledge"
+```
+
+```powershell
+py -3.11 -X utf8 -m jarvis knowledge sync
+py -3.11 -X utf8 -m jarvis knowledge search "facial expression outline"
+py -3.11 -X utf8 -m jarvis ask 1 --text "What does the pilot cover?" --evidence-query "facial expression outline"
+```
+
+### Memory and outreach
+
+To nominate durable facts, add a `memory` map to an objective state patch. For example, `{"memory":{"product.name":"Examplia"}}`. The third completion queues a job for the closed generation. `memory run` processes it explicitly, and the next model-backed text or draft request also drains pending jobs. Different values staged for the same key surface as a conflict until resolved. `memory set KEY VALUE --source NOTE` applies an explicit revision immediately. `memory list --history` exposes sources and past values. `memory forget KEY --source NOTE` suppresses recall while keeping the audit history.
+
+`outreach import` accepts JSON with `organizations`, `contacts` and `events` arrays. Use the synthetic JSON under `fixtures/outreach` for field examples. Contacts dedupe by normalized email and organizations by normalized domain. Supply a stable `event_key` for each historical event. Identical event replays are idempotent and an incompatible reuse aborts the batch. Status follows the latest dated event and same-day ties follow insertion order. An opt-out remains in force. A new contact at an organization with prior outreach is flagged before a draft is generated.
+
+```powershell
+py -3.11 -X utf8 -m jarvis memory set product.name Examplia --source "Founder confirmed current name"
+py -3.11 -X utf8 -m jarvis memory set outreach.constraints "Share the exercise outline. Avoid a call request." --source "Current reply brief"
+py -3.11 -X utf8 -m jarvis task start "Reply to the tutoring coordinator" --role '@marketing'
+py -3.11 -X utf8 -m jarvis outreach lookup mira@alderbridge.example
+py -3.11 -X utf8 -m jarvis outreach draft 1 mira@alderbridge.example --query "Examplia head model facial expression ten-minute activity exercise outline"
+```
+
+Use the actual objective ID in place of `1`. The draft command requires a local model server and an eligible ledger entry. It rebuilds its prompt from current sources with tools disabled. Output includes a subject, body and citation map. Add `--copy` to print just the subject and body. `outreach.max_words` and `outreach.allow_links` are enforced on generated copy. The default is 140 body words with links disabled. Other explicit preferences are supplied to the model as instructions with provenance. Drafts are printed locally, and the ledger records historical imports only.
+
+Run the full synthetic lifecycle without model weights with `py -3.11 -X utf8 -m tests.outreach_workflow --out .jarvis/outreach-workflow.json`.

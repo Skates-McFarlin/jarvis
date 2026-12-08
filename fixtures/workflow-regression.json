@@ -1,0 +1,53 @@
+{
+  "outreach": [
+    "test_project_data.ProjectDataTests.test_synthetic_workflow_through_fresh_cli_processes",
+    "test_project_data.ProjectDataTests.test_ledger_atomic_batch_and_opt_out_precedence"
+  ],
+  "tools": [
+    "test_tools.ToolCLITests.test_invalid_values_and_path_escape",
+    "test_tools.ToolCLITests.test_native_streamed_creation_and_replay",
+    "test_tools.ToolCLITests.test_native_tool_read_synthesis_isolated",
+    "test_tools.ToolCLITests.test_timeout_after_full_tool_bytes_before_terminal",
+    "test_tools.ToolCLITests.test_concurrent_writes_publish_only_once"
+  ],
+  "continuity": [
+    "test_core.LocalCoreTests.test_lifecycle_and_wire_messages_after_reset",
+    "test_core.LocalCoreTests.test_open_objective_drops_old_history_and_preserves_state",
+    "test_knowledge_desktop.DesktopIndexTests.test_watcher_handles_nested_add_edit_replace_rename_delete_and_restart",
+    "test_knowledge_desktop.DesktopIndexTests.test_unavailable_selection_preserves_previous_snapshot_and_cli_recovers",
+    "test_project_data.ProjectDataTests.test_explicit_memory_edit_overrides_later_jobs_and_can_be_forgotten"
+  ],
+  "vision": [
+    "test_screen_review.ScreenshotTests.test_layout_regions_ordered_fixes_redacted_log_and_local_routing",
+    "test_screen_review.ScreenshotTests.test_exact_native_label_through_windows_ocr_and_audit_opt_in",
+    "test_screen_review.ScreenshotTests.test_hidden_blank_and_unknown_region_never_get_fabricated_labels"
+  ],
+  "spec": [
+    "test_handoff.HandoffTests.test_desktop_controls_run_voice_cancel_and_export",
+    "test_handoff.HandoffTests.test_cli_round_trip_binds_project_scope_ids_and_input_hashes",
+    "test_handoff.HandoffTests.test_bad_specs_fail_before_publishing",
+    "test_handoff.HandoffTests.test_tampered_markdown_and_changed_input_fail_verification"
+  ],
+  "voice": [
+    "test_voice.PushToTalkTests.test_push_to_talk_and_followup",
+    "test_voice.PushToTalkTests.test_interrupt_aborts_playback_and_drains_queued_clauses",
+    "test_voice.PushToTalkTests.test_cancel_tool_stream_before_terminal_leaves_no_write_then_retry_commits_once",
+    "test_wake.WakeTests.test_false_wake_scores_and_silero_endpoint_contract",
+    "test_wake.WakeTests.test_playback_and_echo_holdoff_prevent_wake_audio"
+  ],
+  "workspace": [
+    "test_workspace.WorkspaceTests.test_cli_previews_and_verifies_two_file_git_project",
+    "test_workspace.WorkspaceTests.test_decline_and_reject_unmatched_patch",
+    "test_workspace.WorkspaceTests.test_stale_file_blocks_entire_batch",
+    "test_workspace.WorkspaceTests.test_failed_check_records_exit_and_landed_files",
+    "test_workspace.WorkspaceTests.test_stop_reports_first_edit_and_skips_check",
+    "test_workspace.WorkspaceTests.test_subprocess_stop_reaps_child",
+    "test_workspace.WorkspaceTests.test_scope_link_escape_and_uninspected_replacement"
+  ],
+  "windows_app": [
+    "test_app_interaction.AppInteractionTests.test_desktop_releases_workspace_and_app_approval_workflows",
+    "test_app_interaction.AppInteractionTests.test_stop_midway_and_keep_setting_unsaved",
+    "test_app_interaction.AppInteractionTests.test_changed_window_pauses_before_first_action",
+    "test_app_interaction.AppInteractionTests.test_missing_control_and_unexpected_dialog"
+  ]
+}

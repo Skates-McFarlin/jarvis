@@ -1,0 +1,825 @@
+"""Workspace drawer view-model (Knowledge, Memory, Tasks, Diffs/Approvals, Diagnostics)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from PySide6.QtQml import QmlElement, QmlSingleton
+
+from ..knowledge import Knowledge
+from ..ui.knowledge_workspace_model import (
+    ActiveTurnContextModel,
+    IndexedDocumentsModel,
+    KnowledgeFolderGroup,
+    MemoryRecordsModel,
+    RetrievalResultsModel,
+    group_docs_by_top_level_folder,
+    load_active_turn_context,
+    load_knowledge_status_and_docs,
+    load_memory_records,
+    run_knowledge_search,
+)
+from ..ui.shell import ShellContext
+from .app_state import format_relative_time
+
+QML_IMPORT_NAME = "Jarvis.Bridge"
+QML_IMPORT_MAJOR_VERSION = 1
+
+
+@QmlElement
+@QmlSingleton
+class WorkspaceVM(QObject):
+    """View-model powering the right WorkspaceRail and WorkspaceDrawer."""
+
+    knowledgeMetaChanged = Signal()
+    knowledgeFoldersChanged = Signal()
+    knowledgeSubViewChanged = Signal()
+    knowledgeSyncProgressChanged = Signal()
+    knowledgeAutoSyncFinished = Signal(bool)  # False when the sync should be tried again later
+    selectedCitationChanged = Signal()
+    memoryChanged = Signal()
+    tasksChanged = Signal()
+    approvalsChanged = Signal()
+    diagnosticsChanged = Signal()
+    selectKnowledgeFolderRequested = Signal()
+
+    def __init__(
+        self,
+        context: ShellContext | None = None,
+        app_state: Any | None = None,
+        chat_vm: Any | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._context = context
+        self._app_state = app_state
+        self._chat_vm = chat_vm
+
+        # Reuse existing virtualized models with roleNames()
+        self._indexed_docs_model = IndexedDocumentsModel(self)
+        self._retrieval_model = RetrievalResultsModel(self)
+        self._memory_model = MemoryRecordsModel(self)
+        self._context_model = ActiveTurnContextModel(self)
+
+        # Knowledge state (pre-formatted paths & relative timestamps in Python)
+        self._knowledge_folder_name: str = "Not indexed"
+        self._knowledge_folder_full: str = ""
+        self._knowledge_sync_label: str = "Never synced"
+        self._knowledge_status: str = "idle"
+        self._knowledge_doc_count: int = 0
+        self._knowledge_query: str = ""
+        self._knowledge_subview: str = "docs"  # "docs" | "search" | "citation"
+        self._active_knowledge_sync_run_id: str | None = None
+        self._auto_sync_run_id: str | None = None
+        self._auto_sync_paused: bool = False
+        self._knowledge_sync_active: bool = False
+        self._knowledge_sync_progress: float = 0.0
+        self._knowledge_sync_stage: str = ""
+        self._knowledge_folder_groups: list[KnowledgeFolderGroup] = []
+        self._collapsed_knowledge_folders: set[str] = set()
+        self._knowledge_folders: list[dict[str, Any]] = []
+        self._knowledge_tree_rows: list[dict[str, Any]] = []
+        self._knowledge_roots: list[dict[str, Any]] = []
+        self._pending_search_query: str = ""
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self._run_pending_knowledge_search)
+
+        # Inspected citation passage
+        self._citation_title: str = ""
+        self._citation_path: str = ""
+        self._citation_location: str = ""
+        self._citation_excerpt: str = ""
+
+        # Memory filter state
+        self._memory_query: str = ""
+        self._memory_only_flagged: bool = False
+
+        # Tasks & Diffs/Approvals lists
+        self._tasks: list[dict[str, Any]] = []
+        self._approvals: list[dict[str, Any]] = []
+
+        # Diagnostics summary
+        self._diagnostics_rows: list[dict[str, str]] = []
+
+        if self._chat_vm is not None:
+            self._chat_vm.citationOpened.connect(self.inspectCitation)
+
+        if self._app_state is not None:
+            self._app_state.telemetryChanged.connect(self.refreshDiagnostics)
+            self._app_state.drawerOpenChanged.connect(self._on_drawer_state_changed)
+            self._app_state.activeWorkspaceTabChanged.connect(self._on_drawer_state_changed)
+
+        if self._context is not None:
+            self._wire_context(self._context)
+            self.refreshAll()
+
+    @Slot()
+    def _on_drawer_state_changed(self) -> None:
+        if self._app_state is None or not self._app_state.drawerOpen:
+            return
+        tab = self._app_state.activeWorkspaceTab
+        if tab == "knowledge":
+            self.refreshKnowledge()
+        elif tab == "memory":
+            self.refreshMemory()
+        elif tab == "tasks":
+            self.refreshTasks()
+        elif tab == "diagnostics":
+            self.refreshDiagnostics()
+
+    def _wire_context(self, context: ShellContext) -> None:
+        adapter = context.adapter
+        adapter.permission_requested.connect(self._on_permission_requested)
+        adapter.permission_resolved.connect(self._on_permission_resolved)
+        adapter.phase_changed.connect(self._on_phase_changed)
+        adapter.run_completed.connect(self._on_run_completed)
+        adapter.run_error.connect(self._on_run_error)
+        adapter.run_canceled.connect(self._on_run_canceled)
+
+    def _set_sync_progress(self, active: bool, progress: float, stage: str) -> None:
+        clamped = max(0.0, min(1.0, float(progress)))
+        if (
+            self._knowledge_sync_active == active
+            and abs(self._knowledge_sync_progress - clamped) < 0.002
+            and self._knowledge_sync_stage == stage
+        ):
+            return
+        self._knowledge_sync_active = active
+        self._knowledge_sync_progress = clamped
+        self._knowledge_sync_stage = stage
+        self.knowledgeSyncProgressChanged.emit()
+
+    def _on_phase_changed(self, event: Any) -> None:
+        run_id = getattr(event, "run_id", None)
+        if not self._active_knowledge_sync_run_id or run_id != self._active_knowledge_sync_run_id:
+            return
+        raw_detail = str(getattr(event, "detail", "") or "")
+        phase = str(getattr(event, "phase", "") or "Syncing…")
+        frac = self._knowledge_sync_progress
+        stage = phase
+        if raw_detail.startswith("{"):
+            try:
+                payload = json.loads(raw_detail)
+                if isinstance(payload, dict):
+                    if run_id == self._auto_sync_run_id and payload.get("stage") != "embedding":
+                        return  # Routine checks stay out of sight until there is real work to show.
+                    frac = float(payload.get("fraction", frac))
+                    stage = str(payload.get("detail") or phase)
+            except Exception:
+                pass
+        elif run_id == self._auto_sync_run_id:
+            return
+        self._set_sync_progress(True, frac, stage)
+
+    def _finish_auto_sync(self, event: Any, *, result: Any = None) -> bool:
+        """Settle an automatic sync quietly. Returns False for any other run."""
+        run_id = getattr(event, "run_id", None)
+        if not self._auto_sync_run_id or run_id != self._auto_sync_run_id:
+            return False
+        self._auto_sync_run_id = None
+        replaced = run_id != self._active_knowledge_sync_run_id
+        if not replaced:
+            self._active_knowledge_sync_run_id = None
+            self._set_sync_progress(False, 0.0, "")
+            self.refreshKnowledge()
+        self.knowledgeAutoSyncFinished.emit(not (isinstance(result, dict) and result.get("status") == "retrying"))
+        return True
+
+    def _on_run_completed(self, event: Any) -> None:
+        if self._finish_auto_sync(event, result=getattr(event, "result", None)):
+            return
+        self.refreshTasks()
+        run_id = getattr(event, "run_id", None)
+        if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
+            self._active_knowledge_sync_run_id = None
+            self._set_sync_progress(False, 1.0, "Done")
+            self.refreshKnowledge()
+            if self._app_state is not None:
+                result = getattr(event, "result", None)
+                if isinstance(result, dict) and result.get("skipped"):
+                    reason = str(result.get("reason") or "")
+                    if reason == "no_files":
+                        self._app_state.showBanner(
+                            f"Nothing to sync — {self._knowledge_folder_name} has 0 files.",
+                            "info",
+                        )
+                    else:
+                        self._app_state.showBanner(
+                            f"{self._knowledge_folder_name} is already up to date — nothing to sync.",
+                            "info",
+                        )
+                else:
+                    self._app_state.showBanner(
+                        f"Indexed {self._knowledge_folder_name} ({self._knowledge_doc_count} docs)",
+                        "info",
+                    )
+
+    def _on_run_error(self, event: Any) -> None:
+        if self._finish_auto_sync(event):
+            return
+        run_id = getattr(event, "run_id", None)
+        if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
+            self._active_knowledge_sync_run_id = None
+            self._set_sync_progress(False, 0.0, "")
+            self.refreshKnowledge()
+            if self._app_state is not None:
+                msg = getattr(event, "message", "") or getattr(event, "user_message", "") or "Knowledge sync failed."
+                self._app_state.showBanner(f"Knowledge sync failed: {msg}", "danger")
+
+    def _on_run_canceled(self, event: Any) -> None:
+        if self._finish_auto_sync(event):
+            return
+        run_id = getattr(event, "run_id", None)
+        if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
+            self._active_knowledge_sync_run_id = None
+            self._set_sync_progress(False, 0.0, "Canceled")
+            self.refreshKnowledge()
+            if self._app_state is not None:
+                self._app_state.showBanner("Knowledge sync canceled.", "warning")
+
+    # -- Model properties --------------------------------------------------
+
+    @Property(QObject, constant=True)
+    def indexedDocsModel(self) -> IndexedDocumentsModel:
+        return self._indexed_docs_model
+
+    @Property(QObject, constant=True)
+    def retrievalModel(self) -> RetrievalResultsModel:
+        return self._retrieval_model
+
+    @Property(QObject, constant=True)
+    def memoryModel(self) -> MemoryRecordsModel:
+        return self._memory_model
+
+    @Property(QObject, constant=True)
+    def activeContextModel(self) -> ActiveTurnContextModel:
+        return self._context_model
+
+    # -- Knowledge properties ----------------------------------------------
+
+    @Property(str, notify=knowledgeMetaChanged)
+    def knowledgeFolderName(self) -> str:
+        return self._knowledge_folder_name
+
+    @Property(str, notify=knowledgeMetaChanged)
+    def knowledgeFolderFull(self) -> str:
+        return self._knowledge_folder_full
+
+    @Property(str, notify=knowledgeMetaChanged)
+    def knowledgeSyncLabel(self) -> str:
+        return self._knowledge_sync_label
+
+    @Property(str, notify=knowledgeMetaChanged)
+    def knowledgeStatus(self) -> str:
+        return self._knowledge_status
+
+    @Property(int, notify=knowledgeMetaChanged)
+    def knowledgeDocCount(self) -> int:
+        return self._knowledge_doc_count
+
+    @Property(str, notify=knowledgeSubViewChanged)
+    def knowledgeSubView(self) -> str:
+        return self._knowledge_subview
+
+    @Property("QVariantList", notify=knowledgeFoldersChanged)
+    def knowledgeFolders(self) -> list[dict[str, Any]]:
+        return list(self._knowledge_folders)
+
+    @Property("QVariantList", notify=knowledgeFoldersChanged)
+    def knowledgeTreeRows(self) -> list[dict[str, Any]]:
+        return list(self._knowledge_tree_rows)
+
+    @Property(int, notify=knowledgeFoldersChanged)
+    def knowledgeFolderCount(self) -> int:
+        return len(self._knowledge_folders)
+
+    @Property("QVariantList", notify=knowledgeMetaChanged)
+    def knowledgeRoots(self) -> list[dict[str, Any]]:
+        return list(self._knowledge_roots)
+
+    @Property(int, notify=knowledgeMetaChanged)
+    def knowledgeRootCount(self) -> int:
+        return len(self._knowledge_roots)
+
+    @Property(bool, notify=knowledgeSyncProgressChanged)
+    def knowledgeSyncActive(self) -> bool:
+        return self._knowledge_sync_active
+
+    @Property(float, notify=knowledgeSyncProgressChanged)
+    def knowledgeSyncProgress(self) -> float:
+        return self._knowledge_sync_progress
+
+    @Property(str, notify=knowledgeSyncProgressChanged)
+    def knowledgeSyncStage(self) -> str:
+        return self._knowledge_sync_stage
+
+    @Property(str, notify=selectedCitationChanged)
+    def citationTitle(self) -> str:
+        return self._citation_title
+
+    @Property(str, notify=selectedCitationChanged)
+    def citationPath(self) -> str:
+        return self._citation_path
+
+    @Property(str, notify=selectedCitationChanged)
+    def citationLocation(self) -> str:
+        return self._citation_location
+
+    @Property(str, notify=selectedCitationChanged)
+    def citationExcerpt(self) -> str:
+        return self._citation_excerpt
+
+    # -- Memory, Tasks, Approvals, Diagnostics properties ------------------
+
+    @Property(bool, notify=memoryChanged)
+    def memoryOnlyFlagged(self) -> bool:
+        return self._memory_only_flagged
+
+    @Property("QVariantList", notify=tasksChanged)
+    def tasks(self) -> list[dict[str, Any]]:
+        return list(self._tasks)
+
+    @Property("QVariantList", notify=approvalsChanged)
+    def approvals(self) -> list[dict[str, Any]]:
+        return list(self._approvals)
+
+    @Property(int, notify=approvalsChanged)
+    def pendingApprovalCount(self) -> int:
+        return sum(1 for a in self._approvals if a.get("status") == "pending")
+
+    @Property("QVariantList", notify=diagnosticsChanged)
+    def diagnosticsRows(self) -> list[dict[str, str]]:
+        return list(self._diagnostics_rows)
+
+    # -- Slots -------------------------------------------------------------
+
+    @Slot()
+    def refreshAll(self) -> None:
+        self.refreshKnowledge()
+        self.refreshMemory()
+        self.refreshTasks()
+        self.refreshDiagnostics()
+
+    def _rebuild_knowledge_tree(self) -> None:
+        folders: list[dict[str, Any]] = []
+        tree_rows: list[dict[str, Any]] = []
+        for group in self._knowledge_folder_groups:
+            expanded = group.name not in self._collapsed_knowledge_folders
+            doc_dicts = [
+                {
+                    "kind": "doc",
+                    "folder": group.name,
+                    "docPath": d.path,
+                    "displayPath": d.display_path,
+                    "sectionCount": d.section_count,
+                    "flag": d.flag,
+                    "flagDetail": d.flag_detail or (f"sha256:{d.sha256_short}" if d.sha256_short else ""),
+                }
+                for d in group.docs
+            ]
+            folders.append(
+                {
+                    "name": group.name,
+                    "isRoot": group.is_root,
+                    "docCount": len(group.docs),
+                    "issueCount": group.issue_count,
+                    "expanded": expanded,
+                    "docs": doc_dicts,
+                }
+            )
+            tree_rows.append(
+                {
+                    "kind": "folder",
+                    "name": group.name,
+                    "isRoot": group.is_root,
+                    "docCount": len(group.docs),
+                    "issueCount": group.issue_count,
+                    "expanded": expanded,
+                }
+            )
+            if expanded:
+                tree_rows.extend(doc_dicts)
+        self._knowledge_folders = folders
+        self._knowledge_tree_rows = tree_rows
+        self.knowledgeFoldersChanged.emit()
+
+    @Slot(str)
+    def toggleKnowledgeFolder(self, folder_name: str) -> None:
+        if folder_name in self._collapsed_knowledge_folders:
+            self._collapsed_knowledge_folders.discard(folder_name)
+        else:
+            self._collapsed_knowledge_folders.add(folder_name)
+        self._rebuild_knowledge_tree()
+
+    @Slot(bool)
+    def setAllKnowledgeFoldersExpanded(self, expanded: bool) -> None:
+        if expanded:
+            self._collapsed_knowledge_folders.clear()
+        else:
+            self._collapsed_knowledge_folders = {g.name for g in self._knowledge_folder_groups}
+        self._rebuild_knowledge_tree()
+
+    @Slot()
+    def refreshKnowledge(self) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        try:
+            snap, docs = load_knowledge_status_and_docs(self._context.state)
+            self._indexed_docs_model.set_rows(docs)
+            self._knowledge_folder_groups = group_docs_by_top_level_folder(docs)
+            valid_names = {g.name for g in self._knowledge_folder_groups}
+            self._collapsed_knowledge_folders.intersection_update(valid_names)
+            self._rebuild_knowledge_tree()
+            self._knowledge_roots = [
+                {
+                    "path": str(r.get("path") or ""),
+                    "label": str(r.get("label") or Path(str(r.get("path") or "")).name or ""),
+                    "indexed": bool(r.get("indexed", False)),
+                }
+                for r in snap.roots
+                if r.get("path")
+            ]
+            if len(self._knowledge_roots) > 1:
+                names = [r["label"] for r in self._knowledge_roots]
+                self._knowledge_folder_name = f"{len(names)} folders"
+                self._knowledge_folder_full = "\n".join(r["path"] for r in self._knowledge_roots)
+            elif len(self._knowledge_roots) == 1:
+                self._knowledge_folder_name = self._knowledge_roots[0]["label"]
+                self._knowledge_folder_full = self._knowledge_roots[0]["path"]
+            else:
+                raw_root = snap.selected_root or snap.indexed_root
+                if raw_root:
+                    p = Path(raw_root)
+                    self._knowledge_folder_name = p.name or str(p)
+                    self._knowledge_folder_full = str(p)
+                else:
+                    self._knowledge_folder_name = "Not indexed"
+                    self._knowledge_folder_full = ""
+            self._knowledge_status = snap.status
+            self._knowledge_doc_count = snap.document_count
+            if snap.last_success:
+                self._knowledge_sync_label = f"Synced {format_relative_time(snap.last_success)}"
+            else:
+                self._knowledge_sync_label = "Not synced yet"
+        except Exception:
+            self._knowledge_sync_label = "Unavailable"
+        self.knowledgeMetaChanged.emit()
+
+    @Slot(str)
+    def setKnowledgeSubView(self, view: str) -> None:
+        normalized = view.strip().lower()
+        if normalized not in ("docs", "search", "citation") or normalized == self._knowledge_subview:
+            return
+        self._knowledge_subview = normalized
+        self.knowledgeSubViewChanged.emit()
+
+    @Slot(str)
+    def scheduleKnowledgeSearch(self, query: str) -> None:
+        self._pending_search_query = query
+        if not query.strip():
+            self._search_timer.stop()
+            self.searchKnowledge("")
+            return
+        self._search_timer.start()
+
+    @Slot()
+    def _run_pending_knowledge_search(self) -> None:
+        self.searchKnowledge(self._pending_search_query)
+
+    @Slot(str)
+    def searchKnowledge(self, query: str) -> None:
+        self._search_timer.stop()
+        self._knowledge_query = query.strip()
+        if self._context is None or self._context.state is None:
+            return
+        if not self._knowledge_query:
+            self._retrieval_model.set_hits([])
+            return
+        try:
+            hits = run_knowledge_search(self._context.state, self._knowledge_query, limit=25)
+            self._retrieval_model.set_hits(hits)
+            if self._knowledge_subview != "search":
+                self._knowledge_subview = "search"
+                self.knowledgeSubViewChanged.emit()
+        except Exception:
+            self._retrieval_model.set_hits([])
+
+    @Slot(str, str, str)
+    def inspectCitation(self, label: str, target: str, location: str) -> None:
+        self._citation_title = label or Path(target).name or "Source"
+        self._citation_path = target
+        self._citation_location = location
+        excerpt = ""
+        if self._context is not None and self._context.state is not None and (label or target):
+            try:
+                hits = run_knowledge_search(self._context.state, label or Path(target).stem, limit=5)
+                for h in hits:
+                    if not target or target in h.path or Path(target).name in h.path:
+                        excerpt = h.body
+                        if not self._citation_location:
+                            self._citation_location = h.location
+                        break
+                if not excerpt and hits:
+                    excerpt = hits[0].body
+            except Exception:
+                pass
+        self._citation_excerpt = excerpt or f"Source: {target}\nLocation: {location or 'N/A'}"
+        self.selectedCitationChanged.emit()
+        self.setKnowledgeSubView("citation")
+
+    @Slot()
+    def triggerSelectKnowledgeFolder(self) -> None:
+        self.selectKnowledgeFolderRequested.emit()
+
+    def _cancel_active_knowledge_sync(self) -> None:
+        if self._context is None or not self._active_knowledge_sync_run_id:
+            return
+        prior_id = self._active_knowledge_sync_run_id
+        self._active_knowledge_sync_run_id = None
+        try:
+            self._context.adapter.cancel_run(prior_id)
+        except Exception:
+            pass
+
+    @Slot()
+    def cancelKnowledgeSync(self) -> None:
+        if self._context is None or not self._active_knowledge_sync_run_id:
+            return
+        self._cancel_active_knowledge_sync()
+        # Respect the cancel: wait for the next manual sync before working in the background again.
+        self._auto_sync_paused = True
+        self._set_sync_progress(False, 0.0, "Canceled")
+        self.refreshKnowledge()
+        if self._app_state is not None:
+            self._app_state.showBanner("Knowledge sync canceled.", "warning")
+
+    @Slot(str)
+    def addKnowledgeFolder(self, folder_path: str) -> None:
+        cleaned = folder_path.strip()
+        if not cleaned or self._context is None or self._context.state is None:
+            return
+        target = Path(cleaned)
+        if not target.is_dir():
+            if self._app_state is not None:
+                self._app_state.showBanner("Selected knowledge folder does not exist.", "warning")
+            return
+        kn = Knowledge(self._context.state)
+        if not kn.has_syncable_files(target):
+            if self._app_state is not None:
+                self._app_state.showBanner(
+                    f"Nothing to sync — {target.name or str(target)} has 0 files.",
+                    "info",
+                )
+            return
+        self._cancel_active_knowledge_sync()
+        self._knowledge_status = "syncing"
+        self._knowledge_sync_label = "Syncing…"
+        self.knowledgeMetaChanged.emit()
+        self._set_sync_progress(True, 0.02, f"Starting sync for {target.name or str(target)}…")
+        self._auto_sync_paused = False
+        handle = self._context.adapter.submit_knowledge_sync(kn, target, add=True)
+        self._active_knowledge_sync_run_id = handle.run_id
+        if self._app_state is not None:
+            self._app_state.showBanner(f"Indexing {target.name}…", "info")
+
+    @Slot(str)
+    def removeKnowledgeFolder(self, folder_path: str) -> None:
+        cleaned = folder_path.strip()
+        if not cleaned or self._context is None or self._context.state is None:
+            return
+        target = Path(cleaned)
+        self._cancel_active_knowledge_sync()
+        kn = Knowledge(self._context.state)
+        self._knowledge_status = "syncing"
+        self._knowledge_sync_label = "Updating…"
+        self.knowledgeMetaChanged.emit()
+        self._set_sync_progress(True, 0.05, f"Removing {target.name or cleaned}…")
+        self._auto_sync_paused = False
+        handle = self._context.adapter.submit_knowledge_sync(kn, target, remove=True)
+        self._active_knowledge_sync_run_id = handle.run_id
+        if self._app_state is not None:
+            self._app_state.showBanner(f"Removing {target.name or cleaned}…", "info")
+
+    @Slot(str)
+    def setKnowledgeFolder(self, folder_path: str) -> None:
+        cleaned = folder_path.strip()
+        if not cleaned or self._context is None or self._context.state is None:
+            return
+        target = Path(cleaned)
+        if not target.is_dir():
+            if self._app_state is not None:
+                self._app_state.showBanner("Selected knowledge folder does not exist.", "warning")
+            return
+        kn = Knowledge(self._context.state)
+        if not kn.has_syncable_files(target):
+            if self._app_state is not None:
+                self._app_state.showBanner(
+                    f"Nothing to sync — {target.name or str(target)} has 0 files.",
+                    "info",
+                )
+            return
+        self._cancel_active_knowledge_sync()
+        self._knowledge_folder_name = target.name or str(target)
+        self._knowledge_folder_full = str(target)
+        self._knowledge_status = "syncing"
+        self._knowledge_sync_label = "Syncing…"
+        self.knowledgeMetaChanged.emit()
+        self._set_sync_progress(True, 0.02, f"Starting sync for {target.name or str(target)}…")
+        self._auto_sync_paused = False
+        handle = self._context.adapter.submit_knowledge_sync(kn, target, select=True)
+        self._active_knowledge_sync_run_id = handle.run_id
+        if self._app_state is not None:
+            self._app_state.showBanner(f"Indexing {target.name}…", "info")
+
+    def autoSyncKnowledge(self) -> bool:
+        """Start a quiet background sync. Returns False when it should be asked again later."""
+        if self._context is None or self._context.state is None or not self._knowledge_roots:
+            return True
+        if self._auto_sync_paused or self._context.adapter.controller.active_runs():
+            return False
+        target = None if len(self._knowledge_roots) > 1 else Path(self._knowledge_folder_full)
+        handle = self._context.adapter.submit_knowledge_sync(
+            Knowledge(self._context.state), target, journaled=False)
+        self._active_knowledge_sync_run_id = self._auto_sync_run_id = handle.run_id
+        return True
+
+    @Slot()
+    def syncKnowledge(self) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        if not self._knowledge_roots and not self._knowledge_folder_full:
+            self.selectKnowledgeFolderRequested.emit()
+            return
+        kn = Knowledge(self._context.state)
+        target = None if len(self._knowledge_roots) > 1 else Path(self._knowledge_folder_full)
+        if target is not None and self._knowledge_doc_count == 0 and target.is_dir() and not kn.has_syncable_files(target):
+            if self._app_state is not None:
+                self._app_state.showBanner(
+                    f"Nothing to sync — {self._knowledge_folder_name} has 0 files.",
+                    "info",
+                )
+            return
+        self._cancel_active_knowledge_sync()
+        self._knowledge_status = "syncing"
+        self._knowledge_sync_label = "Syncing…"
+        self.knowledgeMetaChanged.emit()
+        self._set_sync_progress(True, 0.02, f"Syncing {self._knowledge_folder_name}…")
+        self._auto_sync_paused = False
+        handle = self._context.adapter.submit_knowledge_sync(kn, target)
+        self._active_knowledge_sync_run_id = handle.run_id
+        if self._app_state is not None:
+            self._app_state.showBanner(f"Syncing {self._knowledge_folder_name}…", "info")
+
+    @Slot()
+    def refreshMemory(self) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        try:
+            records = load_memory_records(self._context.state, include_forgotten=False)
+            self._memory_model.set_records(records)
+            self._memory_model.set_filter(self._memory_query, only_flagged=self._memory_only_flagged)
+        except Exception:
+            self._memory_model.set_records([])
+        self.memoryChanged.emit()
+
+    @Slot(str)
+    def setMemoryQuery(self, query: str) -> None:
+        self._memory_query = query
+        self._memory_model.set_filter(self._memory_query, only_flagged=self._memory_only_flagged)
+        self.memoryChanged.emit()
+
+    @Slot(bool)
+    def setMemoryOnlyFlagged(self, flagged: bool) -> None:
+        self._memory_only_flagged = bool(flagged)
+        self._memory_model.set_filter(self._memory_query, only_flagged=self._memory_only_flagged)
+        self.memoryChanged.emit()
+
+    @Slot()
+    def refreshTasks(self) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        try:
+            rows = self._context.state.list_tasks()
+            out: list[dict[str, Any]] = []
+            for r in reversed(rows[-40:]):
+                out.append(
+                    {
+                        "taskId": int(r["id"]),
+                        "goal": str(r.get("goal") or f"Task #{r['id']}"),
+                        "role": str(r.get("role") or "admin"),
+                        "status": str(r.get("status") or "active"),
+                    }
+                )
+            self._tasks = out
+        except Exception:
+            self._tasks = []
+        self.tasksChanged.emit()
+
+    @Slot()
+    def refreshDiagnostics(self) -> None:
+        rows: list[dict[str, str]] = []
+        if self._context is not None:
+            cfg = self._context.config
+            registry = getattr(self._context, "model_registry", None)
+            rows.append({"label": "Backend", "value": str(getattr(cfg, "backend", "llama"))})
+            if registry is not None:
+                try:
+                    active = registry.active_profile
+                    caps = active.effective_capabilities()
+                    rows.append({"label": "Active Model", "value": str(active.name)})
+                    rows.append({"label": "Architecture", "value": "MoE" if active.is_moe else "Dense"})
+                    rows.append({"label": "Context Window", "value": f"{int(active.tuning.context_length)} tok"})
+                    cap_tags: list[str] = []
+                    if caps.vision:
+                        cap_tags.append("Vision")
+                    if caps.thinking_mode:
+                        cap_tags.append("Thinking")
+                    if caps.tool_calling:
+                        cap_tags.append("Tools")
+                    rows.append({"label": "Capabilities", "value": ", ".join(cap_tags) or "Text"})
+                except Exception:
+                    model_val = str(getattr(cfg, "model", "") or "")
+                    if model_val:
+                        rows.append({"label": "Model", "value": model_val})
+            else:
+                model_val = str(getattr(cfg, "model", "") or "")
+                if model_val:
+                    rows.append({"label": "Model", "value": model_val})
+            rows.append({"label": "Project", "value": str(getattr(cfg, "project", "default"))})
+            gov = self._context.governor
+            if gov is not None:
+                profile = getattr(gov, "active_profile", None)
+                if profile is not None:
+                    rows.append({"label": "Profile", "value": str(getattr(profile, "label", profile.id))})
+                    quant_val = str(getattr(profile, "quant", "") or "")
+                    if quant_val:
+                        rows.append({"label": "Quantization", "value": quant_val})
+                    if registry is None:
+                        rows.append({"label": "Context Window", "value": f"{getattr(profile, 'context_size', 4096)} tok"})
+                hw = getattr(gov, "hardware", None)
+                if hw is not None:
+                    gpu_name = str(getattr(hw, "gpu_name", "") or "CPU only")
+                    rows.append({"label": "Hardware", "value": gpu_name})
+                    total_vram = int(getattr(hw, "total_vram_mib", 0) or 0)
+                    free_vram = int(getattr(hw, "free_vram_mib", 0) or 0)
+                    if total_vram > 0:
+                        rows.append(
+                            {
+                                "label": "VRAM",
+                                "value": f"{(total_vram - free_vram) / 1024:.1f} / {total_vram / 1024:.1f} GB",
+                            }
+                        )
+                    ram_avail = int(getattr(hw, "ram_available_mib", 0) or 0)
+                    ram_total = int(getattr(hw, "ram_total_mib", 0) or 0)
+                    if ram_total > 0:
+                        rows.append(
+                            {
+                                "label": "System RAM",
+                                "value": f"{ram_avail / 1024:.1f} GB free / {ram_total / 1024:.1f} GB",
+                            }
+                        )
+        self._diagnostics_rows = rows
+        self.diagnosticsChanged.emit()
+
+    @Slot(object)
+    def _on_permission_requested(self, event: Any) -> None:
+        req_id = str(getattr(event, "request_id", "") or "")
+        if not req_id:
+            return
+        entry = {
+            "requestId": req_id,
+            "tool": str(getattr(event, "tool", "") or "action"),
+            "title": str(getattr(event, "summary", "") or getattr(event, "tool", "") or "Approval Required"),
+            "details": str(getattr(event, "details", "") or ""),
+            "status": "pending",
+        }
+        self._approvals = [a for a in self._approvals if a["requestId"] != req_id]
+        self._approvals.insert(0, entry)
+        self.approvalsChanged.emit()
+
+    @Slot(object)
+    def _on_permission_resolved(self, event: Any) -> None:
+        req_id = str(getattr(event, "request_id", "") or "")
+        decision = str(getattr(event, "decision", "denied") or "denied")
+        changed = False
+        for item in self._approvals:
+            if item["requestId"] == req_id:
+                item["status"] = decision
+                changed = True
+        if changed:
+            self.approvalsChanged.emit()
+
+    @Slot(str)
+    def approveRequest(self, request_id: str) -> None:
+        if self._context is not None and request_id:
+            self._context.adapter.approve_permission(request_id)
+
+    @Slot(str)
+    def rejectRequest(self, request_id: str) -> None:
+        if self._context is not None and request_id:
+            self._context.adapter.deny_permission(request_id)

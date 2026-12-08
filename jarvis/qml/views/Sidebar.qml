@@ -1,0 +1,254 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import Jarvis 1.0
+import Jarvis.Bridge 1.0
+import "../components"
+
+Rectangle {
+    id: sidebar
+
+    property bool isOverlay: false
+    signal closeRequested()
+
+    color: Theme.bgSidebar
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 10
+        spacing: 8
+
+        // Top row: + New button and optional close icon in overlay mode
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            AbstractButton {
+                id: newBtn
+                Layout.fillWidth: true
+                implicitHeight: 34
+                hoverEnabled: true
+                onClicked: {
+                    ChatVM.startNewConversation()
+                    if (sidebar.isOverlay) sidebar.closeRequested()
+                }
+
+                background: Rectangle {
+                    radius: Theme.radiusSm
+                    color: newBtn.hovered ? Theme.accentHover : Theme.accent
+                    Behavior on color {
+                        ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+                    }
+                }
+
+                contentItem: RowLayout {
+                    anchors.centerIn: parent
+                    spacing: 6
+                    LucideIcon {
+                        name: "plus"
+                        size: 14
+                        color: Theme.textOnAccent
+                    }
+                    Text {
+                        text: "New"
+                        color: Theme.textOnAccent
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        font.weight: Font.DemiBold
+                    }
+                }
+            }
+
+            IconButton {
+                visible: sidebar.isOverlay
+                iconName: "close"
+                tooltipText: "Close history"
+                onClicked: sidebar.closeRequested()
+            }
+        }
+
+        // History search bar
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 32
+            radius: Theme.radiusSm
+            color: Theme.bgElevated
+            border.width: 1
+            border.color: searchField.activeFocus ? Theme.accent : Theme.borderSubtle
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 8
+                anchors.rightMargin: 6
+                spacing: 6
+
+                LucideIcon {
+                    name: "search"
+                    size: 14
+                    color: Theme.textMuted
+                }
+
+                TextInput {
+                    id: searchField
+                    Layout.fillWidth: true
+                    color: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeSm
+                    clip: true
+                    selectByMouse: true
+                    onTextChanged: ChatVM.setHistoryQuery(text)
+
+                    Text {
+                        visible: searchField.text.length === 0
+                        text: "Search history..."
+                        color: Theme.textMuted
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                IconButton {
+                    visible: searchField.text.length > 0
+                    iconName: "close"
+                    iconSize: 12
+                    buttonSize: 22
+                    onClicked: {
+                        searchField.text = ""
+                        ChatVM.setHistoryQuery("")
+                    }
+                }
+            }
+        }
+
+        // Virtualized History ListView (5,500+ items via HistoryFilterProxyModel)
+        ListView {
+            id: historyList
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            spacing: 2
+            boundsBehavior: Flickable.StopAtBounds
+            model: ChatVM.historyModel
+
+            ScrollBar.vertical: ScrollBar {
+                policy: ScrollBar.AsNeeded
+            }
+
+            delegate: Rectangle {
+                id: rowItem
+                width: historyList.width
+                height: 46
+                radius: Theme.radiusSm
+                color: model.taskId === ChatVM.activeTaskId
+                       ? Theme.bgSelected
+                       : (rowMouse.containsMouse ? Theme.bgHover : "transparent")
+
+                Behavior on color {
+                    ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+                }
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 6
+                    spacing: 2
+
+                    Text {
+                        text: model.title
+                        color: Theme.textPrimary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        font.weight: model.taskId === ChatVM.activeTaskId ? Font.DemiBold : Font.Normal
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Rectangle {
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: {
+                                if (model.status === "active") return Theme.accent
+                                if (model.status === "waiting") return Theme.warning
+                                if (model.status === "completed") return Theme.success
+                                return Theme.textMuted
+                            }
+                        }
+
+                        Text {
+                            text: model.subtitle
+                            color: Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
+                MouseArea {
+                    id: rowMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        ChatVM.openConversation(model.taskId)
+                        if (sidebar.isOverlay) sidebar.closeRequested()
+                    }
+                }
+            }
+
+            // Empty state
+            Text {
+                visible: historyList.count === 0
+                anchors.centerIn: parent
+                text: ChatVM.historyQuery.length > 0 ? "No matching conversations" : "No conversations yet"
+                color: Theme.textMuted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeSm
+            }
+        }
+
+        // Bottom project & count footer
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            LucideIcon {
+                name: "folder"
+                size: 13
+                color: Theme.textMuted
+            }
+            Text {
+                text: AppState.projectName
+                color: Theme.textMuted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+            Text {
+                text: ChatVM.historyCount + " chats"
+                color: Theme.textMuted
+                font.family: Theme.fontMono
+                font.pixelSize: Theme.fontSizeXs
+            }
+        }
+    }
+
+    // Subtle right hairline
+    Rectangle {
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: 1
+        color: Theme.borderSubtle
+    }
+}

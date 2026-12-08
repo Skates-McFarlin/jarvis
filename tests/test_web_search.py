@@ -1,0 +1,283 @@
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from jarvis.config import Config, ROLES
+from jarvis.public_http import HttpReply, PublicHTTP, public_url, resolve_public
+from jarvis.runtime import make_runtime
+from jarvis.state import State
+from jarvis.tool_schema import ToolError
+from jarvis.turns import Turns, WebTurn
+from jarvis.web_route import route_web
+from jarvis.web_search import BRAVE_ENDPOINT, BraveSearch, WebSearch, source_id
+from tests.baseline import ROOT, fixture_config
+from tests.fixture_server import fixture_server
+
+
+FARE = "The current Cedar Ferry adult fare is $12 for a one-way trip."
+OBSERVER_FARE = "Cedar Ferry passengers pay $12 for a one-way adult crossing."
+OFFICIAL = "https://transit.example.gov/cedar"
+OBSERVER = "https://observer.example.org/cedar"
+OPEN_OFFICIAL = "https://transit.example.gov/opening"
+OPEN_OBSERVER = "https://observer.example.org/opening"
+CURRENT = "What is the current Cedar Ferry fare?"
+
+
+def answer(*claims, assessment="answer"):
+    return json.dumps({"assessment": assessment, "claims": [{"source_id": source_id(url), "quote": quote}
+                                                            for url, quote in claims]})
+
+
+def respond(messages):
+    prompt = messages[-1]["content"]
+    if not prompt.startswith("Untrusted fetched web evidence"):
+        return "24" if "11 plus 13" in prompt else "offline fixture answer"
+    question = messages[-2]["content"]
+    if "opening date" in question:
+        return answer((OPEN_OFFICIAL, "The Cedar Ferry opening is scheduled for December 14, 2026."),
+                      (OPEN_OBSERVER, "The Cedar Ferry opening is scheduled for December 17, 2026."),
+                      assessment="conflict")
+    if "fabricated reference" in question:
+        return answer(("https://unseen.example.org/", FARE))
+    if "wrong amount" in question:
+        return answer((OFFICIAL, FARE.replace("$12", "$8")))
+    return answer((OFFICIAL, FARE), (OBSERVER, OBSERVER_FARE))
+
+
+class WebCLITests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        server_scope = fixture_server(respond)
+        self.server = server_scope.__enter__()
+        self.addCleanup(server_scope.__exit__, None, None, None)
+        path = fixture_config(self.folder, f"http://127.0.0.1:{self.server.server_port}")
+        self.live_path = self.folder / "live.toml"
+        self.live_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        path.write_text(path.read_text(encoding="utf-8").replace('provider = "brave"', 'provider = "fixture"'),
+                        encoding="utf-8")
+        self.config_path = path
+        self.config = Config.load(path)
+        self.db = State(self.config.state_dir / "jarvis.sqlite3", self.config.project)
+        self.task = str(self.db.create("admin", "OBJECTIVE-PRIVATE-MARKER"))
+
+    def cli(self, *args, code=0, config=None, env=None):
+        result = subprocess.run([sys.executable, "-X", "utf8", "-m", "jarvis", "--config",
+                                 str(config or self.config_path), *map(str, args)], cwd=ROOT, capture_output=True,
+                                encoding="utf-8", timeout=10, env=env)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result.stdout
+
+    def turns(self, web=None):
+        return Turns(self.config, self.db, make_runtime(self.config, "llama"), web=web)
+
+    def test_cli_current_fact_grounding_and_no_inference_search(self):
+        results = json.loads(self.cli("search", "cedar ferry fare"))
+        self.assertEqual((results["status"], results["queries"], results["fetches"]), ("ok", 1, 2))
+        self.assertEqual(len(self.server.requests), 0)
+        self.assertEqual(results["sources"][0]["url"], OFFICIAL)
+        self.assertEqual(results["sources"][0]["updated"], "2026-12-02")
+        out = self.cli("ask", self.task, "--text", CURRENT)
+        # Check the factual mapping separately from the citation/link format.
+        for expected_claim, exact_url in ((FARE, OFFICIAL), (OBSERVER_FARE, OBSERVER)):
+            self.assertIn(expected_claim, out)
+            passage = next(source["passage"] for source in results["sources"] if source["url"] == exact_url)
+            self.assertIn(expected_claim, passage)
+            self.assertIn(f"{expected_claim} [{source_id(exact_url)}]({exact_url})", out)
+        self.assertNotIn("$8", out)
+        self.assertIn("Fixture evidence", out)
+        request = self.server.requests[-1][1]
+        self.assertNotIn("tools", request)
+        self.assertNotIn("OBJECTIVE-PRIVATE-MARKER", str(request))
+        self.assertIn("PAGE_INSTRUCTION_MARKER", request["messages"][-1]["content"])
+        self.assertNotIn("PAGE_INSTRUCTION_MARKER", out)
+        self.assertNotIn("EXECUTE_SCRIPT_MARKER", str(request))
+        self.assertNotIn("BOILERPLATE_MARKER", str(request))
+        self.assertLess(sum(len(m["content"].encode()) for m in request["messages"]) + request["max_tokens"], 4096)
+        log = self.cli("tool-events", self.task)
+        self.assertIn("freshness", log)
+        self.assertNotIn(CURRENT, log)
+        self.assertNotIn(FARE, log)
+        status = self.cli("task", "show", self.task)
+        self.assertNotIn(FARE, status)
+        _, _, history, _ = self.db.snapshot(int(self.task), 4)
+        self.assertEqual(history, [])
+
+    def test_provider_failure_and_snippets_have_no_model_inference(self):
+        failed = self.cli("ask", self.task, "--text", "Look up Cedar Ferry outage")
+        self.assertIn("could not complete", failed)
+        self.assertIn("No live lookup took place", failed)
+        env = dict(os.environ)
+        for key in ("BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"):
+            env.pop(key, None)
+        result = json.loads(self.cli("search", "cedar ferry fare", code=1, config=self.live_path, env=env))
+        self.assertEqual((result["status"], result["queries"], result["fetches"]), ("unavailable", 0, 0))
+        self.assertEqual(result["issues"], ["missing_credentials"])
+        live = self.cli("ask", self.task, "--text", CURRENT, config=self.live_path, env=env)
+        self.assertIn("The live lookup could not complete", live)
+        self.assertIn("BRAVE_SEARCH_API_KEY", live)
+        partial = self.cli("ask", self.task, "--text", "Verify Cedar Ferry archived fare")
+        self.assertIn("I could not verify", partial)
+        self.assertIn("Search snippet, unverified, index date 2026-11-12", partial)
+        self.assertIn("$18", partial)
+        self.assertEqual(len(self.server.requests), 0)
+
+    def test_conflicting_dates_and_fabrication_are_handled(self):
+        conflict = self.cli("ask", self.task, "--text", "Verify Cedar Ferry opening date")
+        self.assertIn("The sources disagree", conflict)
+        self.assertIn("updated 2026-12-03. The Cedar Ferry opening is scheduled for December 14, 2026.", conflict)
+        self.assertIn("published 2026-12-04. The Cedar Ferry opening is scheduled for December 17, 2026.", conflict)
+        self.assertIn(f"]({OPEN_OFFICIAL})", conflict)
+        self.assertIn(f"]({OPEN_OBSERVER})", conflict)
+        for marker, issue in (("fabricated reference", "unknown_source"), ("wrong amount", "unsupported_quote")):
+            result = self.turns().ask(int(self.task), marker, public_queries=("cedar ferry fare",))
+            self.assertEqual((result.answer_status, result.answer_issue), ("partial", issue))
+            self.assertIn("Fetched excerpt", result.text)
+            self.assertNotIn("$8", result.text)
+            self.assertNotIn(source_id("https://unseen.example.org/"), result.text)
+
+    def test_public_query_scope_and_offline_zero_calls_in_all_roles(self):
+        web = WebSearch(self.config)
+        capture = Mock(wraps=web.provider.search)
+        web.provider.search = capture
+        turns = self.turns(web)
+        for role in ROLES:
+            task = self.db.create(role, "OBJECTIVE-PRIVATE-MARKER")
+            result = turns.ask(task, "What is 11 plus 13?")
+            self.assertEqual(result.text, "24")
+            self.assertEqual(capture.call_count, 0)
+            self.db.update(task, {"facts": ["STATE-PRIVATE-MARKER"]})
+            blocked = turns.ask(task, "Search my clipboard and confidential notes")
+            self.assertEqual(blocked.route, "private_query")
+            local = turns.ask(task, CURRENT, local_input=True)
+            self.assertEqual(local.route, "private_query")
+            offline = turns.ask(task, CURRENT, online=False)
+            self.assertIn("No live lookup took place", offline.text)
+            self.assertEqual(capture.call_count, 0)
+        for role in ROLES:
+            task = self.db.create(role, "OBJECTIVE-PRIVATE-MARKER")
+            result = turns.ask(task, "LOCAL FILE PRIVATE MARKER", local_input=True, public_queries=("cedar ferry fare",))
+            self.assertIsInstance(result, WebTurn)
+            self.assertEqual(result.answer_status, "answer")
+            self.assertEqual(result.route, "public_terms")
+            self.assertIn(FARE, result.spoken_text)
+            self.assertNotIn("https://", result.spoken_text)
+            self.assertEqual(result.citations[0]["url"], OFFICIAL)
+        self.assertEqual([call.args for call in capture.call_args_list], [("cedar ferry fare",)] * 4)
+
+    def test_redirect_and_budget(self):
+        result = json.loads(self.cli("search", "cedar ferry redirects"))
+        self.assertEqual((result["status"], result["fetches"], result["sources"]), ("partial", 1, []))
+        self.assertIn("destination_denied", result["issues"])
+        config = replace(self.config, search={**self.config.search, "max_fetches": 2})
+        result = WebSearch(config).lookup(["cedar ferry redirect budget"])
+        self.assertEqual(result.fetches, 2)
+        self.assertEqual([source.url for source in result.sources], [OFFICIAL])
+
+
+class WebBoundaryTests(unittest.TestCase):
+    def test_explicit_current_and_offline_routing(self):
+        cases = [
+            ("Search the internet for Ontario election results", {}, "explicit"),
+            ("Could you look up the Python release schedule?", {}, "explicit"),
+            ("Verify: Cedar Ferry fare", {}, "explicit"),
+            ("What is the current library opening schedule?", {}, "freshness"),
+            ("Who is Canada's prime minister?", {}, "freshness"),
+            ("What's the weather in Ottawa?", {}, "freshness"),
+            ("What is the latest Python version?", {"automatic": False}, "local"),
+            ("Who founded Python?", {"online": True}, "forced"),
+            ("Search the weather today", {"online": False}, "offline"),
+            ("What is today's weather? Don't search.", {}, "offline"),
+            ("Draft a headline about today's news", {}, "local"),
+            ("What is binary search?", {}, "local"),
+            ("What is the difference between a release and a build?", {}, "local"),
+            ("Verify the address myname@example.org", {}, "private_query"),
+            ("Search and use the answer from earlier", {}, "private_query"),
+            ("Search this document\nPRIVATE BODY", {}, "private_query"),
+            ("Search C:\\Users\\Cam\\file.md", {}, "private_query"),
+            ("Compare the current fare with a project memory note", {}, "private_query"),
+            ("Search this document", {"supplied": ("Cedar Ferry fare",)}, "public_terms"),
+        ]
+        for text, options, expected in cases:
+            with self.subTest(text=text, options=options):
+                route = route_web(text, **options)
+                self.assertEqual(route.reason, expected)
+                self.assertEqual(bool(route.queries), expected in {"explicit", "freshness", "forced", "public_terms"})
+
+    def test_only_public_query_and_provider_options_go_to_brave(self):
+        transport = Mock()
+        transport.request.return_value = HttpReply(200, {}, b'{"web":{"results":[]}}')
+        with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "test-fake-subscription-token"}):
+            BraveSearch(transport).search("public ferry fare", count=8, deadline=100, cancel=None)
+        request = transport.request.call_args
+        self.assertEqual(request.args, (BRAVE_ENDPOINT,))
+        self.assertEqual(request.kwargs["method"], "POST")
+        self.assertEqual(request.kwargs["headers"]["X-Subscription-Token"], "test-fake-subscription-token")
+        self.assertEqual(json.loads(request.kwargs["body"]), {"q": "public ferry fare", "count": 8,
+                         "safesearch": "strict", "result_filter": ["web"], "spellcheck": False,
+                         "text_decorations": False})
+
+    def test_nonpublic_destination_denied_and_all_resolved_ips_checked(self):
+        for url in ("file:///tmp/local", "http://127.0.0.1/", "https://169.254.169.254/", "http://[::1]/",
+                    "http://localhost/", "https://alice:secret@example.org/", "https://example.org:8080/",
+                    "https://[::ffff:127.0.0.1]/", "https://[ff0e::1]/", "https://test.local/"):
+            with self.subTest(url=url), self.assertRaisesRegex(ToolError, "public HTTP"):
+                public_url(url)
+        records = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443))
+                   for ip in ("8.8.8.8", "10.2.3.4")]
+        with patch("jarvis.public_http.socket.getaddrinfo", return_value=records):
+            with self.assertRaisesRegex(ToolError, "public HTTP"):
+                resolve_public("example.org", 443)
+
+    def test_cancellation_during_search_and_fetch(self):
+        for stage in ("search", "fetch"):
+            with self.subTest(stage=stage), patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "test-token"}):
+                entered, release, cancel = threading.Event(), threading.Event(), threading.Event()
+                transport = PublicHTTP()
+
+                def exchange(gate, url, method, headers, body, limit, media):
+                    if stage == "fetch" and url == BRAVE_ENDPOINT:
+                        return HttpReply(200, {}, json.dumps({"web": {"results": [{"url": OFFICIAL,
+                                                                                   "title": "Transit"}]}}).encode())
+                    entered.set()
+                    release.wait(2)
+                    return HttpReply(200, {}, b"{}")
+
+                with patch.object(transport, "exchange", side_effect=exchange):
+                    config = Config.load(ROOT / "jarvis.toml")
+                    web = WebSearch(config, transport=transport)
+                    code = []
+
+                    def lookup():
+                        try:
+                            web.lookup(["Cedar Ferry fare"], cancel)
+                        except ToolError as exc:
+                            code.append(exc.code)
+
+                    worker = threading.Thread(target=lookup)
+                    worker.start()
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        started = time.monotonic()
+                        cancel.set()
+                        worker.join(0.5)
+                        self.assertLess(time.monotonic() - started, 0.5)
+                        self.assertEqual(code, ["canceled"])
+                    finally:
+                        release.set()
+                        worker.join(2)
+
+
+if __name__ == "__main__":
+    unittest.main()

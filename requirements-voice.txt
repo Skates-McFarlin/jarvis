@@ -1,0 +1,6 @@
+-r requirements.txt
+faster-whisper==1.2.1
+kokoro-onnx==0.4.9
+onnxruntime==1.22.1
+scipy==1.15.3
+sounddevice==0.5.5

@@ -1,0 +1,33 @@
+# Jarvis on Windows
+
+## Install
+
+Follow the [README](../README.md#install). The installer creates a private Python environment in `.venv`, installs the pinned packages and adds a Start menu shortcut. Add `--desktop-shortcut` for a desktop icon, or `--voice` for the speech packages.
+
+Closing the window keeps Jarvis in the notification area. Quit from the tray icon's menu.
+
+## Upgrade
+
+1. Quit Jarvis from the tray.
+2. Run `git pull`, or extract the new ZIP over the existing folder. Keep the `.jarvis` folder and `jarvis.local.toml`, which hold your conversations and settings.
+3. Run the installer again:
+
+   ```powershell
+   py -3.11 .\scripts\install-desktop.py
+   ```
+
+## Models
+
+Jarvis starts the model server itself when llama.cpp is installed and the selected model is downloaded. Models are stored in the `JarvisModels` folder in your user folder. Models you already have in [Jan](https://jan.ai) are found too.
+
+`scripts\setup-runtime.ps1` without `-RuntimeOnly` also downloads two verified Qwen 3.5 9B files, about 11 GB in total. With `-Vision` it downloads one of them and its image file.
+
+## Common problems
+
+| Problem | What to try |
+| --- | --- |
+| PowerShell will not run the setup script | Use the `powershell -ExecutionPolicy Bypass -File` command from the README. It applies to that one run. |
+| A model stays unavailable | Open the model picker and check that it finished downloading, then select it again. |
+| The model runs out of memory | Pick a smaller model, close other apps that use the graphics card, or lower the context length in **Diagnostics**. |
+| A document is missing from Knowledge | The Docs list shows each file's status. Scanned PDFs need text recognition first, and old `.doc` files need saving as `.docx`. |
+| Search finds only exact words | The search model may not have downloaded. Connect to the internet and sync the folder again. |

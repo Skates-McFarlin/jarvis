@@ -1,0 +1,7 @@
+{
+  "facts": ["Pilot opening date: January 14"],
+  "constraints": ["Use the approved opening date"],
+  "artifacts": [],
+  "pending_questions": [],
+  "pending_action": null
+}

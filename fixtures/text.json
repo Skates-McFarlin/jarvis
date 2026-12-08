@@ -1,0 +1,18 @@
+{
+  "benchmarks": [
+    {"id":"stream_fast","role":"admin","mode":"fast","prompt":"Return exactly these four words with the spaces and no punctuation: blue copper maple north","expected":"blue copper maple north","min_chunks":2},
+    {"id":"arithmetic_thinking","role":"admin","mode":"thinking","prompt":"A tray has 7 rows of 9 items. Three are removed and 11 are added. What is the new total? Return digits only.","expected":"71","min_reasoning_chunks":1},
+    {"id":"marketing_evidence","role":"marketing","mode":"fast","prompt":"Evidence: Maple Lab already received a draft. Cedar Lab has never been contacted. For a new first outreach, return exactly the eligible organization name.","expected":"Cedar Lab"},
+    {"id":"vision_evidence_text","role":"vision","mode":"fast","prompt":"Here is a screen transcript: Top left says Recording paused. Top right says 13:20. Return exactly the status label from the top left.","expected":"Recording paused"},
+    {"id":"spec_open_decision","role":"spec_prep","mode":"fast","prompt":"Decisions: Export format approved as CSV. Retention period still needs stakeholder input. What remains unresolved? Return only this field label with exact capitalization and no punctuation: Retention period or Export format","expected":"Retention period"},
+    {"id":"near_4k_recall","role":"admin","mode":"fast","prompt":"The following archive contains one priority ticket. Return only its exact ticket code.\n","padding_reps":320,"expected":"COPPER-6","min_prompt_tokens":2700,"max_tokens":128}
+  ],
+  "cancel": "List the numbers from 1 to 500 in order, one number per line. Begin immediately.",
+  "recovery": {"prompt":"Return exactly these two words: server ready","expected":"server ready"},
+  "demo": {
+    "first": {"goal":"Resolve the campus on a fixture order", "clarify":"The campus is missing. Ask exactly: Which campus?", "clarification":"Which campus?", "followup":"The campus is North. Return exactly: campus recorded", "followup_expected":"campus recorded"},
+    "second": {"goal":"Compute a fixture order total", "prompt":"Compute 11 plus 13. Reply with digits only.", "expected":"24"},
+    "third": {"goal":"Confirm the opening date for a fixture pilot", "prompt":"This turn includes TRANSIENT-MARIGOLD-93 as a chat-only marker. Return exactly the opening date from the explicit objective record.", "fact":"Pilot opening date: January 14", "expected":"January 14", "marker":"TRANSIENT-MARIGOLD-93"},
+    "fourth": {"goal":"Prepare a follow-up for the same fixture pilot", "first":"From the linked objective record, return the opening date followed by a slash and alias ORBIT, as in Month DD / ALIAS. Return only that line.", "first_expected":"January 14 / ORBIT", "second":"What alias did you use in your previous reply? Return only the alias.", "second_expected":"ORBIT"}
+  }
+}

@@ -1,0 +1,96 @@
+"""CLI commands that use the current project's knowledge, memory and outreach ledger."""
+
+import json
+from pathlib import Path
+
+from .config import JarvisError
+from .core import section_evidence
+from .knowledge import Knowledge
+from .ledger import Ledger
+from .memory import Memory
+from .outreach import Outreach
+from .runtime import make_runtime
+from .tool_flow import ToolFlow
+
+
+COMMANDS = {"knowledge", "memory", "outreach"}
+
+
+def register(commands):
+    knowledge = commands.add_parser("knowledge", help="Sync or search the current project's local documents")
+    knowledge = knowledge.add_subparsers(dest="action", required=True)
+    knowledge.add_parser("sync", help="Reconcile the current project's selected folder")
+    knowledge.add_parser("search").add_argument("query")
+
+    memory = commands.add_parser("memory", help="Run sprint jobs or manage sourced project memory")
+    memory = memory.add_subparsers(dest="action", required=True)
+    memory.add_parser("run")
+    memory.add_parser("jobs")
+    memory.add_parser("list").add_argument("--history", action="store_true")
+    for name in ("set", "forget"):
+        edit = memory.add_parser(name)
+        edit.add_argument("key")
+        if name == "set":
+            edit.add_argument("value")
+        edit.add_argument("--source", required=True, help="Short provenance note")
+
+    outreach = commands.add_parser("outreach", help="Import historical contact data, dedupe and draft locally")
+    outreach = outreach.add_subparsers(dest="action", required=True)
+    outreach.add_parser("import").add_argument("file", type=Path, help="UTF-8 JSON ledger batch")
+    outreach.add_parser("lookup").add_argument("email")
+    draft = outreach.add_parser("draft")
+    draft.add_argument("id", type=int, help="Active or waiting objective ID")
+    draft.add_argument("email")
+    draft.add_argument("--query", help="Search the project index for up to three evidence excerpts")
+    draft.add_argument("--mode", choices=("fast", "thinking"), default="fast")
+    draft.add_argument("--copy", action="store_true", help="Print only subject and body to stdout")
+    draft.add_argument("--save-draft", action="store_true", help="Also save the generated email to Fastmail Drafts via MCP")
+    draft.add_argument("--intent-id", help="Optional write idempotency ID when using --save-draft")
+
+
+def run(args, config, state, backend, output):
+    if args.command == "knowledge":
+        knowledge = Knowledge(state)
+        if args.action == "sync":
+            result = knowledge.sync(config.knowledge_root)
+            if result["status"] == "ready":
+                # Preserve the existing CLI receipt for a clean scan.
+                del result["status"], result["issues"]
+            output(result)
+        else:
+            with state.transaction("BEGIN") as db:
+                output(section_evidence(knowledge.search(db, args.query)))
+        return
+    if args.command == "memory":
+        memory = Memory(state)
+        if args.action == "run":
+            output(memory.run())
+        elif args.action in {"jobs", "list"}:
+            with state.transaction("BEGIN") as db:
+                output(memory.jobs(db) if args.action == "jobs" else memory.resolve(db, history=args.history))
+        else:
+            output(memory.edit(args.key, getattr(args, "value", None), args.source))
+        return
+    if args.action == "draft":
+        runtime = make_runtime(config, backend)
+        result = Outreach(config, state).draft(runtime, args.id, args.email, args.query, args.mode)
+        if args.save_draft:
+            payload = json.dumps({
+                "to": [result["to"]],
+                "subject": result["subject"],
+                "body": result["body"],
+                "format": "text",
+            })
+            receipt = ToolFlow(config, state).direct(args.id, "email_draft_create", payload, args.intent_id)
+            result["fastmail_draft"] = receipt.as_dict()
+        if args.copy:
+            print(f"Subject: {result['subject']}\n\n{result['body']}")
+        else:
+            output(result)
+        return
+    ledger = Ledger(state)
+    if args.action == "import":
+        output(ledger.import_json(args.file.read_text(encoding="utf-8-sig")))
+    else:
+        with state.transaction("BEGIN") as db:
+            output(ledger.lookup(db, args.email))

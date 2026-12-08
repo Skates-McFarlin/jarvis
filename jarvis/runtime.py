@@ -1,0 +1,430 @@
+import hashlib
+import http.client
+import io
+import ipaddress
+import json
+import queue
+import select
+import threading
+import time
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+from .config import Config, Endpoint, JarvisError, Mode
+from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
+
+
+@dataclass(frozen=True)
+class RuntimeRecoveryEvent:
+    """Structured record of an automatic runtime failure recovery or fallback step."""
+
+    failure_code: str
+    action: str  # "fallback_profile" | "cpu_fallback" | "backend_restart" | "context_reduced" | "recovery_failed"
+    previous_profile_id: str | None
+    fallback_profile_id: str | None
+    user_message: str
+    detail: str
+    recovered: bool = False
+    attempt: int = 1
+
+    def as_dict(self) -> dict:
+        return {
+            "failure_code": self.failure_code,
+            "action": self.action,
+            "previous_profile_id": self.previous_profile_id,
+            "fallback_profile_id": self.fallback_profile_id,
+            "user_message": self.user_message,
+            "detail": self.detail,
+            "recovered": self.recovered,
+            "attempt": self.attempt,
+        }
+
+
+class InterruptibleReader(io.RawIOBase):
+    """Poll between socket reads so cancellation works during Windows header reads."""
+
+    def __init__(self, sock, stop):
+        super().__init__()
+        self.sock = sock
+        self.stop = stop
+        self.source = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        while not self.stop.is_set():
+            ready, _, _ = select.select([self.sock], [], [], 0.05)
+            if ready and not self.stop.is_set():
+                return self.source.readinto(buffer)
+        raise ConnectionAbortedError("Model request canceled.")
+
+    def close(self):
+        self.source.close()
+        super().close()
+
+
+class ResponseSocket:
+    def __init__(self, sock, stop):
+        self.sock, self.stop = sock, stop
+
+    def makefile(self, mode):
+        return io.BufferedReader(InterruptibleReader(self.sock, self.stop))
+
+
+@dataclass
+class Result:
+    text: str = ""
+    first_token_ms: float | None = None
+    first_text_ms: float | None = None
+    elapsed_ms: float = 0
+    chunks: int = 0
+    reasoning_chunks: int = 0
+    finish_reason: str | None = None
+    usage: dict = field(default_factory=dict)
+    canceled: bool = False
+    cancel_close_ms: float | None = None
+    tool_calls: list[dict] = field(default_factory=list)
+
+    @property
+    def usable(self):
+        return not self.canceled and self.finish_reason in {"stop", "eos"} and bool(self.text.strip())
+
+
+def sse(response):
+    data = []
+    for raw in response:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        elif line == "" and data:
+            yield "\n".join(data)
+            data.clear()
+
+
+def read_json_response(response):
+    if response.status != 200:
+        detail = response.read(1024).decode("utf-8", errors="replace").strip()
+        raise JarvisError(f"HTTP {response.status} {response.reason}. {detail}")
+    return json.load(response)
+
+
+class Runtime:
+    def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
+        parsed = urlsplit(endpoint.url)
+        try:
+            local = parsed.hostname == "localhost" or ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            local = False
+        if (parsed.scheme != "http" or not local or parsed.username is not None
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise JarvisError("Set a plain HTTP loopback endpoint in TOML, for example http://127.0.0.1:8080.")
+        self.endpoint = endpoint
+        self.host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
+        self.port = parsed.port or 80
+        self.timeout = timeout
+        self.context = context
+        self.on_recover = on_recover
+        self.max_recovery_attempts = max(0, int(max_recovery_attempts))
+        self.last_recovery: RuntimeRecoveryEvent | None = None
+        self.active_model_profile = None
+
+    def get(self, path):
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
+        try:
+            connection.request("GET", path)
+            with connection.getresponse() as response:
+                return read_json_response(response)
+        except (OSError, http.client.HTTPException, ValueError, JarvisError) as exc:
+            detail = f"Cannot read {self.endpoint.url}{path}. Is the local model server running? {exc}"
+            failure_code = classify_runtime_failure(exc) or "backend_crash"
+            raise make_runtime_failure_error(failure_code, detail=detail) from exc
+        finally:
+            connection.close()
+
+    def generate(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
+                 *, tools=None, envelope=None, cancel=None, private_image=False):
+        attempt = 0
+        while True:
+            try:
+                return self._generate_once(
+                    messages,
+                    mode_name,
+                    mode,
+                    on_text=on_text,
+                    cancel_after_first=cancel_after_first,
+                    tools=tools,
+                    envelope=envelope,
+                    cancel=cancel,
+                    private_image=private_image,
+                )
+            except RuntimeFailureError as err:
+                if (
+                    self.on_recover is None
+                    or attempt >= self.max_recovery_attempts
+                    or (cancel is not None and cancel.is_set())
+                ):
+                    raise
+                attempt += 1
+                recovered = False
+                try:
+                    recovered = bool(self.on_recover(err.code, err, attempt))
+                except Exception:
+                    recovered = False
+                self.last_recovery = RuntimeRecoveryEvent(
+                    failure_code=err.code,
+                    action="backend_restart" if recovered else "recovery_failed",
+                    previous_profile_id=None,
+                    fallback_profile_id=None,
+                    user_message=err.user_message,
+                    detail=err.detail,
+                    recovered=recovered,
+                    attempt=attempt,
+                )
+                if not recovered:
+                    raise
+
+    def _generate_once(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
+                       *, tools=None, envelope=None, cancel=None, private_image=False):
+        path, body = self.request(messages, mode_name, mode)
+        if private_image:
+            if path != "/v1/chat/completions":
+                raise JarvisError("Screenshot inference requires local llama.cpp.")
+            body["cache_prompt"] = False
+        if tools is not None:
+            if path != "/v1/chat/completions":
+                raise JarvisError("Use envelope tool mode with Ollama.")
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+            body["parallel_tool_calls"] = False
+        if envelope is not None:
+            if path == "/v1/chat/completions":
+                body["response_format"] = {"type": "json_schema", "schema": envelope}
+            else:
+                body["format"] = envelope
+        events = queue.Queue()
+        stop = threading.Event()
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
+        connection.response_class = lambda sock, *args, **kwargs: http.client.HTTPResponse(
+            ResponseSocket(sock, stop), *args, **kwargs,
+        )
+
+        def fetch():
+            try:
+                connection.connect()
+                if stop.is_set():
+                    return
+                connection.sock.settimeout(self.timeout)
+                connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        read_json_response(response)
+                    for kind, data in self.events(response):
+                        if stop.is_set():
+                            return
+                        events.put((time.perf_counter(), kind, data))
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, JarvisError) as exc:
+                if not stop.is_set():
+                    error = JarvisError("The local server did not complete image inference.") if private_image else exc
+                    events.put((time.perf_counter(), "error", error))
+            finally:
+                connection.close()
+                events.put((time.perf_counter(), "closed", None))
+
+        started = time.perf_counter()
+        worker = threading.Thread(target=fetch, name="jarvis-http", daemon=True)
+        worker.start()
+        result = Result()
+        chunks = []
+        proposal_size = 0
+        deadline = started + self.timeout
+        try:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise KeyboardInterrupt
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise JarvisError(f"Model request exceeded the {self.timeout:g}s deadline.")
+                try:
+                    received, kind, data = events.get(timeout=min(0.1, remaining))
+                except queue.Empty:
+                    continue
+                elapsed = round((received - started) * 1000, 2)
+                if kind == "error":
+                    detail = f"Request to {self.endpoint.url} failed. Check the local server. {data}"
+                    failure_code = classify_runtime_failure(data)
+                    if failure_code is not None:
+                        raise make_runtime_failure_error(failure_code, detail=detail) from data
+                    raise JarvisError(detail) from data
+                if kind == "closed":
+                    raise make_runtime_failure_error(
+                        "backend_crash",
+                        detail="Model stream ended before its terminal event.",
+                        user_message="Model stream ended before its terminal event. The local inference backend stopped unexpectedly.",
+                    )
+                if kind == "done":
+                    if result.finish_reason is None:
+                        raise JarvisError("Model stream ended without a finish reason.")
+                    result.elapsed_ms = elapsed
+                    break
+                if kind == "finish":
+                    if result.finish_reason is not None:
+                        raise JarvisError("Model stream returned duplicate finish events.")
+                    result.finish_reason = data
+                elif kind == "tool":
+                    if tools is None or result.finish_reason is not None:
+                        raise JarvisError("Model stream returned an unexpected tool fragment.")
+                    proposal_size += len(json.dumps(data))
+                    if proposal_size > 65536:
+                        raise JarvisError("Model tool proposal exceeded the byte limit.")
+                    result.tool_calls.append(data)
+                    if cancel_after_first:
+                        raise KeyboardInterrupt
+                elif kind == "usage":
+                    result.usage.update(data)
+                elif kind in {"text", "reasoning"} and data:
+                    if not isinstance(data, str):
+                        raise JarvisError("Model stream returned a non-text content fragment.")
+                    if result.first_token_ms is None:
+                        result.first_token_ms = elapsed
+                    if kind == "text":
+                        if tools is not None or envelope is not None:
+                            proposal_size += len(data.encode("utf-8"))
+                            if proposal_size > 65536:
+                                raise JarvisError("Model tool proposal exceeded the byte limit.")
+                        if result.first_text_ms is None:
+                            result.first_text_ms = elapsed
+                        result.chunks += 1
+                        chunks.append(data)
+                        if on_text is not None:
+                            on_text(data)
+                    else:
+                        result.reasoning_chunks += 1
+                    if cancel_after_first:
+                        raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            result.canceled = True
+            result.elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        finally:
+            closing = time.perf_counter()
+            stop.set()
+            worker.join(timeout=0.25)
+            if result.canceled and not worker.is_alive():
+                result.cancel_close_ms = round((time.perf_counter() - closing) * 1000, 2)
+        result.text = "".join(chunks)
+        return result
+
+
+class Llama(Runtime):
+    def health(self):
+        return self.get("/health")
+
+    def diagnostics(self):
+        props = self.get("/props")
+        template = props.get("chat_template")
+        return {
+            "model": props.get("model_alias") or props.get("model_path"),
+            "context_per_slot": props.get("default_generation_settings", {}).get("n_ctx"),
+            "slots": props.get("total_slots"),
+            "template_sha256": hashlib.sha256(template.encode("utf-8")).hexdigest() if template else None,
+            "modalities": props.get("modalities"),
+            "build": props.get("build_info"),
+        }
+
+    def request(self, messages, mode_name, mode):
+        profile = getattr(self, "active_model_profile", None)
+        body = {
+            "model": self.endpoint.model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "cache_prompt": True,
+            "max_tokens": mode.max_tokens,
+            "temperature": mode.temperature,
+            "top_p": mode.top_p,
+            "top_k": mode.top_k,
+            **({"seed": mode.seed} if mode.seed is not None else {}),
+        }
+        if profile is not None:
+            caps = profile.effective_capabilities()
+            thinking_on = bool(caps.thinking_mode or (profile.capabilities.thinking_mode and mode_name == "thinking"))
+            kwarg_name = profile.sampling.enable_thinking_kwarg
+            if kwarg_name:
+                body["chat_template_kwargs"] = {kwarg_name: thinking_on}
+            if profile.capabilities.thinking_mode and profile.sampling.reasoning_format:
+                body["reasoning_format"] = profile.sampling.reasoning_format
+        else:
+            body["chat_template_kwargs"] = {"enable_thinking": mode_name == "thinking"}
+            body["reasoning_format"] = "deepseek"
+        return "/v1/chat/completions", body
+
+    def events(self, response):
+        for event in sse(response):
+            if event == "[DONE]":
+                yield "done", None
+                return
+            frame = json.loads(event)
+            if frame.get("error"):
+                raise JarvisError(str(frame["error"]))
+            for choice in frame.get("choices", []):
+                delta = choice.get("delta", {})
+                yield "reasoning", delta.get("reasoning_content")
+                yield "text", delta.get("content")
+                if "tool_calls" in delta:
+                    if not isinstance(delta["tool_calls"], list) or choice.get("index", 0) != 0:
+                        raise JarvisError("Malformed streamed tool calls.")
+                    for call in delta["tool_calls"]:
+                        yield "tool", call
+                if choice.get("finish_reason"):
+                    yield "finish", choice["finish_reason"]
+            if frame.get("usage"):
+                yield "usage", frame["usage"]
+            if frame.get("timings"):
+                yield "usage", {"llama_timings": frame["timings"]}
+
+
+class Ollama(Runtime):
+    def health(self):
+        return self.get("/api/version")
+
+    def diagnostics(self):
+        model = self.endpoint.model
+        running = self.get("/api/ps").get("models", [])
+        observed = next((row for row in running if model in (row.get("name"), row.get("model"))), {})
+        return {"model": model, "context_per_slot": observed.get("context_length"),
+                "digest": observed.get("digest"), "size_bytes": observed.get("size"),
+                "size_vram_bytes": observed.get("size_vram"),
+                "quant": observed.get("details", {}).get("quantization_level")}
+
+    def request(self, messages, mode_name, mode):
+        return "/api/chat", {
+            "model": self.endpoint.model, "messages": messages, "stream": True,
+            "think": mode_name == "thinking", "keep_alive": self.endpoint.keep_alive,
+            "options": {"num_ctx": self.context, "num_predict": mode.max_tokens,
+                        "temperature": mode.temperature, "top_p": mode.top_p, "top_k": mode.top_k,
+                        **({"seed": mode.seed} if mode.seed is not None else {})},
+        }
+
+    def events(self, response):
+        for raw in response:
+            if not raw.strip():
+                continue
+            frame = json.loads(raw)
+            if frame.get("error"):
+                raise JarvisError(str(frame["error"]))
+            message = frame.get("message", {})
+            yield "reasoning", message.get("thinking")
+            yield "text", message.get("content")
+            if frame.get("done"):
+                yield "finish", frame.get("done_reason")
+                yield "usage", {key: frame[key] for key in (
+                    "prompt_eval_count", "eval_count", "total_duration", "load_duration",
+                    "prompt_eval_duration", "eval_duration",
+                ) if key in frame}
+                yield "done", None
+                return
+
+
+def make_runtime(config: Config, backend: str):
+    adapter = {"llama": Llama, "ollama": Ollama}[backend]
+    return adapter(config.endpoints[backend], config.timeout_seconds, config.context)

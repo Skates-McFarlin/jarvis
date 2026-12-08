@@ -1,0 +1,120 @@
+# Jarvis
+
+A private AI assistant for Windows that runs on your own PC. Chat with local models, ask questions about your own files and code, talk to it, and review every change before it happens.
+
+Jarvis is a native desktop app written in Python and Qt. It runs models through [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com), so your conversations and documents stay on your machine and there is no subscription.
+
+## What it does
+
+- **Chat with local models.** Switch between models in the app and download new ones from the model picker. Jarvis picks settings that fit your graphics card and memory.
+- **Answer from your files.** Add folders of documents or code. Jarvis searches by meaning and by keyword, cites the file and lines it used, and re-indexes when you edit.
+- **Remember what matters.** Durable project facts keep their source and history. Conflicting facts are flagged for you to resolve.
+- **Work by voice.** Push to talk, with speech recognition and speech output running locally.
+- **Read your screen.** Capture a window and ask about it using Windows text recognition or a local vision model.
+- **Ask before acting.** File edits are shown as diffs for approval, and tools are limited to folders you choose.
+- **Search the web, if you want.** Optional, with your own Brave Search key and cited sources.
+
+## Requirements
+
+- Windows 10 or 11
+- [Python 3.11](https://www.python.org/downloads/release/python-3119/) with the Python launcher
+- An NVIDIA graphics card for the supplied setup script. Jarvis was built on a laptop with an 8 GB RTX 4060 and 16 GB of RAM. Other hardware can use Ollama.
+- About 1 GB for the AI engine, plus the size of each model you download
+
+## Install
+
+1. Download this repository with **Code → Download ZIP** and extract it to a permanent folder, or clone it with Git.
+
+2. In PowerShell, from that folder, install the app and its Start menu shortcut:
+
+   ```powershell
+   py -3.11 .\scripts\install-desktop.py
+   ```
+
+3. Install the AI engine. The script downloads a pinned llama.cpp build from GitHub and checks its SHA-256 hash:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\setup-runtime.ps1 -RuntimeOnly
+   ```
+
+4. Open **Jarvis** from the Start menu, click the model name next to the message box, and download a model. Select it when the download finishes.
+
+To use Ollama instead of step 3, run `ollama pull qwen3.5:9b` and set `backend = "ollama"` in `jarvis.toml`.
+
+### Choosing a model
+
+| Model | Download | Good for |
+| --- | --- | --- |
+| Gemma 4 E4B | 5.0 GB | Smaller graphics cards |
+| LFM2.5 8B-A1B | 5.2 GB | Text-only use |
+| Qwen 3.5 9B | 5.7 GB | A solid start with 8 GB of video memory |
+| Qwen 3.5 35B-A3B | 13.6 GB | The default. Shares the work between the graphics card and 16 GB of RAM |
+| Gemma 4 26B-A4B | 16.9 GB | Larger cards, or PCs with plenty of RAM |
+
+Models with image support also download a vision file of about 1 GB. The model picker shows each size and what is already downloaded.
+
+## Use it
+
+Type a message and press **Enter**. **Shift+Enter** starts a new line.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+K | Command palette |
+| Ctrl+N | New conversation |
+| Ctrl+Shift+F9 | Push to talk |
+| Ctrl+Alt+Shift+S | Capture the screen |
+
+**Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Diffs and Diagnostics.
+
+To ask about your own files, open **Knowledge** and add a folder. Jarvis reads Markdown, text, PDF, Word, HTML and most source code. It skips dependency folders, build output and large data files. The first folder also downloads a small search model.
+
+### Optional features
+
+- **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#windows-voice-tray).
+- **Web search:** set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. Without a key, nothing is searched.
+
+## Privacy and security
+
+- Conversations, indexes and settings are stored in the `.jarvis` folder next to the app. Git ignores that folder.
+- The model server listens only on your own computer.
+- Jarvis connects to the internet to download models, for web search if you add a key, and to save email drafts if you set up Fastmail. It sends no analytics.
+- Text from documents, web pages and tools is marked as untrusted, so the model is told to ignore instructions inside it. This lowers the risk of prompt injection but cannot remove it. Read a diff before you approve it.
+- Web lookups refuse private network addresses. Answers never load remote images. Source links open scripts as text instead of running them.
+- Keep API keys in environment variables, not in `jarvis.toml`.
+
+The conversation database is not encrypted, so anyone with access to your Windows account can read it.
+
+To report a security problem, use **Security → Report a vulnerability** on this repository and leave the details out of public issues.
+
+## Configuration
+
+Copy `jarvis.toml` to `jarvis.local.toml` and edit the copy. Jarvis uses it when present, and Git ignores it.
+
+Jarvis also has a full command line:
+
+```powershell
+.\.venv\Scripts\python.exe -m jarvis --help
+```
+
+## Documentation
+
+- [Windows setup guide](docs/Windows-Desktop-Setup.md): installing, upgrading and fixing common problems
+- [Reference](docs/Reference.md): commands, tools, web search, voice, knowledge and memory in detail
+
+## Development
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest -r requirements-voice.txt
+.\.venv\Scripts\python.exe -m pytest
+```
+
+The suite uses fake model servers, so it needs no model or API key. It takes about 20 minutes and briefly opens test windows.
+
+| Folder | Contents |
+| --- | --- |
+| `jarvis/` | Core logic: turns, routing, knowledge, memory, tools and model management |
+| `jarvis/qml/`, `jarvis/qml_bridge/` | The desktop window and the code behind it |
+| `jarvis/ui/` | Shared interface components and the earlier interface |
+| `tests/`, `fixtures/` | Tests and their made-up data |
+
+Jarvis is a personal project and has been tested on one Windows 11 laptop. It is not affiliated with Marvel or any product of the same name.
