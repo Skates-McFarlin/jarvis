@@ -108,6 +108,37 @@ EMAIL_DRAFT_DEST = re.compile(
     re.I,
 )
 EMAIL_WORD = re.compile(r"\b(?:email|e-mail|mail|message|reply|outreach|drafts?)\b", re.I)
+# Requests to look in the user's own mailbox. Pasted email, writing help and general email topics stay out.
+MAIL_LOOK = re.compile(
+    r"\b(?:read|open|summari[sz]e|review|quote|show|view|check|look|pull up|search|find|list|get|fetch|tell me|"
+    r"any|did|do I have|have I|is there|are there|what|which|who|when|where)\b", re.I,
+)
+MAIL_COMMAND = re.compile(
+    r"^\s*(?:(?:hey |ok )?jarvis[, ]+)?(?:(?:please|can you|could you|would you|will you)\s+)*"
+    r"(?:read|open|summari[sz]e|show|view|check|look|pull up|search|find|list|get|fetch|"
+    r"any|did I|do I have|have I|are there any|is there an?)\b", re.I,
+)
+MAIL_PLACE = re.compile(
+    r"\b(?:my|our)\s+(?:[\w'’-]+\s+){0,2}(?:inbox|mailbox|e-?mails)\b"
+    r"|\b(?:search|check|in|on|from|through|using|via)\s+(?:(?:my|the)\s+)?fastmail\b"
+    r"|\b(?:the|my)\s+inbox\b"
+    r"|\bmy\s+(?:e-?mail|mail)\b(?=\s*(?:$|[?.!,]|(?:for|from|about|and|today)\b))"
+    r"|\b(?:unread|new|latest|newest|last|(?:most\s+)?recent)\s+(?:e-?mails?|mail)\b"
+    r"(?=\s*(?:$|[?.!,]|(?:from|about|regarding|in|that|I|say|says|said|with|to|today|and)\b))"
+    r"|\b(?:did|has|have)\s+(?:[\w.'’-]+\s+){1,3}e-?mail(?:ed)?\s+(?:me|us)\b", re.I,
+)
+MAIL_FROM = re.compile(r"\be-?mails?\s+(?:from|sent by|about|regarding|with|mentioning)\b", re.I)
+MAIL_SKIP = re.compile(
+    r"^\s*(?:please\s+)?(?:write|draft|compose|rewrite|reply|how (?:do|can|should|would|to)|explain how|should I|"
+    r"what if|what should|do not|don['’]t|never|avoid|no need to)\b"
+    r"|\b(?:typos?|grammar|spelling|tone|wording|proofread|before I send|e-?mail address(?:es)?|"
+    r"(?:an?|example|sample)\s+(?:[\w-]+\s+)?e-?mails?\s+(?:about|to))\b", re.I,
+)
+MAIL_READ = re.compile(
+    r"\b(?:read|open|summari[sz]e|quote|view)\b|\bwhat (?:does|did|do|is in|was in)\b|\bsay(?:s|ing)?\b", re.I,
+)
+MAIL_MANY = re.compile(r"\b(?:e-?mails|inbox|mailbox|fastmail|any)\b", re.I)
+MAIL_TOOLS = frozenset({"email_search", "email_read"})
 PATH = re.compile(r'(?:"([^"\r\n]+\.(?:md|txt))"|(?<![\w])([^\s"<>|?,;!]+\.(?:md|txt)))'
                   r'(?=$|[\s.,;!?):])', re.I)
 MENTION_ONLY = re.compile(
@@ -124,10 +155,27 @@ class Route:
     decision: str = "text"
 
 
+def mailbox_tool(text):
+    """Return the mailbox tool the current request asks for, or None."""
+    request, _, pasted = text.strip().partition("\n")
+    if pasted.strip() or MAIL_SKIP.search(request):
+        return None
+    head, colon, _ = request.partition(": ")
+    scan = re.sub(r'"[^"]*"|“[^”]*”', "", head)
+    if not ((MAIL_LOOK.search(scan) and MAIL_PLACE.search(scan))
+            or (MAIL_COMMAND.search(scan) and MAIL_FROM.search(scan))):
+        return None
+    if MAIL_READ.search(scan) and not MAIL_MANY.search(scan):
+        # Text after a colon is a pasted email, so there is nothing to open.
+        return None if colon else "email_read"
+    return "email_search"
+
+
 def lexical_route(text, allowed):
     # Route on the request line only. Draft body text can contain file names or action words.
     request = text.partition("\n")[0]
-    if MENTION_ONLY.search(request):
+    mail = mailbox_tool(text)
+    if mail is None and MENTION_ONLY.search(request):
         return Route()
     # Remove quoted content and an inline body introduced by a colon-space.
     intent_text = re.split(r":\s+|\b(?:that says|saying)\b", request, maxsplit=1, flags=re.I)[0]
@@ -137,8 +185,11 @@ def lexical_route(text, allowed):
     email_draft_intent = bool(
         EMAIL_DRAFT_ACTION.search(scan) and EMAIL_DRAFT_DEST.search(scan) and EMAIL_WORD.search(scan)
     )
-    if READ.search(scan) and (targets or re.search(r"\b(?:local file|source file|file|markdown)\b", scan, re.I)):
+    names_file = mail is None and re.search(r"\b(?:local file|source file|file|markdown)\b", scan, re.I)
+    if READ.search(scan) and (targets or names_file):
         scores["file_read"] = 4 + bool(targets)
+    if mail is not None:
+        scores[mail] = 7
     if email_draft_intent:
         scores["email_draft_create"] = 7
     if (not email_draft_intent or targets) and DRAFT.search(scan) and (DRAFT_OBJECT.search(scan) or targets) and (
@@ -148,18 +199,18 @@ def lexical_route(text, allowed):
     if CLIPBOARD.search(scan) and re.search(r"\b(?:read|show|paste|copy|write|set|clear|what)\b", scan, re.I):
         name = "clipboard_write" if re.search(r"\b(?:copy|write|set|clear)\b", scan, re.I) else "clipboard_read"
         scores[name] = 6
-    if MCP.search(scan) and READ.search(scan):
+    if mail is None and MCP.search(scan) and READ.search(scan):
         scores["mcp_read"] = 6
     names = tuple(sorted((name for name in scores if name in allowed), key=lambda name: (-scores[name], name)))[:3]
     if not scores:
         return Route()
     if not names:
-        return Route(decision="denied")
+        return Route(decision="denied" if mail is None else "mail_unavailable")
     if len(scores) > 1 or len(targets) > 1:
         return Route(names, decision="ambiguous")
     if TOOLS[names[0]].explicit:
         return Route(names, decision="explicit_required")
-    if names[0] == "email_draft_create":
+    if names[0] == "email_draft_create" or names[0] in MAIL_TOOLS:
         return Route(names, None, "propose")
     if not targets:
         return Route(names, decision="target_required")
@@ -380,6 +431,23 @@ def classify_request(
     # 1. Screenshot / document analysis
     screenshot_cmd = bool(SCREENSHOT_INTENT.match(text)) if not local_input else False
     has_attachments = bool(attachments) or bool(ATTACHED_FILE_MARKER.search(request))
+
+    # Mailbox requests are private, so they are settled before any web route can turn them into a public query.
+    if (tool_mode != "off" and evidence_query is None and not public_queries
+            and not (has_screenshot or screenshot_cmd or has_attachments) and mailbox_tool(text) is not None):
+        tool_route = lexical_route(text, allowed)
+        return RoutingDecision(
+            category="multi_step_tool_workflow",
+            interaction_mode=norm_mode,
+            resolved_mode=forced_runtime or ("thinking" if complex_cue else "fast"),
+            override_applied=is_override,
+            reason=f"tool_{tool_route.decision}",
+            budget_profile="tool",
+            web_route=WebRoute(),
+            tool_route=tool_route,
+            use_tools=True,
+        )
+
     if has_screenshot or screenshot_cmd or has_attachments or DOCUMENT_ANALYSIS.search(first_line):
         default_runtime: RuntimeMode = "thinking" if (complex_cue and not screenshot_cmd) else "fast"
         resolved = forced_runtime or default_runtime

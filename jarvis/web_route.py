@@ -29,7 +29,7 @@ PRIVATE = re.compile(
     r"account number|social insurance number|social security number|locally stored|local (?:file|document)|"
     r"uploaded|localhost|this (?:file|text|document|message|email|conversation|address|phone number)|"
     r"(?:my|our)\s+(?:file|document|notes?|address|contact|client|customer|project|account|company|"
-    r"health|symptoms|diagnosis|resume|résumé|email|school|name|birth|location|phone|IP|data|(?:personal|medical) records?))\b"
+    r"health|symptoms|diagnosis|resume|résumé|e-?mails?|inbox|mailbox|school|name|birth|location|phone|IP|data|(?:personal|medical) records?))\b"
     r"|\b[A-Z]:[\\/]|\\\\|(?:^|\s)(?:~/|\.\.?[\\/]|/(?:home|mnt|users|etc|var|tmp|workspace)/)"
     r"|(?<!\w)[\w.+-]+@[\w.-]+\.[A-Z]{2,}|\b\d{1,3}(?:\.\d{1,3}){3}\b"
     r"|(?<!\w)(?:\+?\d[ .()\-]*){9,}\b|\b[\w.-]+\.(?:pdf|docx?|xlsx?|md|txt|png|jpe?g|sqlite3?)\b"

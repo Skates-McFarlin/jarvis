@@ -22,6 +22,7 @@ from .tool_schema import Strict, ToolError
 
 
 BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
+EXA_ENDPOINT = "https://mcp.exa.ai/mcp"
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain")
 REDIRECTS = {301, 302, 303, 307, 308}
 STOP_WORDS = set("about after answer are can could current find for from has have how into latest look now official "
@@ -30,7 +31,7 @@ STOP_WORDS = set("about after answer are can could current find for from has hav
 
 
 class SearchSettings(Strict):
-    provider: Literal["brave", "fixture", "off"] = "brave"
+    provider: Literal["auto", "exa", "brave", "fixture", "off"] = "auto"
     automatic: bool = True
     max_queries: int = Field(default=2, ge=1, le=2)
     max_fetches: int = Field(default=5, ge=1, le=5)
@@ -94,13 +95,22 @@ def safe_date(value):
     return None
 
 
+def brave_token():
+    return (os.environ.get("BRAVE_SEARCH_API_KEY") or os.environ.get("BRAVE_API_KEY") or "").strip()
+
+
+def resolve_provider(name):
+    """Use Brave when a key is set, otherwise Exa's keyless endpoint."""
+    return ("brave" if brave_token() else "exa") if name == "auto" else name
+
+
 class BraveSearch:
     def __init__(self, transport):
         self.transport = transport
 
     def search(self, query, *, count, deadline, cancel):
-        token = os.environ.get("BRAVE_SEARCH_API_KEY") or os.environ.get("BRAVE_API_KEY")
-        if not token or not token.strip():
+        token = brave_token()
+        if not token:
             raise ToolError("missing_credentials", "Set BRAVE_SEARCH_API_KEY in the environment.")
         if token in query:
             raise ToolError("private_query", "Use a public query without credentials.")
@@ -126,6 +136,50 @@ class BraveSearch:
                     for row in rows[:count] if row.get("family_friendly", True)]
         except (AttributeError, KeyError, RecursionError, ValueError, TypeError):
             raise ToolError("provider_response", "Brave Search returned an invalid response.") from None
+
+
+class ExaSearch:
+    """Exa's hosted MCP search tool, which accepts rate-limited requests without an account or key."""
+
+    def __init__(self, transport):
+        self.transport = transport
+
+    def search(self, query, *, count, deadline, cancel):
+        response = self.transport.request(
+            EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=524288, method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "web_search_exa",
+                "arguments": {"query": query, "objective": query, "numResults": count}}}).encode(),
+            media=("application/json", "text/event-stream"),
+        )
+        if response.status != 200:
+            code = {401: "provider_auth", 403: "provider_auth", 422: "provider_rejected",
+                    429: "provider_rate_limit"}.get(response.status, "provider_failed")
+            raise ToolError(code, "Exa did not return results.")
+        try:
+            text = response.body.decode("utf-8")
+            if not text.lstrip().startswith("{"):
+                text = next(line[5:] for line in text.splitlines()
+                            if line.startswith("data:") and ('"result"' in line or '"error"' in line))
+            data = json.loads(text)
+            result = data.get("result")
+            if data.get("error") or result.get("isError"):
+                limited = re.search(r"rate.?limit|\b429\b", json.dumps(data), re.I)
+                raise ToolError("provider_rate_limit" if limited else "provider_failed", "Exa did not return results.")
+            text = "\n".join(part["text"] for part in result["content"] if part.get("type") == "text")
+        except (AttributeError, KeyError, RecursionError, StopIteration, TypeError, ValueError):
+            raise ToolError("provider_response", "Exa returned an invalid response.") from None
+        hits = []
+        for block in re.split(r"\n---\n\s*(?=Title: )", text):
+            head, _, highlights = block.partition("\nHighlights:")
+            fields = dict(re.findall(r"^(Title|URL|Published): (.*)$", head, re.M))
+            if fields.get("URL"):
+                hits.append(Hit(fields["URL"].strip(), clean(fields.get("Title", ""))[:180], clean(highlights)[:450],
+                                safe_date(fields.get("Published", "").strip())))
+        if not hits and "URL: " in text:
+            raise ToolError("provider_response", "Exa returned an invalid response.")
+        return hits[:count]
 
 
 class FixtureWeb:
@@ -307,13 +361,15 @@ class WebSearch:
             self.settings = SearchSettings.model_validate(config.search)
         except ValidationError:
             raise JarvisError("Check the [search] provider and budget settings in TOML.") from None
-        self.name = self.settings.provider
+        self.name = resolve_provider(self.settings.provider)
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.transport = transport or PublicHTTP()
         self.provider = provider
         self.system_one = system_one
         if provider is None and self.name == "brave":
             self.provider = BraveSearch(self.transport)
+        elif provider is None and self.name == "exa":
+            self.provider = ExaSearch(self.transport)
         elif provider is None and self.name == "fixture":
             try:
                 data = json.loads((config.fixtures_dir / self.settings.fixture_file).read_text(encoding="utf-8"))

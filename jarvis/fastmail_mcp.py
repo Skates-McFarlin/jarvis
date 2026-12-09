@@ -1,4 +1,4 @@
-"""Scoped Streamable HTTP MCP client for saving email drafts to Fastmail."""
+"""Scoped Streamable HTTP MCP client for searching and reading Fastmail, and saving drafts."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+from datetime import datetime
 from urllib.parse import urlsplit
 
 from .config import JarvisError
@@ -19,6 +20,8 @@ DEFAULT_TOKEN_ENV = "FASTMAIL_MCP_TOKEN"
 DEFAULT_TIMEOUT = 15.0
 PROTOCOL_VERSION = "2025-11-25"
 MAX_RESPONSE_BYTES = 262144
+INBOX_QUERY = "in:inbox"
+PREVIEW_CHARS = 200
 TLS_CONTEXT = ssl.create_default_context()
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -74,7 +77,7 @@ def _extract_draft_id(result: dict) -> str | None:
     return None
 
 
-def _extract_error_text(result: dict) -> str:
+def _extract_error_text(result: dict, tool: str) -> str:
     content = result.get("content")
     if isinstance(content, list):
         parts = [
@@ -84,11 +87,65 @@ def _extract_error_text(result: dict) -> str:
         ]
         if parts:
             return " ".join(parts)[:300]
-    return "Fastmail MCP rejected the draft_email request."
+    return f"Fastmail MCP rejected the {tool} request."
+
+
+def _result_object(result: dict) -> dict:
+    """Return the JSON object a read tool sends as structured content or as one text item."""
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    content = result.get("content")
+    for item in content if isinstance(content, list) else ():
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
+            try:
+                parsed = strict_json(item["text"], MAX_RESPONSE_BYTES)
+            except ToolError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
+
+
+def _line(value) -> str:
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def _people(value) -> str:
+    people = []
+    for person in value if isinstance(value, list) else [value]:
+        if isinstance(person, dict):
+            name, address = _line(person.get("name")), _line(person.get("email"))
+            people.append(f"{name} <{address}>" if name and address else name or address)
+        else:
+            people.append(_line(person))
+    return ", ".join(person for person in people if person)
+
+
+def _local_time(value) -> str:
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return _line(value)
+
+
+def _headers(email: dict) -> list[str]:
+    rows = [
+        ("Subject", _line(email.get("subject")) or "(no subject)"),
+        ("From", _people(email.get("from"))),
+        ("To", _people(email.get("to"))),
+        ("Cc", _people(email.get("cc"))),
+        ("Received", _local_time(email.get("receivedAt"))),
+        ("Status", "unread" if email.get("isRead") is False else ""),
+    ]
+    return [f"{label}: {value}" for label, value in rows if value]
 
 
 class FastmailMcpClient:
-    """Draft-only MCP client for Fastmail's Streamable HTTP endpoint."""
+    """MCP client for Fastmail's Streamable HTTP endpoint.
+
+    Calls only search_email, read_email and draft_email. It never sends, moves or deletes mail.
+    """
 
     ALLOWED_KEYS = {"enabled", "url", "token_env", "token", "from_address", "timeout_seconds"}
 
@@ -143,7 +200,7 @@ class FastmailMcpClient:
         if not token:
             raise ToolError(
                 "missing_credentials",
-                f"Set {self.token_env} (or tools.fastmail.token in jarvis.local.toml) to save Fastmail drafts.",
+                f"Set {self.token_env} (or tools.fastmail.token in jarvis.local.toml) to use Fastmail.",
             )
         return token
 
@@ -191,7 +248,7 @@ class FastmailMcpClient:
         if "error" in frame:
             err = frame["error"]
             detail = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else None
-            raise ToolError("fastmail_draft_failed", detail or "Fastmail MCP rejected the request.")
+            raise ToolError("fastmail_failed", detail or "Fastmail MCP rejected the request.")
         if not isinstance(frame.get("result"), dict):
             raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected JSON-RPC response.")
         return frame["result"], next_session
@@ -215,7 +272,7 @@ class FastmailMcpClient:
                         candidates.append(chunk)
             for chunk in candidates:
                 try:
-                    frame = strict_json(chunk)
+                    frame = strict_json(chunk, MAX_RESPONSE_BYTES)
                 except ToolError:
                     continue
                 if isinstance(frame, dict) and frame.get("jsonrpc") == "2.0" and frame.get("id") == request_id:
@@ -223,24 +280,15 @@ class FastmailMcpClient:
             raise ToolError("mcp_protocol", "Fastmail MCP SSE stream did not contain a matching response.")
 
         try:
-            frame = strict_json(text)
+            frame = strict_json(text, MAX_RESPONSE_BYTES)
         except ToolError:
             raise ToolError("mcp_protocol", "Fastmail MCP returned invalid JSON.") from None
         if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0" or frame.get("id") != request_id:
             raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected JSON-RPC frame.")
         return frame
 
-    def create_draft(
-        self,
-        *,
-        subject: str,
-        body: str,
-        to: list[str] | tuple[str, ...] = (),
-        cc: list[str] | tuple[str, ...] = (),
-        bcc: list[str] | tuple[str, ...] = (),
-        fmt: str = "markdown",
-    ) -> dict:
-        """Create a draft email in Fastmail's Drafts folder (never sends)."""
+    def _connect(self) -> tuple[str, str | None]:
+        """Open an MCP session and return its token and session ID."""
         token = self._resolve_token()
         init_result, session_id = self._post(
             {
@@ -264,7 +312,83 @@ class FastmailMcpClient:
             session_id,
             expect_result=False,
         )
+        return token, session_id
 
+    def _call(self, session: tuple[str, str | None], tool: str, arguments: dict, *, error="fastmail_failed") -> dict:
+        token, session_id = session
+        try:
+            result, _ = self._post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": arguments},
+                },
+                token,
+                session_id,
+            )
+        except ToolError as exc:
+            if exc.code == "fastmail_failed" and error != exc.code:
+                raise ToolError(error, str(exc)) from None
+            raise
+        if result.get("isError"):
+            raise ToolError(error, _extract_error_text(result, tool))
+        return result
+
+    def _search(self, session, query: str, limit: int) -> tuple[list[dict], bool]:
+        found = _result_object(self._call(session, "search_email", {"query": query or INBOX_QUERY, "limit": limit}))
+        results = found.get("results")
+        if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
+            raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
+        return results[:limit], bool(found.get("hasMore")) or len(results) > limit
+
+    def search(self, query: str = "", limit: int = 10) -> str:
+        """List matching emails as text. An empty query lists the latest inbox email."""
+        results, more = self._search(self._connect(), query, limit)
+        if not results:
+            return f"No emails match the search: {query or INBOX_QUERY}"
+        count = f"{len(results)} emails shown" + (", and more match" if more else "")
+        blocks = [f"Search: {query or INBOX_QUERY}\n{count}, newest first."]
+        for number, email in enumerate(results, 1):
+            rows = _headers(email)
+            preview = _line(email.get("preview"))
+            if preview:
+                rows.append(f"Preview: {preview[:PREVIEW_CHARS]}")
+            blocks.append(f"Email {number}\n" + "\n".join(rows))
+        return "\n\n".join(blocks)
+
+    def read(self, query: str = "") -> str:
+        """Return the newest matching email as text."""
+        session = self._connect()
+        results, more = self._search(session, query, 1)
+        if not results:
+            raise ToolError("not_found", f"No emails match the search: {query or INBOX_QUERY}")
+        email_id = results[0].get("id")
+        if not isinstance(email_id, str) or not email_id:
+            raise ToolError("mcp_protocol", "Fastmail MCP returned an email without an ID.")
+        email = _result_object(self._call(session, "read_email", {"id": email_id}))
+        rows = _headers(email)
+        attachments = email.get("attachments")
+        names = [_line(item.get("name")) or "(unnamed)" for item in attachments if isinstance(item, dict)] \
+            if isinstance(attachments, list) else []
+        if names:
+            rows.append("Attachments (not opened): " + ", ".join(names))
+        if more:
+            rows.append("Note: other emails also match. This is the newest.")
+        body = email.get("bodyText")
+        return "\n".join(rows) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip() else "(no text)")
+
+    def create_draft(
+        self,
+        *,
+        subject: str,
+        body: str,
+        to: list[str] | tuple[str, ...] = (),
+        cc: list[str] | tuple[str, ...] = (),
+        bcc: list[str] | tuple[str, ...] = (),
+        fmt: str = "markdown",
+    ) -> dict:
+        """Create a draft email in Fastmail's Drafts folder (never sends)."""
         arguments: dict = {
             "mode": "new",
             "subject": subject,
@@ -280,17 +404,6 @@ class FastmailMcpClient:
         if self.from_address:
             arguments["from"] = self.from_address
 
-        call_result, _ = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "draft_email", "arguments": arguments},
-            },
-            token,
-            session_id,
-        )
-        if call_result.get("isError"):
-            raise ToolError("fastmail_draft_failed", _extract_error_text(call_result))
+        call_result = self._call(self._connect(), "draft_email", arguments, error="fastmail_draft_failed")
         draft_id = _extract_draft_id(call_result)
         return {"draft_id": draft_id, "subject": subject, "to": list(to)}

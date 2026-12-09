@@ -95,6 +95,9 @@ With a compatible model running, try `ask 1 --text "Read pilot-notes.md and tell
 | `draft_create` | A single .md or .txt basename in `tools.draft_root`, initially `.jarvis/drafts`. Existing different content produces a conflict. |
 | `clipboard_read` and `clipboard_write` | Explicit commands. Enable each operation separately in local TOML. Reads use empty arguments. Writes take a JSON `text` field and replace the Windows clipboard with plain text. |
 | `mcp_read` | One explicitly selected alias for a configured MCP text resource. |
+| `email_search` | Up to 10 Fastmail emails that match a `query`, with a short preview of each. An empty query lists the inbox. |
+| `email_read` | The text of the newest Fastmail email that matches a `query`. Attachments are named but not opened. |
+| `email_draft_create` | One new email in the Fastmail Drafts folder. Jarvis never sends it. |
 
 Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. Check the resource before creating a new intent.
 
@@ -108,6 +111,8 @@ uri = "reference://team/manual"
 ```
 
 Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file. Jarvis sends only initialization, the initialized notification and `resources/read`. The fixed executable runs under your account. Select a server you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+
+The email tools turn on when `FASTMAIL_MCP_TOKEN` is set. To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text, and the answer is not added to the conversation's saved history, so name the email again in a follow-up question.
 
 Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
 
@@ -125,7 +130,9 @@ The adapter records the installed tag's digest, reported quant, context and VRAM
 
 ## Public web search
 
-Set `BRAVE_SEARCH_API_KEY` in the process environment before running Jarvis. Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
+Web search works without an account or key. By default (`[search].provider = "auto"`), Jarvis sends the search terms to [Exa's hosted search](https://exa.ai/docs/reference/exa-mcp), which has an unpublished free rate limit and needs a direct IPv4 connection. Set the provider to `exa` or `brave` to always use that one.
+
+To use Brave instead, set `BRAVE_SEARCH_API_KEY` in the process environment before running Jarvis. Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
 
 ```powershell
 py -3.11 -X utf8 -m jarvis search "Government of Canada prime minister"

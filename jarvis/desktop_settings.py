@@ -12,6 +12,7 @@ from .config import JarvisError
 from .desktop_style import fit_window
 from .errors import PersistenceError
 from .persistence import CURRENT_SETTINGS_SCHEMA_VERSION, atomic_write_json, migrate_json_file
+from .web_search import brave_token, resolve_provider
 
 
 def _migrate_settings_v1_to_v2(data: dict) -> dict:
@@ -75,12 +76,14 @@ class DesktopSettings:
 
 
 def search_status(config):
-    provider = config.search.get("provider", "brave")
+    provider = resolve_provider(config.search.get("provider", "auto"))
     if provider == "fixture":
         return "Fixture search"
+    if provider == "exa":
+        return "Web search ready"
     if provider != "brave":
         return "Web search unavailable"
-    if os.environ.get("BRAVE_SEARCH_API_KEY") or os.environ.get("BRAVE_API_KEY"):
+    if brave_token():
         return "Web search configured"
     return "Web search needs setup"
 
@@ -128,7 +131,7 @@ class SettingsWindow:
         self.sample.pack(anchor="w", pady=(0, 10))
         ttk.Label(setup, text="Web search", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(setup, text=search_status(app.config)).pack(anchor="w", pady=(3, 0))
-        ttk.Label(setup, text=("Set BRAVE_SEARCH_API_KEY in your Windows user environment and relaunch Jarvis. "
+        ttk.Label(setup, text=("Works without a key through Exa. To use Brave instead, set BRAVE_SEARCH_API_KEY and relaunch Jarvis. "
                                "Use Offline in the composer whenever you want to skip lookup."),
                   wraplength=490, style="Meta.TLabel").pack(anchor="w", fill="x")
         ttk.Label(voice, text="Audio devices", style="Heading.TLabel").pack(anchor="w")

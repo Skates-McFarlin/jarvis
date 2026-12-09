@@ -48,9 +48,9 @@ INSTRUCTIONS = (
 ISSUES = {
     "missing_credentials": "Set BRAVE_SEARCH_API_KEY in the environment to enable Brave Search.",
     "provider_disabled": "Search is disabled in the project configuration.",
-    "provider_auth": "Brave Search declined the configured credentials.",
-    "provider_rejected": "Brave Search rejected the request.",
-    "provider_rate_limit": "Brave Search reached its rate limit.",
+    "provider_auth": "The search provider refused the request. If you set a Brave key, check it.",
+    "provider_rejected": "The search provider rejected the request.",
+    "provider_rate_limit": "The search provider reached its rate limit. Try again later.",
     "timeout": "The lookup reached a request or turn time limit.",
     "network_error": "A public server could not be reached.",
     "destination_denied": "A result pointed outside the allowed public destinations.",

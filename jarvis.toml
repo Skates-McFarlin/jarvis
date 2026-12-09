@@ -16,7 +16,7 @@ clipboard_read = false
 clipboard_write = false
 
 [search]
-provider = "brave"
+provider = "auto"  # Brave if BRAVE_SEARCH_API_KEY is set, otherwise Exa without a key.
 automatic = true
 max_queries = 2
 max_fetches = 5

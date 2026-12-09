@@ -58,6 +58,18 @@ class EmailDraftCreate(Strict):
     format: Literal["markdown", "text"] = "markdown"
 
 
+MailQuery = Annotated[str, StringConstraints(strip_whitespace=True, max_length=240, pattern=r"^[^\x00-\x1f\x7f]*$")]
+
+
+class EmailSearch(Strict):
+    query: MailQuery = ""
+    limit: int = Field(default=10, ge=1, le=10)
+
+
+class EmailRead(Strict):
+    query: MailQuery = ""
+
+
 class WebLookup(Strict):
     queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=2)
 
@@ -115,6 +127,12 @@ class ToolSpec:
     managed: bool = False
 
 
+MAIL_QUERY_HELP = (
+    "query holds only search terms and these filters: from:name to:name subject:word in:inbox in:sent is:unread "
+    "has:attachment after:7d before:2026-01-31. Example: from:alice subject:invoice after:1m. "
+    "Leave query empty for the latest inbox email."
+)
+
 TOOLS = {
     "file_read": ToolSpec(FileRead, "Read one UTF-8 .txt or .md file under the configured source directory."),
     "draft_create": ToolSpec(DraftCreate, "Create one local .md or .txt draft with the given filename and content.",
@@ -127,6 +145,14 @@ TOOLS = {
         "Save an email draft to the user's Fastmail Drafts folder (never sends). "
         "Use only when the user explicitly asks to add or save an email to Fastmail or their drafts folder.",
         writes=True,
+    ),
+    "email_search": ToolSpec(
+        EmailSearch,
+        "List emails in the user's Fastmail mailbox, newest first. " + MAIL_QUERY_HELP,
+    ),
+    "email_read": ToolSpec(
+        EmailRead,
+        "Open the newest email in the user's Fastmail mailbox that matches. " + MAIL_QUERY_HELP,
     ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
@@ -169,19 +195,31 @@ class EmailDraftAction(Strict):
     arguments: EmailDraftCreate
 
 
+class EmailSearchAction(Strict):
+    action: Literal["email_search"]
+    arguments: EmailSearch
+
+
+class EmailReadAction(Strict):
+    action: Literal["email_read"]
+    arguments: EmailRead
+
+
 class NoAction(Strict):
     action: Literal["none"]
     arguments: ClipboardRead
 
 
 ENVELOPE = TypeAdapter(Annotated[
-    Union[ReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction, NoAction],
+    Union[ReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
+          EmailSearchAction, EmailReadAction, NoAction],
     Field(discriminator="action"),
 ])
 ENVELOPE_MODELS = {
     "file_read": ReadAction, "draft_create": DraftAction, "clipboard_read": ClipboardReadAction,
     "clipboard_write": ClipboardWriteAction, "mcp_read": McpReadAction,
-    "email_draft_create": EmailDraftAction, "none": NoAction,
+    "email_draft_create": EmailDraftAction, "email_search": EmailSearchAction, "email_read": EmailReadAction,
+    "none": NoAction,
 }
 
 
@@ -214,7 +252,7 @@ def envelope_schema(names):
     return {"anyOf": branches}
 
 
-def strict_json(raw):
+def strict_json(raw, limit=65536):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -227,7 +265,7 @@ def strict_json(raw):
         raise ValueError("Non-finite JSON constant")
 
     try:
-        if len(raw.encode("utf-8")) > 65536:
+        if len(raw.encode("utf-8")) > limit:
             raise ValueError("JSON byte limit")
         return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
     except (ValueError, RecursionError, UnicodeError):

@@ -18,7 +18,7 @@ from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns, WebTurn
 from jarvis.web_route import route_web
-from jarvis.web_search import BRAVE_ENDPOINT, BraveSearch, WebSearch, source_id
+from jarvis.web_search import BRAVE_ENDPOINT, EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
 from tests.baseline import ROOT, fixture_config
 from tests.fixture_server import fixture_server
 
@@ -227,6 +227,45 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertEqual(json.loads(request.kwargs["body"]), {"q": "public ferry fare", "count": 8,
                          "safesearch": "strict", "result_filter": ["web"], "spellcheck": False,
                          "text_decorations": False})
+
+    def test_auto_uses_exa_without_a_key_and_brave_with_one(self):
+        config = Config.load(ROOT / "jarvis.toml")
+        for token, name, provider in (("", "exa", ExaSearch), ("test-token", "brave", BraveSearch)):
+            with self.subTest(name=name), patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": token, "BRAVE_API_KEY": ""}):
+                web = WebSearch(config, transport=Mock())
+                self.assertEqual(web.name, name)
+                self.assertIsInstance(web.provider, provider)
+
+    def test_exa_sends_only_the_query_and_parses_results(self):
+        text = (f"Title: Cedar Ferry\nURL: {OFFICIAL}\nPublished: 2026-12-02T00:00:00.000Z\nAuthor: N/A\n"
+                f"Highlights:\n# Fares\n\n---\n\n{FARE}\n\n---\n\n"
+                f"Title: Observer\nURL: {OBSERVER}\nPublished: N/A\nAuthor: N/A\nHighlights:\n{OBSERVER_FARE}")
+        frame = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}})
+        for body in (frame, f"event: message\ndata: {frame}\n\n"):
+            transport = Mock()
+            transport.request.return_value = HttpReply(200, {}, body.encode())
+            hits = ExaSearch(transport).search("public ferry fare", count=8, deadline=100, cancel=None)
+            self.assertEqual([(hit.url, hit.title, hit.index_date) for hit in hits],
+                             [(OFFICIAL, "Cedar Ferry", "2026-12-02"), (OBSERVER, "Observer", None)])
+            self.assertIn(FARE, hits[0].snippet)
+        request = transport.request.call_args
+        self.assertEqual(request.args, (EXA_ENDPOINT,))
+        self.assertEqual(set(request.kwargs["headers"]), {"Content-Type", "Accept"})
+        self.assertEqual(json.loads(request.kwargs["body"])["params"], {"name": "web_search_exa", "arguments": {
+            "query": "public ferry fare", "objective": "public ferry fare", "numResults": 8}})
+
+    def test_exa_failures_have_specific_codes(self):
+        limited = {"result": {"isError": True, "content": [{"type": "text", "text": "Free rate limit reached"}]}}
+        cases = ((429, b"", "provider_rate_limit"), (403, b"", "provider_auth"), (500, b"", "provider_failed"),
+                 (200, b"not a frame", "provider_response"), (200, b"{}", "provider_response"),
+                 (200, json.dumps(limited).encode(), "provider_rate_limit"))
+        for status, body, code in cases:
+            with self.subTest(status=status, body=body):
+                transport = Mock()
+                transport.request.return_value = HttpReply(status, {}, body)
+                with self.assertRaises(ToolError) as caught:
+                    ExaSearch(transport).search("public ferry fare", count=8, deadline=100, cancel=None)
+                self.assertEqual(caught.exception.code, code)
 
     def test_nonpublic_destination_denied_and_all_resolved_ips_checked(self):
         for url in ("file:///tmp/local", "http://127.0.0.1/", "https://169.254.169.254/", "http://[::1]/",

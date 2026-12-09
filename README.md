@@ -12,7 +12,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Work by voice.** Push to talk, with speech recognition and speech output running locally.
 - **Read your screen.** Capture a window and ask about it using Windows text recognition or a local vision model.
 - **Ask before acting.** File edits are shown as diffs for approval, and tools are limited to folders you choose.
-- **Search the web, if you want.** Optional, with your own Brave Search key and cited sources.
+- **Search the web, if you want.** Cited sources, no account or API key needed. Choose Offline to skip it.
 
 ## Requirements
 
@@ -73,13 +73,14 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 ### Optional features
 
 - **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#windows-voice-tray).
-- **Web search:** set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. Without a key, nothing is searched.
+- **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
+- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" or "Save this email to my Fastmail drafts". Jarvis cannot send, move or delete mail.
 
 ## Privacy and security
 
 - Conversations, indexes and settings are stored in the `.jarvis` folder next to the app. Git ignores that folder.
 - The model server listens only on your own computer. It has no password, so other programs and web pages open on your computer can send it prompts while it runs. Their replies do not include your conversations.
-- Jarvis connects to the internet to download models, for web search if you add a key, and to save email drafts if you set up Fastmail. It sends no analytics.
+- Jarvis connects to the internet to download models, for web search, and to search mail, read mail and save drafts if you set up Fastmail. Web search sends your search terms to Exa, or to Brave if you set a key, and opens the result pages. Jarvis sends no analytics.
 - Text from documents, web pages and tools is marked as untrusted, so the model is told to ignore instructions inside it. This lowers the risk of prompt injection but cannot remove it. Read a diff before you approve it.
 - Web lookups refuse private network addresses. Answers never load remote images. Source links open scripts as text instead of running them.
 - Keep API keys in environment variables, not in `jarvis.toml`.

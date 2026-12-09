@@ -26,6 +26,8 @@ def fixture_config(folder, url):
     for port in (8080, 11434):
         text = text.replace(f"http://127.0.0.1:{port}", url)
     text = text.replace('fixtures_dir = "fixtures"', f'fixtures_dir = "{(ROOT / "fixtures").as_posix()}"')
+    # Without a key this provider stops before the network, so fixture runs stay offline.
+    text = text.replace('provider = "auto"', 'provider = "brave"')
     config = Path(folder) / "jarvis.toml"
     config.write_text(text, encoding="utf-8")
     return config
