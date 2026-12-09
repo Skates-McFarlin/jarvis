@@ -16,7 +16,7 @@ from jarvis.public_http import HttpReply, PublicHTTP, public_url, resolve_public
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
-from jarvis.turns import Turns, WebTurn
+from jarvis.turns import Turns, WebTurn, capability_note
 from jarvis.web_route import route_web
 from jarvis.web_search import BRAVE_ENDPOINT, EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
 from tests.baseline import ROOT, fixture_config
@@ -266,6 +266,16 @@ class WebBoundaryTests(unittest.TestCase):
                 with self.assertRaises(ToolError) as caught:
                     ExaSearch(transport).search("public ferry fare", count=8, deadline=100, cancel=None)
                 self.assertEqual(caught.exception.code, code)
+
+    def test_chat_prompt_lists_available_features(self):
+        mail = ("email_search", "email_read")
+        note = capability_note("auto", mail)
+        self.assertIn("Web search:", note)
+        self.assertIn("Fastmail:", note)
+        self.assertIn("cannot send", note)
+        self.assertNotIn("Fastmail:", capability_note("auto", ("file_read",)))
+        self.assertNotIn("Web search:", capability_note("off", mail))
+        self.assertEqual(capability_note("off", ()), "")
 
     def test_nonpublic_destination_denied_and_all_resolved_ips_checked(self):
         for url in ("file:///tmp/local", "http://127.0.0.1/", "https://169.254.169.254/", "http://[::1]/",

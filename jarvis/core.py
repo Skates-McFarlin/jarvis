@@ -73,8 +73,10 @@ class Core:
         on_recovery=None,
         backend_recover=None,
         max_recovery_attempts: int = 2,
+        capabilities: str = "",
     ):
         self.config, self.state, self.runtime = config, state, runtime
+        self.capabilities = capabilities
         self.governor = governor
         self.system_one = system_one
         self.on_recovery = on_recovery
@@ -187,7 +189,7 @@ class Core:
             record["project_memory"] = normalized_durable
 
         current = message("user", text)
-        extra_policies: list[str] = []
+        extra_policies: list[str] = [self.capabilities] if self.capabilities else []
         if offline:
             extra_policies.append("No live lookup occurred. State the limits of any time-sensitive claims.")
         if durable:
