@@ -20,14 +20,31 @@ Item {
 
         ScrollBar.vertical: ScrollBar {
             policy: ScrollBar.AsNeeded
+            onPressedChanged: streamView.followTail = !pressed && streamView.atYEnd
         }
+
+        // Follow the newest message unless the user has scrolled up to read history.
+        property bool followTail: true
+
+        function scrollToEnd() {
+            positionViewAtEnd()
+            // Delegates above may resize after layout; settle once more on the next frame.
+            Qt.callLater(function() { if (streamView.followTail) streamView.positionViewAtEnd() })
+        }
+
+        onMovementStarted: followTail = false
+        onMovementEnded: followTail = atYEnd
+        onCountChanged: if (followTail) Qt.callLater(scrollToEnd)
+        onContentHeightChanged: if (followTail && !moving) Qt.callLater(positionViewAtEnd)
+        onHeightChanged: if (followTail) Qt.callLater(positionViewAtEnd)
 
         Connections {
             target: ChatVM
-            function onScrollToBottomRequested() {
-                if (streamView.atYEnd || streamView.contentHeight <= streamView.height) {
-                    streamView.positionViewAtEnd()
-                }
+            function onScrollToBottomRequested(force) {
+                if (force)
+                    streamView.followTail = true
+                if (streamView.followTail)
+                    streamView.scrollToEnd()
             }
         }
 

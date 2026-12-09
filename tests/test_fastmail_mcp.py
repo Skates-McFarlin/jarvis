@@ -401,6 +401,92 @@ class FastmailMcpTests(unittest.TestCase):
         self.assertNotIn("delete all mail", answer[0]["content"])
         self.assertIn("delete all mail", answer[-1]["content"])
 
+    def _sent_state(self):
+        """Two pages of Sent mail, served through search_email cursors."""
+        def sent(i, to, cc=(), when="2026-03-0{}T12:00:00Z"):
+            return {"id": f"S-{i}", "subject": "Hello", "from": [{"name": "Me", "email": "me@example.com"}],
+                    "to": [{"name": n, "email": e} for n, e in to], "cc": [{"email": e} for e in cc],
+                    "receivedAt": when.format(i)}
+        pages = [
+            [sent(1, [("Ann", "Ann@Example.com")], cc=["me@example.com"]), sent(2, [("=Bob", "bob@example.org")])],
+            [sent(3, [("Ann Lee", "ann@example.com"), ("", "not-an-address")])],
+        ]
+        mock_state = _MockFastmailState()
+
+        def tool_result(params):
+            args = params["arguments"]
+            page = int(args.get("cursor", "0"))
+            more = page + 1 < len(pages)
+            return {"results": pages[page], "hasMore": more, "nextCursor": str(page + 1) if more else None}
+        mock_state.tool_result = tool_result
+        return mock_state
+
+    def test_sent_recipients_page_and_merge_into_exclusion_list(self):
+        from jarvis.fastmail_mcp import save_exclusions
+        mock_state = self._sent_state()
+        client = FastmailMcpClient({"url": self._serve(mock_state), "token": "test-secret-token"})
+        recipients, scanned, more = client.sent_recipients("in:sent after:1y")
+        self.assertEqual((scanned, more), (3, False))
+        searches = [c["body"]["params"]["arguments"] for c in mock_state.calls if c["body"]["method"] == "tools/call"]
+        self.assertEqual(searches, [{"query": "in:sent after:1y", "limit": 50},
+                                    {"query": "in:sent after:1y", "limit": 50, "cursor": "1"}])
+        # Addresses are lowercased and deduped, and the user's own address is dropped.
+        self.assertEqual(set(recipients), {"ann@example.com", "bob@example.org"})
+        self.assertEqual(recipients["ann@example.com"]["count"], 2)
+        self.assertEqual(recipients["ann@example.com"]["name"], "Ann Lee")
+
+        # A cap stops the scan early and reports that older mail remains.
+        _, scanned, more = client.sent_recipients(max_emails=2)
+        self.assertEqual((scanned, more), (2, True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.csv"
+            path.write_text("email,name,times_emailed,last_emailed\nold@example.net,Old,1,2025-01-01\n",
+                            encoding="utf-8")
+            self.assertEqual(save_exclusions(path, recipients), (3, 2))
+            self.assertEqual(save_exclusions(path, recipients), (3, 0))
+            text = path.read_text(encoding="utf-8-sig")
+        self.assertIn("old@example.net,Old,1,2025-01-01", text)
+        self.assertIn("bob@example.org,'=Bob,1,", text)
+        self.assertEqual(text.splitlines()[0], "email,name,times_emailed,last_emailed")
+
+    def test_exclusion_requests_route_to_the_sent_folder_tool(self):
+        for prompt in (
+            "Search my sent folder and create an exclusion list for marketing",
+            "Build a marketing exclusion list from my Fastmail sent mail",
+            "Make a do-not-email list of everyone I've emailed",
+            "Create a suppression list from my sent folder so I don't send them marketing",
+        ):
+            with self.subTest(prompt=prompt):
+                decision = classify_request(prompt, allowed_tools=set(TOOLS), online=True)
+                self.assertEqual(decision.tool_route.names, ("email_exclusions",))
+                self.assertEqual(decision.tool_route.decision, "propose")
+                self.assertEqual(decision.web_route.queries, ())
+        for prompt in ("How do I create an exclusion list from my sent folder?", "Exclude tests from the build"):
+            with self.subTest(prompt=prompt):
+                self.assertNotIn("email_exclusions", lexical_route(prompt, set(TOOLS)).names)
+        self.assertEqual(lexical_route("Create a marketing exclusion list from my sent folder", {"file_read"}).decision,
+                         "mail_unavailable")
+
+    def test_turn_builds_exclusion_list_file(self):
+        mock_state = self._sent_state()
+        url = self._serve(mock_state)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._make_config(Path(tmp), f'[tools.fastmail]\nurl = "{url}"\ntoken = "test-secret-token"\n')
+            state = State(config.state_dir / "state.db", config.project)
+            task_id = state.create("admin", "Marketing")
+            stub = _StubRuntime('{"action":"email_exclusions","arguments":{"query":"","max_emails":1000}}',
+                                "Saved 2 addresses.")
+            reply = Turns(config, state, stub).ask(
+                task_id, "Search my sent folder and create an exclusion list for marketing", "fast")
+            saved = (ToolFlow(config, state).draft_root / "marketing-exclusions.csv").read_text(encoding="utf-8-sig")
+        self.assertEqual(reply.text, "Saved 2 addresses.")
+        self.assertIn("ann@example.com", saved)
+        self.assertNotIn("me@example.com", saved)
+        answer = stub.seen_messages[1]
+        self.assertIn("marketing exclusion list", answer[0]["content"])
+        self.assertIn("Exclusion list total: 2 (2 new)", answer[-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

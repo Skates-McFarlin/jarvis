@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import csv
 import http.client
+import io
 import json
 import os
 import re
 import socket
 import ssl
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import JarvisError
@@ -22,6 +26,9 @@ PROTOCOL_VERSION = "2025-11-25"
 MAX_RESPONSE_BYTES = 262144
 INBOX_QUERY = "in:inbox"
 PREVIEW_CHARS = 200
+SENT_QUERY = "in:sent"
+SENT_PAGE = 50  # Fastmail search_email page maximum
+EXCLUSION_FIELDS = ("email", "name", "times_emailed", "last_emailed")
 TLS_CONTEXT = ssl.create_default_context()
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -139,6 +146,63 @@ def _headers(email: dict) -> list[str]:
         ("Status", "unread" if email.get("isRead") is False else ""),
     ]
     return [f"{label}: {value}" for label, value in rows if value]
+
+
+def _addresses(value) -> list[tuple[str, str]]:
+    """Return (name, lowercase address) pairs for valid addresses in a from/to/cc/bcc field."""
+    found = []
+    for person in value if isinstance(value, list) else [value]:
+        if isinstance(person, dict):
+            name, address = _line(person.get("name")), _line(person.get("email")).lower()
+        else:
+            name, address = "", _line(person).lower()
+        if EMAIL_PATTERN.fullmatch(address):
+            found.append((name, address))
+    return found
+
+
+def _cell(value: str) -> str:
+    # Stop spreadsheet apps from treating a contact name as a formula.
+    return "'" + value if value[:1] in {"=", "+", "-", "@", "\t", "\r"} else value
+
+
+def save_exclusions(path: Path, recipients: dict[str, dict]) -> tuple[int, int]:
+    """Merge recipients into the exclusion CSV at path and return (total, newly added).
+
+    The list only grows: addresses already in the file are kept even if this scan did not see them.
+    """
+    rows: dict[str, dict] = {}
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as existing:
+            for row in csv.DictReader(existing):
+                address = (row.get("email") or "").strip().lower()
+                if EMAIL_PATTERN.fullmatch(address):
+                    rows[address] = {key: (row.get(key) or "").strip() for key in EXCLUSION_FIELDS}
+                    rows[address]["email"] = address
+    except FileNotFoundError:
+        pass
+    added = sum(address not in rows for address in recipients)
+    for address, info in recipients.items():
+        previous = rows.get(address, {})
+        rows[address] = {
+            "email": address,
+            "name": _cell(info.get("name") or "") or previous.get("name", ""),
+            "times_emailed": str(info.get("count", 0)),
+            "last_emailed": _local_time(info["last"])[:10] if info.get("last") else previous.get("last_emailed", ""),
+        }
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=EXCLUSION_FIELDS, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows[address] for address in sorted(rows))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, stage = tempfile.mkstemp(dir=path.parent, prefix=".exclusions-", suffix=".csv")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as staged:
+            staged.write(buffer.getvalue())
+        os.replace(stage, path)
+    finally:
+        Path(stage).unlink(missing_ok=True)
+    return len(rows), added
 
 
 class FastmailMcpClient:
@@ -356,6 +420,50 @@ class FastmailMcpClient:
                 rows.append(f"Preview: {preview[:PREVIEW_CHARS]}")
             blocks.append(f"Email {number}\n" + "\n".join(rows))
         return "\n\n".join(blocks)
+
+    def sent_recipients(self, query: str = "", max_emails: int = 1000, should_stop=None) -> tuple[dict, int, bool]:
+        """Collect every To/Cc/Bcc address from Sent mail.
+
+        Returns (recipients by address, emails scanned, whether more sent mail remained unscanned).
+        Your own sending addresses are left out.
+        """
+        session = self._connect()
+        filters = " ".join(term for term in query.split() if term.lower() != SENT_QUERY)
+        search = f"{SENT_QUERY} {filters}".strip()
+        recipients: dict[str, dict] = {}
+        senders = {self.from_address.lower()} if self.from_address else set()
+        scanned, cursor, more = 0, None, False
+        while scanned < max_emails:
+            if should_stop is not None:
+                should_stop()
+            arguments = {"query": search, "limit": min(SENT_PAGE, max_emails - scanned)}
+            if cursor:
+                arguments["cursor"] = cursor
+            found = _result_object(self._call(session, "search_email", arguments))
+            results = found.get("results")
+            if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
+                raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
+            for email in results:
+                scanned += 1
+                senders.update(address for _, address in _addresses(email.get("from")))
+                when = email.get("sentAt") or email.get("receivedAt")
+                when = when if isinstance(when, str) else ""
+                for field in ("to", "cc", "bcc"):
+                    for name, address in _addresses(email.get(field)):
+                        info = recipients.setdefault(address, {"name": "", "count": 0, "last": ""})
+                        info["count"] += 1
+                        if when > info["last"]:
+                            info["last"] = when
+                            info["name"] = name or info["name"]
+                        elif not info["name"]:
+                            info["name"] = name
+            cursor = found.get("nextCursor")
+            more = bool(found.get("hasMore")) and isinstance(cursor, str) and bool(cursor)
+            if not results or not more:
+                break
+        for address in senders:
+            recipients.pop(address, None)
+        return recipients, scanned, more
 
     def read(self, query: str = "") -> str:
         """Return the newest matching email as text."""

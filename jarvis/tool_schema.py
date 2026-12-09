@@ -70,6 +70,11 @@ class EmailRead(Strict):
     query: MailQuery = ""
 
 
+class EmailExclusions(Strict):
+    query: MailQuery = ""
+    max_emails: int = Field(default=1000, ge=1, le=5000)
+
+
 class WebLookup(Strict):
     queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=2)
 
@@ -154,6 +159,13 @@ TOOLS = {
         EmailRead,
         "Open the newest email in the user's Fastmail mailbox that matches. " + MAIL_QUERY_HELP,
     ),
+    "email_exclusions": ToolSpec(
+        EmailExclusions,
+        "Scan the user's Fastmail Sent folder and save every address they have emailed to a local marketing "
+        "exclusion list (CSV), so marketing is not sent to existing contacts. Never sends mail. query holds only "
+        "optional extra filters such as after:1y or to:example.com; leave it empty to scan all sent mail. "
+        "max_emails caps how many sent emails are scanned.",
+    ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
     "workspace_search": ToolSpec(WorkspaceSearch, "Find a literal string in project source.", managed=True),
@@ -205,6 +217,11 @@ class EmailReadAction(Strict):
     arguments: EmailRead
 
 
+class EmailExclusionsAction(Strict):
+    action: Literal["email_exclusions"]
+    arguments: EmailExclusions
+
+
 class NoAction(Strict):
     action: Literal["none"]
     arguments: ClipboardRead
@@ -212,13 +229,14 @@ class NoAction(Strict):
 
 ENVELOPE = TypeAdapter(Annotated[
     Union[ReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
-          EmailSearchAction, EmailReadAction, NoAction],
+          EmailSearchAction, EmailReadAction, EmailExclusionsAction, NoAction],
     Field(discriminator="action"),
 ])
 ENVELOPE_MODELS = {
     "file_read": ReadAction, "draft_create": DraftAction, "clipboard_read": ClipboardReadAction,
     "clipboard_write": ClipboardWriteAction, "mcp_read": McpReadAction,
     "email_draft_create": EmailDraftAction, "email_search": EmailSearchAction, "email_read": EmailReadAction,
+    "email_exclusions": EmailExclusionsAction,
     "none": NoAction,
 }
 

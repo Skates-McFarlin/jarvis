@@ -138,7 +138,15 @@ MAIL_READ = re.compile(
     r"\b(?:read|open|summari[sz]e|quote|view)\b|\bwhat (?:does|did|do|is in|was in)\b|\bsay(?:s|ing)?\b", re.I,
 )
 MAIL_MANY = re.compile(r"\b(?:e-?mails|inbox|mailbox|fastmail|any)\b", re.I)
-MAIL_TOOLS = frozenset({"email_search", "email_read"})
+MAIL_TOOLS = frozenset({"email_search", "email_read", "email_exclusions"})
+# Requests to build a do-not-market list from the people the user has already emailed.
+EXCLUSION_WORD = re.compile(
+    r"\b(?:exclu(?:sion|de|ding)|suppress(?:ion)?|do[- ]not[- ](?:e-?mail|contact|send|market)|"
+    r"don['’]t\s+(?:e-?mail|contact|send|market))\b", re.I,
+)
+EXCLUSION_SOURCE = re.compile(
+    r"\b(?:sent(?:\s+(?:folder|mail|items|box))?|in:sent|marketing|e-?mailed|fastmail|mailbox)\b", re.I,
+)
 PATH = re.compile(r'(?:"([^"\r\n]+\.(?:md|txt))"|(?<![\w])([^\s"<>|?,;!]+\.(?:md|txt)))'
                   r'(?=$|[\s.,;!?):])', re.I)
 MENTION_ONLY = re.compile(
@@ -158,7 +166,11 @@ class Route:
 def mailbox_tool(text):
     """Return the mailbox tool the current request asks for, or None."""
     request, _, pasted = text.strip().partition("\n")
-    if pasted.strip() or MAIL_SKIP.search(request):
+    if pasted.strip():
+        return None
+    if not MENTION_ONLY.search(request) and EXCLUSION_WORD.search(request) and EXCLUSION_SOURCE.search(request):
+        return "email_exclusions"
+    if MAIL_SKIP.search(request):
         return None
     head, colon, _ = request.partition(": ")
     scan = re.sub(r'"[^"]*"|“[^”]*”', "", head)
@@ -175,6 +187,9 @@ def lexical_route(text, allowed):
     # Route on the request line only. Draft body text can contain file names or action words.
     request = text.partition("\n")[0]
     mail = mailbox_tool(text)
+    if mail == "email_exclusions":
+        # The list is one self-contained action; words like "create" or "file" must not compete with it.
+        return Route((mail,), None, "propose") if mail in allowed else Route(decision="mail_unavailable")
     if mail is None and MENTION_ONLY.search(request):
         return Route()
     # Remove quoted content and an inline body introduced by a colon-space.

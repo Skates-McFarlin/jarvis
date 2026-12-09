@@ -276,6 +276,8 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertNotIn("Fastmail:", capability_note("auto", ("file_read",)))
         self.assertNotIn("Web search:", capability_note("off", mail))
         self.assertEqual(capability_note("off", ()), "")
+        self.assertNotIn("exclusion", note)
+        self.assertIn("Marketing exclusion list:", capability_note("off", (*mail, "email_exclusions")))
 
     def test_nonpublic_destination_denied_and_all_resolved_ips_checked(self):
         for url in ("file:///tmp/local", "http://127.0.0.1/", "https://169.254.169.254/", "http://[::1]/",

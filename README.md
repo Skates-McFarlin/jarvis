@@ -74,7 +74,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 
 - **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#windows-voice-tray).
 - **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
-- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" or "Save this email to my Fastmail drafts". Jarvis cannot send, move or delete mail.
+- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail.
 
 ## Privacy and security
 

@@ -40,6 +40,11 @@ WEB_FEATURE = ("Web search: when the user asks to search, look up or verify some
 MAIL_FEATURE = ("Fastmail: when the user asks to check, search or read their email, Jarvis opens their Fastmail "
                 "mailbox first and you answer from the result. Jarvis can also save drafts there. It cannot send, "
                 "move or delete mail.")
+EXCLUSION_FEATURE = ("Marketing exclusion list: when the user asks to search their Sent folder for an exclusion, "
+                     "suppression or do-not-email list, Jarvis scans their Fastmail Sent mail and saves everyone they "
+                     "have emailed to marketing-exclusions.csv in its local drafts folder, so marketing is not sent "
+                     "to existing contacts. The list only grows. Example request: \"Search my sent folder and create "
+                     "a marketing exclusion list\".")
 
 
 def capability_note(search_provider, tools):
@@ -49,6 +54,8 @@ def capability_note(search_provider, tools):
         features.append(WEB_FEATURE)
     if {"email_search", "email_read"} <= set(tools):
         features.append(MAIL_FEATURE)
+    if "email_exclusions" in set(tools):
+        features.append(EXCLUSION_FEATURE)
     if not features:
         return ""
     return ("Jarvis features that run outside your reply:\n- " + "\n- ".join(features) + "\nIf the user asks, say "

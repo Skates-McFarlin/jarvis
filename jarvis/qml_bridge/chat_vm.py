@@ -321,7 +321,7 @@ class ChatVM(QObject):
     citationOpened = Signal(str, str, str)  # label, target, location
     editMessageRequested = Signal(str)  # text to populate in composer
     regenerateRequested = Signal(int)  # task_id
-    scrollToBottomRequested = Signal()
+    scrollToBottomRequested = Signal(bool)  # force: jump even if the user scrolled up
     conversationDeleted = Signal(int)  # task_id
 
     def __init__(
@@ -438,7 +438,7 @@ class ChatVM(QObject):
         self.activeTaskIdChanged.emit()
         self.activeTitleChanged.emit()
         self.messageCountChanged.emit()
-        self.scrollToBottomRequested.emit()
+        self.scrollToBottomRequested.emit(True)
         self._recompute_context_budget()
 
     @Slot()
@@ -497,7 +497,7 @@ class ChatVM(QObject):
         msg = TranscriptMessage.create("user", text, turn_id=turn_id)
         self._transcript_model.append_message(msg)
         self.messageCountChanged.emit()
-        self.scrollToBottomRequested.emit()
+        self.scrollToBottomRequested.emit(True)
         self._recompute_context_budget()
 
     def _recompute_context_budget(self) -> None:
@@ -576,7 +576,7 @@ class ChatVM(QObject):
             return
         self._transcript_model.start_streaming_assistant(turn_id, initial_status="Thinking")
         self.messageCountChanged.emit()
-        self.scrollToBottomRequested.emit()
+        self.scrollToBottomRequested.emit(False)
 
     @Slot(object)
     def _on_phase_changed(self, event: Any) -> None:
@@ -599,7 +599,7 @@ class ChatVM(QObject):
             self._transcript_model.start_streaming_assistant(turn_id, initial_status="Streaming")
             self.messageCountChanged.emit()
         self._transcript_model.append_streaming_delta(turn_id, text)
-        self.scrollToBottomRequested.emit()
+        self.scrollToBottomRequested.emit(False)
 
     @Slot(object)
     def _on_evidence_ready(self, event: Any) -> None:
@@ -642,7 +642,7 @@ class ChatVM(QObject):
             self.messageCountChanged.emit()
         card = PermissionCard.from_event(event)
         self._transcript_model.attach_permission_card(row, card)
-        self.scrollToBottomRequested.emit()
+        self.scrollToBottomRequested.emit(False)
 
     @Slot(object)
     def _on_permission_resolved(self, event: Any) -> None:
