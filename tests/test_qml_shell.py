@@ -420,19 +420,19 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
     app_state = qml_session.app_state
 
     # Switch to a MoE model and verify tuning metadata is exposed to QML
-    app_state.selectModel("gemma-4-26b-a4b")
+    app_state.selectModel("minicpm5-15b-a2.5b")
     assert _process_until(qapp, lambda: not app_state.modelSwitching)
 
     tuning = app_state.activeModelTuning
-    assert tuning["modelId"] == "gemma-4-26b-a4b"
+    assert tuning["modelId"] == "minicpm5-15b-a2.5b"
     assert tuning["isMoe"] is True
-    assert tuning["moeLayers"] == 30
+    assert tuning["moeLayers"] == 27
     assert tuning["contextLength"] >= 8192
 
     # Live preview returns fit summary and rejects out-of-range values
     preview_ok = app_state.previewModelTuning(
         {
-            "modelId": "gemma-4-26b-a4b",
+            "modelId": "minicpm5-15b-a2.5b",
             "contextLength": 16384,
             "gpuLayers": 99,
             "moeCpuOffloadAll": False,
@@ -444,14 +444,14 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
     assert preview_ok["error"] == ""
     assert preview_ok["fitSummary"]
 
-    preview_bad = app_state.previewModelTuning({"modelId": "gemma-4-26b-a4b", "contextLength": 999999})
+    preview_bad = app_state.previewModelTuning({"modelId": "minicpm5-15b-a2.5b", "contextLength": 999999})
     assert preview_bad["fitStatus"] == "error"
     assert preview_bad["error"]
 
     # Apply custom context + partial MoE GPU/CPU split
     app_state.applyModelTuning(
         {
-            "modelId": "gemma-4-26b-a4b",
+            "modelId": "minicpm5-15b-a2.5b",
             "contextLength": 16384,
             "gpuLayers": 99,
             "moeCpuOffloadAll": False,
@@ -472,7 +472,7 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
     assert updated["moeOverrideMode"] == "ot"
 
     # Reset restores hardware-tuned defaults (>= 8192 context)
-    app_state.resetModelTuning("gemma-4-26b-a4b")
+    app_state.resetModelTuning("minicpm5-15b-a2.5b")
     assert _process_until(qapp, lambda: not app_state.modelSwitching)
     restored = app_state.activeModelTuning
     assert restored["contextLength"] >= 8192

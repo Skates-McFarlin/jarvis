@@ -46,11 +46,8 @@ To use Ollama instead of step 3, run `ollama pull qwen3.5:9b` and set `backend =
 
 | Model | Download | Good for |
 | --- | --- | --- |
-| Gemma 4 E4B | 5.0 GB | Smaller graphics cards |
-| LFM2.5 8B-A1B | 5.2 GB | Text-only use |
 | Qwen 3.5 9B | 5.7 GB | A solid start with 8 GB of video memory |
 | MiniCPM5 15B-A2.5B | 9.1 GB | The default. Text only. Shares the work between an 8 GB graphics card and RAM |
-| Gemma 4 26B-A4B | 16.9 GB | Larger cards, or PCs with plenty of RAM |
 
 Models with image support also download a vision file of about 1 GB. The model picker shows each size and what is already downloaded.
 

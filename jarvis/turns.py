@@ -512,7 +512,7 @@ class Turns:
         profile = getattr(self, "active_model_profile", None)
         effective_ocr_only = bool(ocr_only)
         if profile is not None and not profile.effective_capabilities().vision:
-            # Text-only model (e.g. LFM2.5-8B-A1B) or disabled mmproj: disable vision attachment routing.
+            # Text-only model (e.g. MiniCPM5 15B-A2.5B) or disabled mmproj: disable vision attachment routing.
             effective_ocr_only = True
         service = self.screen or ScreenReview(self.config, self.state)
         reply = service.run(task_id, text, capture, audit=audit, cancel=cancel,

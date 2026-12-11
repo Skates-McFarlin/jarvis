@@ -38,14 +38,11 @@ _KV_TYPE_MULTIPLIER: dict[str, float] = {
 MODEL_ID_MINICPM_15B_MOE = "minicpm5-15b-a2.5b"
 MODEL_ID_QWEN_9B = "qwen-3.5-9b"
 MODEL_ID_ORNITH_9B = "ornith-1.0-9b"
-MODEL_ID_GEMMA_E4B = "gemma-4-e4b"
-MODEL_ID_LFM_8B_MOE = "lfm2.5-8b-a1b"
-MODEL_ID_GEMMA_26B_MOE = "gemma-4-26b-a4b"
 
 DEFAULT_MODEL_ID = MODEL_ID_MINICPM_15B_MOE
 
 # Former built-in models, removed from saved registries on load.
-RETIRED_MODEL_IDS = ("qwen-3.5-35b-a3b",)
+RETIRED_MODEL_IDS = ("qwen-3.5-35b-a3b", "gemma-4-e4b", "lfm2.5-8b-a1b", "gemma-4-26b-a4b")
 
 
 @dataclass(frozen=True)
@@ -708,7 +705,7 @@ def _vram_budget_mib(hardware: HardwareProfile) -> int:
 
 
 def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfile, ...]:
-    """Generate the 4 built-in model profile templates dynamically tuned to probed hardware."""
+    """Generate the 3 built-in model profile templates dynamically tuned to probed hardware."""
     vram_budget = _vram_budget_mib(hardware)
     has_gpu = vram_budget > 0
     threads = _recommended_cpu_threads(hardware)
@@ -844,233 +841,6 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         description="Dense 9B local assistant (Atomic-Chat Ornith 1.0) ready for fast 100% offline text and tool turns.",
     )
 
-    # 2. Gemma 4 E4B (compact dense multimodal: text/image/audio, 100% VRAM)
-    gemma_e4b_weights = 3100
-    gemma_e4b_mmproj = 750
-    gemma_e4b_layers = 34
-    if not has_gpu:
-        e4b_ngl, e4b_ctx, e4b_kv, e4b_mmproj = 0, 8192, "q8_0", "cpu"
-    elif vram_budget >= gemma_e4b_weights + gemma_e4b_mmproj + 1400:
-        e4b_ngl, e4b_ctx, e4b_mmproj = 99, 16384, "gpu"
-        e4b_kv = "f16" if vram_budget >= 7200 else "q8_0"
-    elif vram_budget >= gemma_e4b_weights + 800:
-        e4b_ngl, e4b_ctx, e4b_kv, e4b_mmproj = 99, 16384, "q8_0", "cpu"
-    else:
-        frac = max(0.0, (vram_budget - 500) / max(1, gemma_e4b_weights))
-        e4b_ngl = max(0, min(gemma_e4b_layers, int(gemma_e4b_layers * frac)))
-        e4b_ctx, e4b_kv, e4b_mmproj = 8192, "q8_0", "cpu"
-
-    gemma_e4b = ModelProfile(
-        id=MODEL_ID_GEMMA_E4B,
-        name="Gemma 4 E4B",
-        gguf_path="gemma-4-E4B-it-Q4_K_M.gguf",
-        mmproj_path="mmproj-gemma-4-E4B-f16.gguf",
-        architecture="dense",
-        capabilities=ModelCapabilities(vision=True, audio=True, tool_calling=True, thinking_mode=True),
-        max_context_limit=32768,
-        sampling=SamplingDefaults(
-            temperature=0.8,
-            top_p=0.95,
-            top_k=64,
-            max_tokens=512,
-            thinking_temperature=1.0,
-            thinking_top_p=0.95,
-            thinking_top_k=64,
-            thinking_max_tokens=1024,
-            chat_template=None,
-            reasoning_format="auto",
-            enable_thinking_kwarg="enable_thinking",
-        ),
-        tuning=ModelTuningConfig(
-            gpu_layers=e4b_ngl,
-            moe_cpu_offload_all=False,
-            moe_cpu_offload_layers=0,
-            mmproj_placement=e4b_mmproj,
-            context_length=e4b_ctx,
-            kv_cache_k=e4b_kv,
-            kv_cache_v=e4b_kv,
-            flash_attn=fa_default,
-            batch_size=512,
-            ubatch_size=512,
-            cpu_threads=threads,
-            use_mmap=True,
-            thinking_enabled=False,
-        ),
-        total_params_b=4.0,
-        active_params_b=4.0,
-        total_layers=gemma_e4b_layers,
-        moe_layers=0,
-        estimated_weights_mib=gemma_e4b_weights,
-        estimated_mmproj_mib=gemma_e4b_mmproj,
-        kv_bytes_per_token_f16=65536,
-        shared_weight_fraction=1.0,
-        description="Compact dense multimodal model (text, image, and audio) designed for 100% VRAM residency.",
-        download_repo="unsloth/gemma-4-E4B-it-GGUF",
-        download_gguf_file="gemma-4-E4B-it-Q4_K_M.gguf",
-        download_mmproj_file="mmproj-F16.gguf",
-    )
-
-    # 3. LFM2.5-8B-A1B (fast 100% VRAM MoE for quick turns, voice, and lightweight tool workflows)
-    lfm_weights = 4800
-    lfm_layers = 24
-    lfm_moe_layers = 24
-    lfm_kv = "q8_0"
-    if not has_gpu:
-        lfm_ngl, lfm_cpu_all, lfm_cpu_layers, lfm_ctx = 0, True, 0, 8192
-    elif vram_budget >= lfm_weights + 700:
-        lfm_ngl, lfm_cpu_all, lfm_cpu_layers = 99, False, 0
-        lfm_ctx = 16384 if vram_budget >= lfm_weights + 1000 else 8192
-    else:
-        # Dynamically spill just enough expert layers to fit probed VRAM.
-        shared_mib = int(lfm_weights * 0.25)
-        experts_mib = lfm_weights - shared_mib
-        avail_for_experts = max(0, vram_budget - shared_mib - 650)
-        if avail_for_experts <= 0:
-            lfm_ngl, lfm_cpu_all, lfm_cpu_layers = 99, True, 0
-        else:
-            keep_gpu_frac = min(1.0, avail_for_experts / max(1, experts_mib))
-            lfm_cpu_layers = max(1, min(lfm_moe_layers, int(math.ceil(lfm_moe_layers * (1.0 - keep_gpu_frac)))))
-            lfm_ngl, lfm_cpu_all = 99, False
-        lfm_ctx = 8192
-
-    lfm_moe = ModelProfile(
-        id=MODEL_ID_LFM_8B_MOE,
-        name="LFM2.5-8B-A1B",
-        gguf_path="LFM2.5-8B-A1B-Q4_K_M.gguf",
-        mmproj_path=None,
-        architecture="moe",
-        capabilities=ModelCapabilities(vision=False, audio=False, tool_calling=True, thinking_mode=False),
-        max_context_limit=32768,
-        sampling=SamplingDefaults(
-            temperature=0.3,
-            top_p=0.9,
-            top_k=40,
-            max_tokens=512,
-            thinking_temperature=0.3,
-            thinking_top_p=0.9,
-            thinking_top_k=40,
-            thinking_max_tokens=512,
-            chat_template=None,
-            reasoning_format=None,
-            enable_thinking_kwarg=None,
-        ),
-        tuning=ModelTuningConfig(
-            gpu_layers=lfm_ngl,
-            moe_cpu_offload_all=lfm_cpu_all,
-            moe_cpu_offload_layers=lfm_cpu_layers,
-            mmproj_placement="disabled",
-            context_length=lfm_ctx,
-            kv_cache_k=lfm_kv,
-            kv_cache_v=lfm_kv,
-            flash_attn=fa_default,
-            batch_size=512,
-            ubatch_size=512,
-            cpu_threads=threads,
-            use_mmap=True,
-            thinking_enabled=False,
-        ),
-        total_params_b=8.3,
-        active_params_b=1.5,
-        total_layers=lfm_layers,
-        moe_layers=lfm_moe_layers,
-        estimated_weights_mib=lfm_weights,
-        estimated_mmproj_mib=0,
-        kv_bytes_per_token_f16=49152,
-        shared_weight_fraction=0.25,
-        description="Fast text-only 100%-VRAM MoE (1.5B active) for quick turns, voice, and lightweight tool workflows.",
-        download_repo="LiquidAI/LFM2.5-8B-A1B-GGUF",
-        download_gguf_file="LFM2.5-8B-A1B-Q4_K_M.gguf",
-        download_mmproj_file=None,
-    )
-
-    # 4. Gemma 4 26B-A4B (heavy multimodal MoE, dynamically split GPU/RAM based on probed VRAM)
-    gemma26_weights = 14800
-    gemma26_mmproj = 900
-    gemma26_layers = 30
-    gemma26_moe_layers = 30
-    gemma26_shared_frac = 0.22
-    gemma26_shared_mib = int(gemma26_weights * gemma26_shared_frac)  # ~3256 MiB
-    gemma26_experts_mib = gemma26_weights - gemma26_shared_mib  # ~11544 MiB
-
-    if not has_gpu:
-        g26_ngl, g26_cpu_all, g26_cpu_layers = 0, True, 0
-        g26_mmproj, g26_ctx, g26_kv = "cpu", 8192, "q8_0"
-    elif vram_budget >= gemma26_weights + gemma26_mmproj + 1800:
-        # High-VRAM GPU (e.g., 20-24+ GB): fits 100% in VRAM.
-        g26_ngl, g26_cpu_all, g26_cpu_layers = 99, False, 0
-        g26_mmproj, g26_ctx, g26_kv = "gpu", 16384, "q8_0"
-    elif vram_budget >= gemma26_shared_mib + 1600:
-        # Mid-VRAM GPU: keep attention & shared layers on GPU, spill routed experts to system RAM.
-        avail_for_experts = max(0, vram_budget - gemma26_shared_mib - 1500)
-        if avail_for_experts >= int(gemma26_experts_mib * 0.25):
-            # Enough VRAM to keep some expert layers on GPU; spill the rest via --n-cpu-moe.
-            keep_frac = min(0.95, avail_for_experts / max(1, gemma26_experts_mib))
-            g26_cpu_layers = max(1, min(gemma26_moe_layers, int(math.ceil(gemma26_moe_layers * (1.0 - keep_frac)))))
-            g26_ngl, g26_cpu_all = 99, False
-            g26_mmproj = "cpu"
-        else:
-            # Spill all routed experts to CPU RAM (--cpu-moe), keep attention/shared + KV on GPU.
-            g26_ngl, g26_cpu_all, g26_cpu_layers = 99, True, 0
-            g26_mmproj = "cpu" if hardware.ram_available_mib >= 12_000 else "ondemand"
-        g26_ctx = 8192
-        g26_kv = "q8_0"
-    else:
-        # Low-VRAM GPU: partial shared offload + all experts on CPU.
-        frac = max(0.0, (vram_budget - 600) / max(1, gemma26_shared_mib))
-        g26_ngl = max(0, min(gemma26_layers, int(gemma26_layers * frac)))
-        g26_cpu_all, g26_cpu_layers = True, 0
-        g26_mmproj, g26_ctx, g26_kv = "ondemand", 8192, "q8_0"
-
-    gemma_26b = ModelProfile(
-        id=MODEL_ID_GEMMA_26B_MOE,
-        name="Gemma 4 26B-A4B",
-        gguf_path="gemma-4-26B-A4B-it-Q4_K_M.gguf",
-        mmproj_path="mmproj-gemma-4-26B-f16.gguf",
-        architecture="moe",
-        capabilities=ModelCapabilities(vision=True, audio=False, tool_calling=True, thinking_mode=True),
-        max_context_limit=32768,
-        sampling=SamplingDefaults(
-            temperature=0.8,
-            top_p=0.95,
-            top_k=64,
-            max_tokens=1024,
-            thinking_temperature=1.0,
-            thinking_top_p=0.95,
-            thinking_top_k=64,
-            thinking_max_tokens=2048,
-            chat_template=None,
-            reasoning_format="auto",
-            enable_thinking_kwarg="enable_thinking",
-        ),
-        tuning=ModelTuningConfig(
-            gpu_layers=g26_ngl,
-            moe_cpu_offload_all=g26_cpu_all,
-            moe_cpu_offload_layers=g26_cpu_layers,
-            mmproj_placement=g26_mmproj,
-            context_length=g26_ctx,
-            kv_cache_k=g26_kv,
-            kv_cache_v=g26_kv,
-            flash_attn="on" if has_gpu else "off",
-            batch_size=512,
-            ubatch_size=256,
-            cpu_threads=threads,
-            use_mmap=True,
-            thinking_enabled=False,
-        ),
-        total_params_b=26.0,
-        active_params_b=4.0,
-        total_layers=gemma26_layers,
-        moe_layers=gemma26_moe_layers,
-        estimated_weights_mib=gemma26_weights,
-        estimated_mmproj_mib=gemma26_mmproj,
-        kv_bytes_per_token_f16=196608,
-        shared_weight_fraction=gemma26_shared_frac,
-        description="Heavy multimodal MoE (4B active) with attention/shared layers on GPU and routed experts offloaded to RAM when VRAM is limited.",
-        download_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
-        download_gguf_file="gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
-        download_mmproj_file="mmproj-F16.gguf",
-    )
-
     # 0. MiniCPM5-15B-A2.5B MoE (default: 15B total / 2.5B active, hybrid GPU/CPU MoE)
     # Requires llama.cpp b12847 or later.
     minicpm_weights = 8694
@@ -1141,7 +911,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         download_mmproj_file=None,
     )
 
-    return (minicpm_15b_moe, qwen, ornith, gemma_e4b, lfm_moe, gemma_26b)
+    return (minicpm_15b_moe, qwen, ornith)
 
 
 # ----------------------------------------------------------------------
@@ -1151,9 +921,6 @@ _DISCOVERY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (MODEL_ID_MINICPM_15B_MOE, ("minicpm5-15b-a2.5b", "minicpm5-15b-a2_5b")),
     (MODEL_ID_QWEN_9B, ("qwen3.5-9b", "qwen3_5-9b", "qwen3.5_9b", "qwen-3.5-9b")),
     (MODEL_ID_ORNITH_9B, ("ornith-1.0-9b", "ornith-9b", "ornith_9b", "ornith")),
-    (MODEL_ID_GEMMA_E4B, ("gemma-4-e4b", "gemma_4_e4b", "gemma4-e4b")),
-    (MODEL_ID_LFM_8B_MOE, ("lfm2.5-8b-a1b", "lfm2_5-8b-a1b", "lfm2.5_8b")),
-    (MODEL_ID_GEMMA_26B_MOE, ("gemma-4-26b-a4b", "gemma_4_26b_a4b", "gemma4-26b")),
 )
 
 
@@ -1193,8 +960,6 @@ def _pick_companion_mmproj(folder: Path, model_id: str) -> Path | None:
         return direct
     preferred_names = {
         MODEL_ID_QWEN_9B: ("mmproj-f16.gguf", "mmproj-qwen"),
-        MODEL_ID_GEMMA_E4B: ("mmproj-gemma-4-e4b",),
-        MODEL_ID_GEMMA_26B_MOE: ("mmproj-gemma-4-26b",),
     }
     candidates = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".gguf" and "mmproj" in p.name.lower()]
     if not candidates:
@@ -1225,7 +990,7 @@ def discover_local_model_files(
         except OSError:
             continue
 
-        # 1. Direct .gguf files inside root (e.g. ~/JarvisModels/gemma-4-E4B-it-Q4_K_M.gguf)
+        # 1. Direct .gguf files inside root (e.g. ~/JarvisModels/Qwen3.5-9B-Q4_K_M.gguf)
         for item in entries:
             if not item.is_file() or item.suffix.lower() != ".gguf":
                 continue
@@ -1414,9 +1179,6 @@ class ModelRegistry:
                 MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
-                MODEL_ID_GEMMA_E4B,
-                MODEL_ID_LFM_8B_MOE,
-                MODEL_ID_GEMMA_26B_MOE,
             ]
             ordered = [self._profiles[mid] for mid in order if mid in self._profiles]
             extras = [p for mid, p in sorted(self._profiles.items()) if mid not in order]

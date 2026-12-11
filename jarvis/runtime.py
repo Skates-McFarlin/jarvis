@@ -49,7 +49,7 @@ def merge_consecutive_user(messages):
     """Join back-to-back plain user messages into one, keeping their order.
 
     Jarvis sends the turn note, the request and untrusted data blocks as separate user messages. Some chat
-    templates (the Gemma family among them) reject two user messages in a row, so they go to the server as one.
+    templates reject two user messages in a row, so they go to the server as one.
     """
     merged = []
     for msg in messages:
