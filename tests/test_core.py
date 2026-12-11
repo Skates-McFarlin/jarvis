@@ -12,7 +12,7 @@ from jarvis.hardware import read_placement
 from jarvis.diagnostics import request_dump_summary
 from jarvis.prompt_boundary import ToolMarkupStream, find_tool_markup, strip_tool_markup, tool_markup_names
 from jarvis.request_dump import KEEP, RequestDumper, dump_dir, dump_enabled, request_scope
-from jarvis.runtime import Llama, Result, make_runtime
+from jarvis.runtime import CUT_OFF_MARKER, Llama, Result, make_runtime
 from jarvis.session_state import HEADER, SESSION_STATE_LIMIT, draft_root, render, session_state
 from jarvis.state import State
 from jarvis.suite import cancellation, lifecycle, load_fixture, probe
@@ -115,13 +115,20 @@ class LocalCoreTests(unittest.TestCase):
         self.assertEqual(self.state.snapshot(task, 1)[2], [])
         self.assertEqual(self.state.status()["completed"], 0)
 
-    def test_broken_or_truncated_stream_does_not_save(self):
+    def test_broken_stream_does_not_save_and_cut_off_reply_saves_marked(self):
         task = self.state.create("admin", "Goal")
         with self.assertRaisesRegex(JarvisError, "before its terminal event"):
             self.core.ask(task, "break stream", "fast")
+        self.assertEqual(self.state.snapshot(task, 1)[2], [])
         result = self.core.ask(task, "truncate stream", "fast")
         self.assertEqual(result.finish_reason, "length")
-        self.assertEqual(self.state.snapshot(task, 1)[2], [])
+        self.assertTrue(result.cut_off)
+        history = self.state.snapshot(task, 1)[2]
+        self.assertEqual([row["user_text"] for row in history], ["truncate stream"])
+        self.assertEqual(history[0]["final_text"], f"{result.text.rstrip()}\n\n{CUT_OFF_MARKER}")
+        self.core.ask(task, "next question", "fast")
+        sent = self.server.requests[-1][1]["messages"]
+        self.assertEqual(sent[-2], {"role": "assistant", "content": history[0]["final_text"]})
         self.state.update(task, {}, "canceled")
         with self.assertRaises(JarvisError):
             self.state.complete(task)

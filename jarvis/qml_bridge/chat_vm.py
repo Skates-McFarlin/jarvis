@@ -19,6 +19,9 @@ from ..ui.tokens import DARK_THEME, HIGH_CONTRAST_THEME, LIGHT_THEME, ThemeToken
 from ..ui.transcript_model import TranscriptListModel, TranscriptMessage
 from ..ui.turn_elements import CitationItem, PermissionCard, ProposedFileChange, ToolActivityItem
 
+# Shown under a reply that stopped at the output token limit. ChatStream.qml matches this text.
+CUT_OFF_STATUS = "Cut off at the length limit"
+
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
 
@@ -660,9 +663,10 @@ class ChatVM(QObject):
             self._background_run_turn_ids.discard(turn_id)
             return
         final_text = getattr(event, "text", None) or getattr(event, "final_text", None)
-        if turn_id:
-            self._transcript_model.finish_streaming(turn_id, final_text=final_text, status="")
         result = getattr(event, "result", None)
+        status = CUT_OFF_STATUS if getattr(result, "cut_off", False) is True else ""
+        if turn_id:
+            self._transcript_model.finish_streaming(turn_id, final_text=final_text, status=status)
         usage = getattr(result, "usage", None) if result is not None else None
         has_usage = isinstance(usage, dict) and bool(
             usage.get("total_tokens")

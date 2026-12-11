@@ -220,6 +220,15 @@ Item {
                         }
                     }
 
+                    // Notice for a reply that stopped at the output token limit (status set by ChatVM)
+                    PillBadge {
+                        visible: !msgDelegate.msgIsStreaming && model.status === "Cut off at the length limit"
+                        text: "Cut off at the length limit"
+                        iconName: "warning"
+                        tone: "warning"
+                        tooltipText: "The reply reached the output token limit and is incomplete."
+                    }
+
                     // Inline Approval Card (diffs, checks, UIA action preview)
                     DiffCard {
                         visible: msgDelegate.msgHasPermission

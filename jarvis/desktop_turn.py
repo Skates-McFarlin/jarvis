@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .config import JarvisError
+from .runtime import cut_off_text
 from .runtime_events import EventEmitter
 from .state import _UNSET
 from .tool_flow import Receipt
@@ -168,10 +169,14 @@ class DesktopTurn:
                 self.links.extend(added_web)
                 if self._emitter is not None:
                     self._emitter.evidence_ready(tuple(added_web))
-            if self.links and getattr(self.result, "usable", False) and not self.cancel.is_set():
-                turns.state.save_reference_turn(self.task_id, self.prompt, self.result.text,
-                                                serialize_links(self.links),
-                                                parent_turn_id=self.parent_turn_id)
+            if self.links and not self.cancel.is_set():
+                saved = (self.result.text if getattr(self.result, "usable", False)
+                         else cut_off_text(self.result.text) if getattr(self.result, "cut_off", False)
+                         else None)
+                if saved is not None:
+                    turns.state.save_reference_turn(self.task_id, self.prompt, saved,
+                                                    serialize_links(self.links),
+                                                    parent_turn_id=self.parent_turn_id)
             if isinstance(self.result, Receipt):
                 receipt_text = self.result.display_text()
                 self._chunk(receipt_text)

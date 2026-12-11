@@ -92,6 +92,19 @@ class Result:
     def usable(self):
         return not self.canceled and self.finish_reason in {"stop", "eos"} and bool(self.text.strip())
 
+    @property
+    def cut_off(self):
+        """The reply stopped at the output token limit after the user saw some of it."""
+        return not self.canceled and self.finish_reason == "length" and bool(self.text.strip())
+
+
+CUT_OFF_MARKER = "(cut off)"
+
+
+def cut_off_text(text):
+    """History text for a reply cut off at the length limit, so later turns know it is incomplete."""
+    return f"{text.rstrip()}\n\n{CUT_OFF_MARKER}"
+
 
 def sse(response):
     data = []

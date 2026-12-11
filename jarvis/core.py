@@ -38,7 +38,7 @@ from .prompt_boundary import (
     untrusted_message,
 )
 from .routing import normalize_interaction_mode
-from .runtime import Runtime, RuntimeRecoveryEvent
+from .runtime import Runtime, RuntimeRecoveryEvent, cut_off_text
 from .session_state import draft_root, session_state
 from .state import State, _UNSET
 from .system_one import filter_retrieved_evidence
@@ -608,8 +608,13 @@ class Core:
                 if guard:
                     reply = self._guard_tool_markup(task_id, messages, reply, resolved_mode, mode_cfg, stream,
                                                     text_cb, options)
-                if reply.usable and evidence_query is None and (cancel is None or not cancel.is_set()):
-                    self.state.save_turn(task, generation, text, reply.text, parent_turn_id=parent_turn_id)
+                if evidence_query is None and (cancel is None or not cancel.is_set()):
+                    if reply.usable:
+                        self.state.save_turn(task, generation, text, reply.text, parent_turn_id=parent_turn_id)
+                    elif reply.cut_off:
+                        # The user read this reply, so later turns need it, marked as incomplete.
+                        self.state.save_turn(task, generation, text, cut_off_text(reply.text),
+                                             parent_turn_id=parent_turn_id)
                 return reply
             except Exception as exc:
                 if cancel is not None and cancel.is_set():

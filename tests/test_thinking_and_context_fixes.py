@@ -109,6 +109,28 @@ class TestThinkingAndContextFixes(unittest.TestCase):
         self.assertEqual(app_state.contextUsedTokens, 2070)
         self.assertGreater(app_state.contextUsageRatio, 0.08)
 
+    def test_cut_off_reply_completes_and_chat_vm_marks_it(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from jarvis.qml_bridge.app_state import AppState
+        from jarvis.qml_bridge.chat_vm import CUT_OFF_STATUS, ChatVM
+
+        events = []
+        reply = Result(text="Week 1: basics. Week 2:", finish_reason="length")
+        turn = DesktopTurn(_FakeTurns(reply), 1, "Design a 6-week curriculum", on_event=events.append)
+        turn.thread.join(timeout=5.0)
+        completed = [e for e in events if isinstance(e, RunCompletedEvent)]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual([e for e in events if isinstance(e, RunErrorEvent)], [])
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        chat_vm = ChatVM(context=None, app_state=AppState())
+        for turn_id, event_reply in (("cut", reply), ("whole", replace(reply, finish_reason="stop"))):
+            chat_vm._transcript_model.start_streaming_assistant(turn_id, initial_status="Thinking")
+            chat_vm._on_run_completed(replace(completed[0], turn_id=turn_id, result=event_reply))
+        self.assertEqual(chat_vm._transcript_model.message_at(0).status, CUT_OFF_STATUS)
+        self.assertEqual(chat_vm._transcript_model.message_at(1).status, "")
+        self.assertIn('"' + CUT_OFF_STATUS + '"', (Path(__file__).resolve().parents[1] / "jarvis/qml/views/ChatStream.qml").read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

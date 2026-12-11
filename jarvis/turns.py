@@ -488,7 +488,7 @@ class Turns:
                 self.config = core.config
                 if core.last_recovery is not None:
                     self.last_recovery = core.last_recovery
-        if offline and isinstance(reply, Result) and reply.usable:
+        if offline and isinstance(reply, Result) and (reply.usable or reply.cut_off):
             reply = replace(reply, text=OFFLINE_NOTICE + reply.text)
         return reply
 
