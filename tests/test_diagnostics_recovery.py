@@ -184,7 +184,7 @@ class RuntimeFailureRecoveryTests(unittest.TestCase):
         return runtime, estimates
 
     def _fill_history(self):
-        long_reply = "Status detail line with several words in it. " * 80
+        long_reply = "Status detail line with several words in it. " * 45
         core = Core(self.config, self.state, _ScriptedRuntime([long_reply] * 4))
         for i in range(4):
             core.ask(self.task, f"Question {i} " + "about the project status " * 40, "fast")

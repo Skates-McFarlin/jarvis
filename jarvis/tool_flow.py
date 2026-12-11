@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from .cancellation import check_turn
 from .config import JarvisError, ROLES
 from .context_budget import (
+    PROMPT_BYTES_PER_TOKEN,
     ContextBudgetAllocator,
     ContextBudgetPlan,
     estimate_json_tokens,
@@ -449,7 +450,7 @@ class ToolFlow:
             )
         if len(evidence_msg["content"].encode("utf-8")) > room:
             # Retry deterministic fit against exact remaining byte room if needed.
-            tight_tokens = max(0, (room - 120) // 3)
+            tight_tokens = max(0, (room - 120) // PROMPT_BYTES_PER_TOKEN)
             fitted_source, tool_truncated = fit_tool_output(source, tight_tokens, query=text)
             if call_id is None:
                 evidence_msg = untrusted_message(

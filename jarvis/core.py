@@ -264,12 +264,10 @@ class Core:
         bare_system["content"] = ensure_untrusted_policy(bare_system["content"])
         note_tokens = estimate_message_tokens(note) if note else 0
 
+        # The token estimate is the real limit. A configured byte cap below what the context window holds
+        # would only leave tokens unused.
         effective_max_prompt_bytes = max(
-            self.config.max_prompt_bytes,
-            dynamic_max_prompt_bytes(self.config.context, mode_cfg.max_tokens)
-            if self.config.context > 4096
-            else self.config.max_prompt_bytes,
-        )
+            self.config.max_prompt_bytes, dynamic_max_prompt_bytes(self.config.context, mode_cfg.max_tokens))
         window = self.config.context
         if context_limit is not None and context_limit < window:
             effective_max_prompt_bytes = max(1024, effective_max_prompt_bytes * context_limit // window)

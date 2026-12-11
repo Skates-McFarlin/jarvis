@@ -19,6 +19,7 @@ from jarvis.context_budget import (
     ContextBudgetAllocator,
     VISION_IMAGE_TOKENS,
     estimate_messages_tokens,
+    _hard_trim_to_tokens,
     estimate_tokens,
     fit_attachments,
     fit_history,
@@ -270,6 +271,28 @@ class AdaptiveRoutingPolicyTests(unittest.TestCase):
 
 class DeterministicContextBudgetTests(unittest.TestCase):
     """Verify explicit token-budget allocation and overflow truncation/summarization priority."""
+
+    def test_token_estimate_is_not_below_measured_counts(self) -> None:
+        # Token counts from llama-tokenize with Ornith 1.0, whose Qwen 3.5 tokenizer splits numbers into digits.
+        measured = {
+            "Hello world, 12345.\n": 11,
+            "| Line 0 | 10,703 | 9,595 | 59,329 | 6,734 | 713,940 |": 44,
+            '    "qty": 3651,\n    "price": 15682.546124542248,\n': 36,
+        }
+        for text, tokens in measured.items():
+            with self.subTest(text=text):
+                self.assertGreaterEqual(estimate_tokens(text), tokens)
+        self.assertEqual(estimate_tokens("1234567890"), 10)
+
+    def test_token_estimate_uses_more_of_the_budget_for_prose(self) -> None:
+        prose = "The ferry leaves the north pier every morning and returns before the evening crowds arrive. " * 20
+        self.assertLess(estimate_tokens(prose), len(prose.encode("utf-8")) / 3.5)
+
+    def test_hard_trim_keeps_number_heavy_text_within_its_estimate(self) -> None:
+        digits = " ".join(str(10**8 + n) for n in range(400))
+        trimmed = _hard_trim_to_tokens(digits, 200)
+        self.assertTrue(trimmed.endswith("[truncated]"))
+        self.assertLessEqual(estimate_tokens(trimmed), 200)
 
     def test_allocator_respects_qwen_context_limit_and_redistributes_deterministically(self) -> None:
         allocator = ContextBudgetAllocator(

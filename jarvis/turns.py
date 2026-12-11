@@ -12,6 +12,7 @@ from pydantic import Field, ValidationError
 from .cancellation import check_turn
 from .config import JarvisError
 from .context_budget import (
+    PROMPT_BYTES_PER_TOKEN,
     ContextBudgetAllocator,
     ContextBudgetPlan,
     estimate_message_tokens,
@@ -574,12 +575,19 @@ class Turns:
                 {"system": system_tokens, "knowledge": allocator.available_input_tokens},
                 reserved_user_tokens=user_tokens,
             )
-            # UTF-8 bytes conservatively bound Qwen BPE tokens. Reserve output, chat framing, and delimiters.
-            token_byte_limit = max(0, (buckets["knowledge"] - 32) * 3)
-            raw_byte_limit = min(self.config.max_prompt_bytes, (self.config.context - mode_cfg.max_tokens) * 3)
+            # Start from the most bytes the knowledge bucket could hold, then shrink until the token estimate
+            # fits: number-heavy pages cost far more tokens per byte than prose. Reserve framing and delimiters.
+            knowledge_tokens = buckets["knowledge"] - 32
+            token_byte_limit = max(0, knowledge_tokens * PROMPT_BYTES_PER_TOKEN)
+            raw_byte_limit = min(self.config.max_prompt_bytes,
+                                 (self.config.context - mode_cfg.max_tokens) * PROMPT_BYTES_PER_TOKEN)
             raw_budget = raw_byte_limit - len((system["content"] + text + heading).encode("utf-8")) - 384
             budget = min(raw_budget, token_byte_limit) if raw_budget > 0 else raw_budget
             packet = source_packet(pages, budget)
+            while packet and estimate_message_tokens(
+                    untrusted_message(packet, source="webpage", label=heading)) > knowledge_tokens:
+                budget = budget * 3 // 4
+                packet = source_packet(pages, budget)
             if packet:
                 supplied = {source.id: replace(source, passage=packet[source.id]["passage"])
                             for source in pages if source.id in packet}
