@@ -34,6 +34,20 @@ _KV_TYPE_MULTIPLIER: dict[str, float] = {
     "q4_0": 0.28,
 }
 
+# Qwen 3.5 9B layers alternate three linear-attention layers with one full-attention layer, and
+# only the 8 full-attention layers keep a per-token cache: 8 layers x 4 KV heads x (256 + 256) x 2 bytes.
+_QWEN35_9B_KV_BYTES_PER_TOKEN_F16 = 8 * 4 * (256 + 256) * 2
+
+# GPU compute buffer plus driver overhead. llama.cpp reported compute buffers of 112 MiB (Ornith 1.0
+# 9B, 8K context, ubatch 512) and 193 MiB (MiniCPM5, 24K, ubatch 256) on CUDA with flash attention,
+# and nvidia-smi showed 27-50 MiB more in use than llama.cpp's own total. Scaling above ubatch 512
+# and the factor without flash attention are assumptions, not measured.
+_GPU_COMPUTE_MIB = 256
+_NO_FLASH_ATTN_COMPUTE_FACTOR = 2.0
+
+# A load estimated above this share of the GPU's total VRAM cannot fit even with nothing else on the card.
+_VRAM_TOTAL_LIMIT = 0.96
+
 # Built-in model IDs in preferred display order.
 MODEL_ID_MINICPM_15B_MOE = "minicpm5-15b-a2.5b"
 MODEL_ID_QWEN_9B = "qwen-3.5-9b"
@@ -206,6 +220,10 @@ class ModelProfile:
     estimated_mmproj_mib: int = 0
     kv_bytes_per_token_f16: int = 131072
     shared_weight_fraction: float = 1.0
+    # Weights llama.cpp keeps in RAM whatever -ngl says: the token embedding table.
+    cpu_resident_weights_mib: int = 0
+    # Fixed per-sequence state of recurrent (linear-attention) layers, independent of context size.
+    recurrent_state_mib: int = 0
     description: str = ""
     download_repo: str | None = None
     download_gguf_file: str | None = None
@@ -406,6 +424,8 @@ class ModelProfile:
             "estimated_mmproj_mib": self.estimated_mmproj_mib,
             "kv_bytes_per_token_f16": self.kv_bytes_per_token_f16,
             "shared_weight_fraction": self.shared_weight_fraction,
+            "cpu_resident_weights_mib": self.cpu_resident_weights_mib,
+            "recurrent_state_mib": self.recurrent_state_mib,
             "description": self.description,
             "download_repo": self.download_repo,
             "download_gguf_file": self.download_gguf_file,
@@ -432,6 +452,8 @@ class ModelProfile:
             estimated_mmproj_mib=int(data.get("estimated_mmproj_mib", 0)),
             kv_bytes_per_token_f16=int(data.get("kv_bytes_per_token_f16", 131072)),
             shared_weight_fraction=float(data.get("shared_weight_fraction", 1.0)),
+            cpu_resident_weights_mib=int(data.get("cpu_resident_weights_mib", 0)),
+            recurrent_state_mib=int(data.get("recurrent_state_mib", 0)),
             description=str(data.get("description", "")),
             download_repo=str(data["download_repo"]) if data.get("download_repo") else None,
             download_gguf_file=str(data["download_gguf_file"]) if data.get("download_gguf_file") else None,
@@ -468,6 +490,37 @@ class MemoryFitEstimate:
     @property
     def fits_comfortably(self) -> bool:
         return self.overall_status == "ok"
+
+    @property
+    def exceeds_capacity(self) -> bool:
+        """True when the load is over the hardware's total size, so freeing memory first cannot help."""
+        if self.ram_status == "oom_risk":
+            return True
+        return (
+            self.vram_status == "oom_risk"
+            and self.probed_vram_total_mib > 0
+            and self.estimated_vram_mib > int(self.probed_vram_total_mib * _VRAM_TOTAL_LIMIT)
+        )
+
+    def over_limit_message(self, model_name: str) -> str:
+        """One sentence for the user on why a load of model_name was not started."""
+        if self.vram_status == "oom_risk":
+            what, need = "VRAM", self.estimated_vram_mib
+            over_total = self.probed_vram_total_mib > 0 and need > int(
+                self.probed_vram_total_mib * _VRAM_TOTAL_LIMIT
+            )
+            if over_total:
+                have = f"the GPU has {self.probed_vram_total_mib / 1024.0:.1f} GiB"
+            else:
+                have = f"only {self.probed_vram_free_mib / 1024.0:.1f} GiB is free"
+        else:
+            what, need = "RAM", self.estimated_ram_mib
+            have = f"the machine has {self.probed_ram_total_mib / 1024.0:.1f} GiB"
+        return (
+            f"{model_name} needs about {need / 1024.0:.1f} GiB of {what} with these settings, "
+            f"but {have}. "
+            "Lower the context size or GPU layers, or offload MoE experts to the CPU."
+        )
 
     def summary_text(self) -> str:
         vram_est = f"{self.estimated_vram_mib / 1024.0:.2f} GiB"
@@ -518,10 +571,11 @@ def estimate_memory_fit(
     total_layers = max(1, profile.total_layers)
     gpu_layer_frac = min(1.0, max(0, t.gpu_layers) / total_layers) if use_gpu else 0.0
 
-    # 1. Model weight placement (Dense vs. MoE)
+    # 1. Model weight placement (Dense vs. MoE). The token embedding table stays in RAM whatever -ngl says.
+    resident_mib = min(weights_mib, max(0, profile.cpu_resident_weights_mib))
     if profile.is_moe:
         shared_frac = max(0.05, min(0.95, profile.shared_weight_fraction))
-        shared_mib = weights_mib * shared_frac
+        shared_mib = max(0.0, weights_mib * shared_frac - resident_mib)
         experts_mib = weights_mib * (1.0 - shared_frac)
 
         shared_vram = shared_mib * gpu_layer_frac
@@ -535,7 +589,10 @@ def estimate_memory_fit(
             experts_ram = experts_mib
         elif t.moe_cpu_offload_layers > 0:
             moe_total = max(1, profile.moe_layers or total_layers)
-            cpu_expert_frac = min(1.0, max(0, t.moe_cpu_offload_layers) / moe_total)
+            # --n-cpu-moe N counts blocks from the first, and leading dense blocks have no experts to move.
+            leading_dense = max(0, total_layers - moe_total)
+            cpu_moe_layers = max(0, t.moe_cpu_offload_layers - leading_dense)
+            cpu_expert_frac = min(1.0, cpu_moe_layers / moe_total)
             gpu_expert_frac = max(0.0, (1.0 - cpu_expert_frac) * gpu_layer_frac)
             experts_vram = experts_mib * gpu_expert_frac
             experts_ram = experts_mib * (1.0 - gpu_expert_frac)
@@ -544,10 +601,11 @@ def estimate_memory_fit(
             experts_ram = experts_mib * (1.0 - gpu_layer_frac)
 
         weights_vram_mib = int(round(shared_vram + experts_vram))
-        weights_ram_mib = int(round(shared_ram + experts_ram))
+        weights_ram_mib = int(round(shared_ram + experts_ram + resident_mib))
     else:
-        weights_vram_mib = int(round(weights_mib * gpu_layer_frac))
-        weights_ram_mib = int(round(weights_mib * (1.0 - gpu_layer_frac)))
+        layer_weights_mib = weights_mib - resident_mib
+        weights_vram_mib = int(round(layer_weights_mib * gpu_layer_frac))
+        weights_ram_mib = int(round(layer_weights_mib * (1.0 - gpu_layer_frac) + resident_mib))
 
     # When mmap is disabled, llama.cpp buffers weights in RAM before/during transfer.
     if not t.use_mmap and weights_vram_mib > 0:
@@ -560,6 +618,7 @@ def estimate_memory_fit(
     kv_total_mib = int(
         math.ceil((profile.kv_bytes_per_token_f16 * t.context_length * avg_kv_mult) / (1024 * 1024))
     )
+    kv_total_mib += max(0, profile.recurrent_state_mib)
     if use_gpu:
         kv_vram_mib = int(round(kv_total_mib * gpu_layer_frac))
         kv_ram_mib = kv_total_mib - kv_vram_mib
@@ -590,7 +649,11 @@ def estimate_memory_fit(
     batch_factor = max(0.5, (t.batch_size / 512.0) * 0.65 + (t.ubatch_size / 512.0) * 0.35)
     base_compute_mib = int(round((180 + profile.active_params_b * 28.0) * fa_factor * batch_factor))
     if use_gpu:
-        compute_vram_mib = base_compute_mib + 220  # CUDA/Vulkan context + graph buffers
+        compute_vram_mib = int(round(
+            _GPU_COMPUTE_MIB
+            * max(1.0, t.ubatch_size / 512.0)
+            * (_NO_FLASH_ATTN_COMPUTE_FACTOR if t.flash_attn == "off" else 1.0)
+        ))
         compute_ram_mib = 280 + (120 if weights_ram_mib > 0 else 0)
     else:
         compute_vram_mib = 0
@@ -612,7 +675,7 @@ def estimate_memory_fit(
     # Dynamic VRAM status (relative to live probed VRAM — zero hardcoded ceilings).
     if not use_gpu:
         vram_status = "cpu_only"
-    elif probed_vram_total > 0 and est_vram > int(probed_vram_total * 0.96):
+    elif probed_vram_total > 0 and est_vram > int(probed_vram_total * _VRAM_TOTAL_LIMIT):
         vram_status = "oom_risk"
         warnings.append(
             f"Estimated VRAM ({est_vram} MiB) exceeds total GPU VRAM ({probed_vram_total} MiB). "
@@ -704,6 +767,22 @@ def _vram_budget_mib(hardware: HardwareProfile) -> int:
     return total_cap
 
 
+# Facts about a built-in model's file that the memory estimate uses. Unlike tuning, they are not
+# the user's to change, so saved profiles take them from the current build.
+_MODEL_SHAPE_FIELDS = (
+    "total_params_b",
+    "active_params_b",
+    "total_layers",
+    "moe_layers",
+    "estimated_weights_mib",
+    "estimated_mmproj_mib",
+    "kv_bytes_per_token_f16",
+    "shared_weight_fraction",
+    "cpu_resident_weights_mib",
+    "recurrent_state_mib",
+)
+
+
 def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfile, ...]:
     """Generate the 3 built-in model profile templates dynamically tuned to probed hardware."""
     vram_budget = _vram_budget_mib(hardware)
@@ -713,7 +792,9 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
 
     # 1. Qwen 3.5 9B (dense daily driver, 100% VRAM when GPU budget allows)
     qwen_weights = 5500
-    qwen_layers = 36
+    # The layer count, cache size, embedding and recurrent-state figures were not read from the Qwen
+    # file: they are assumed equal to Ornith 1.0 9B, which has the same qwen35 architecture.
+    qwen_layers = 32
     if not has_gpu:
         qwen_ngl = 0
         qwen_ctx = 8192 if hardware.ram_available_mib >= 8192 else 4096
@@ -769,8 +850,10 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         moe_layers=0,
         estimated_weights_mib=qwen_weights,
         estimated_mmproj_mib=880,
-        kv_bytes_per_token_f16=131072,
+        kv_bytes_per_token_f16=_QWEN35_9B_KV_BYTES_PER_TOKEN_F16,
         shared_weight_fraction=1.0,
+        cpu_resident_weights_mib=546,
+        recurrent_state_mib=50,
         description="Dense daily driver (100% VRAM when headroom allows) with tool calling and optional thinking mode.",
         download_repo="unsloth/Qwen3.5-9B-GGUF",
         download_gguf_file="Qwen3.5-9B-Q4_K_M.gguf",
@@ -779,7 +862,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
 
     # 1b. Ornith 1.0 9B (dense general assistant, 100% VRAM when GPU budget allows)
     ornith_weights = 5368
-    ornith_layers = 36
+    ornith_layers = 32  # qwen35.block_count in the GGUF
     if not has_gpu:
         ornith_ngl = 0
         ornith_ctx = 8192 if hardware.ram_available_mib >= 8192 else 4096
@@ -836,8 +919,12 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         moe_layers=0,
         estimated_weights_mib=ornith_weights,
         estimated_mmproj_mib=0,
-        kv_bytes_per_token_f16=131072,
+        kv_bytes_per_token_f16=_QWEN35_9B_KV_BYTES_PER_TOKEN_F16,
         shared_weight_fraction=1.0,
+        # token_embd.weight in the Q4_K_M GGUF; llama.cpp reported the same 545.6 MiB CPU buffer.
+        cpu_resident_weights_mib=546,
+        # llama.cpp's recurrent-state buffer for one sequence.
+        recurrent_state_mib=50,
         description="Dense 9B local assistant (Atomic-Chat Ornith 1.0) ready for fast 100% offline text and tool turns.",
     )
 
@@ -905,6 +992,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         estimated_mmproj_mib=0,
         kv_bytes_per_token_f16=28672,
         shared_weight_fraction=0.10,
+        cpu_resident_weights_mib=143,  # token_embd.weight in the Q4_K_M GGUF
         description="Default text-only 15B MoE (2.5B active) that shares the work between an 8 GB graphics card and system RAM.",
         download_repo="openbmb/MiniCPM5-15B-A2.5B-GGUF",
         download_gguf_file="MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
@@ -1389,6 +1477,12 @@ class ModelRegistry:
                     seeded_any = True
                 else:
                     existing = self._profiles[default_profile.id]
+                    # Saved copies keep the shape figures of the build that saved them; nothing edits them.
+                    shape = {name: getattr(default_profile, name) for name in _MODEL_SHAPE_FIELDS}
+                    if any(getattr(existing, name) != value for name, value in shape.items()):
+                        existing = replace(existing, **shape)
+                        self._profiles[default_profile.id] = existing
+                        seeded_any = True
                     if (
                         existing.download_repo is None and default_profile.download_repo is not None
                     ) or (

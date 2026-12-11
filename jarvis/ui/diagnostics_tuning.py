@@ -959,7 +959,7 @@ class DiagnosticsTuningView(QFrame):
                 f"Saved tuning for {profile.name} — reload queued until the active turn finishes.",
                 tone="info",
             )
-        elif decision.status == "rolled_back":
+        elif decision.status in {"refused", "rolled_back", "failed"}:
             msg = decision.error.user_message if decision.error else f"Failed to reload {profile.name}; rolled back."
             self._show_banner(msg, tone="danger")
         elif decision.status in {"switched", "reloaded"}:

@@ -351,6 +351,8 @@ class AppState(QObject):
                 self.showBanner(f"Model switch failed: {error}", "danger")
             elif decision is not None and decision.status in ("switched", "reloaded"):
                 self.showBanner(f"Switched model to {self._model_display_name(decision.active_model_id)}", "info")
+            elif decision is not None and decision.error is not None:
+                self.showBanner(decision.error.user_message, "danger")
 
         self._start_model_switch(switcher.apply_pending_if_idle, report, quiet_if_busy=True)
 
@@ -936,7 +938,7 @@ class AppState(QObject):
                     self.showBanner(f"Switched model to {active_name}", "info")
                 elif decision.status == "queued":
                     self.showBanner(f"Queued switch to {target_name} after current turn", "warning")
-                elif decision.status in ("rolled_back", "failed"):
+                elif decision.status in ("refused", "rolled_back", "failed"):
                     err_msg = (
                         decision.error.user_message
                         if decision.error is not None and getattr(decision.error, "user_message", "")
@@ -1087,6 +1089,8 @@ class AppState(QObject):
                         self.showBanner(f"Restored defaults & reloaded {reset_prof.name}", "info")
                     elif decision.status == "queued":
                         self.showBanner("Restored defaults; reload queued after current turn", "warning")
+                    elif decision.error is not None:
+                        self.showBanner(decision.error.user_message, "danger")
                     else:
                         self.showBanner(f"Restored defaults for {reset_prof.name}", "warning")
 

@@ -37,6 +37,10 @@ from .model_registry import (
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+class MemoryFitExceeded(JarvisError):
+    """The load was not started because its estimated memory use exceeds what is free."""
+
+
 class _KillOnCloseJob:
     """A Windows Job Object that kills its processes when its last handle closes.
 
@@ -367,7 +371,8 @@ class SubprocessLlamaLifecycle:
 class SwitchDecision:
     """Result of a model switch or reload request."""
 
-    status: str  # "switched" | "reloaded" | "queued" | "unchanged" | "rolled_back" | "failed"
+    # "refused": the target was estimated too large for the hardware and the running model was kept.
+    status: str  # "switched" | "reloaded" | "queued" | "unchanged" | "refused" | "rolled_back" | "failed"
     previous_model_id: str | None
     active_model_id: str
     target_model_id: str
@@ -676,17 +681,34 @@ class ModelSwitcher:
 
         hw_before = self._probe_fn()
 
+        # Jarvis passes --n-gpu-layers and --ctx-size itself, so the server's own fitting cannot
+        # shrink an oversized load, and on Windows the driver may spill VRAM into shared memory
+        # instead of failing. A load larger than the hardware is refused before anything unloads.
+        fit = estimate_memory_fit(target_profile, hw_before, vision_active=vision_active)
+        if fit.exceeds_capacity:
+            return self._refuse_load_locked(
+                previous_profile,
+                target_profile,
+                fit,
+                reason=reason,
+                previous_profile_backup=previous_profile_backup,
+            )
+
         # Phase 1: Tear down previous model cleanly.
         steps.append("teardown")
         self._lifecycle.unload_current(previous_profile)
 
         # Phase 2: Confirm VRAM is freed BEFORE allocating the target model.
         hw_after_teardown, vram_used_after = self._confirm_vram_freed(hw_before, previous_profile)
+        hw_after_teardown, fit = self._wait_for_fit(target_profile, hw_after_teardown, vision_active)
         self.registry.update_hardware(hw_after_teardown)
         steps.append("confirm_vram_freed")
 
-        # Phase 3: Load the target model.
+        # Phase 3: Load the target model, if it fits in the memory that is free now.
         try:
+            if fit.overall_status == "oom_risk":
+                steps.append("memory_fit_refused")
+                raise MemoryFitExceeded(fit.over_limit_message(target_profile.name))
             steps.append("load")
             self._lifecycle.load_model(
                 target_profile,
@@ -708,29 +730,37 @@ class ModelSwitcher:
                 lkg_id = self.registry.last_known_good_model_id
                 rollback_profile = self.registry.get(lkg_id) or previous_profile
 
-            steps.append("rollback_teardown")
-            try:
-                self._lifecycle.unload_current(target_profile)
-            except Exception:
-                pass
+            # A refused load started nothing, so there is nothing to tear down.
+            fit_refused = isinstance(exc, MemoryFitExceeded)
+            hw_rollback = hw_after_teardown
+            if not fit_refused:
+                steps.append("rollback_teardown")
+                try:
+                    self._lifecycle.unload_current(target_profile)
+                except Exception:
+                    pass
 
-            hw_rollback, _ = self._confirm_vram_freed(hw_after_teardown, target_profile)
-            self.registry.update_hardware(hw_rollback)
-            steps.append("rollback_confirm_vram_freed")
+                hw_rollback, _ = self._confirm_vram_freed(hw_after_teardown, target_profile)
+                self.registry.update_hardware(hw_rollback)
+                steps.append("rollback_confirm_vram_freed")
 
             rollback_ok = False
-            try:
-                steps.append("rollback_load")
-                self._lifecycle.load_model(
-                    rollback_profile,
-                    hardware=hw_rollback,
-                    vision_active=False,
-                )
-                rollback_ok = True
-            except Exception as rollback_exc:
-                steps.append("rollback_failed")
-                rb_err = self._classify_switch_error(rollback_exc, rollback_profile)
-                self._emit_error(rb_err, rollback_profile.id)
+            if fit_refused and rollback_profile == target_profile:
+                # Rolling back would repeat the same oversized load, e.g. at startup.
+                steps.append("rollback_skipped")
+            else:
+                try:
+                    steps.append("rollback_load")
+                    self._lifecycle.load_model(
+                        rollback_profile,
+                        hardware=hw_rollback,
+                        vision_active=False,
+                    )
+                    rollback_ok = True
+                except Exception as rollback_exc:
+                    steps.append("rollback_failed")
+                    rb_err = self._classify_switch_error(rollback_exc, rollback_profile)
+                    self._emit_error(rb_err, rollback_profile.id)
 
             self.registry.set_active_model(rollback_profile.id, mark_known_good=False)
             budget = self._sync_services_locked(
@@ -863,7 +893,65 @@ class ModelSwitcher:
             self._turns.last_budget_plan = plan
         return plan
 
+    def _wait_for_fit(
+        self,
+        profile: ModelProfile,
+        hardware: HardwareProfile,
+        vision_active: bool,
+    ) -> tuple[HardwareProfile, MemoryFitEstimate]:
+        """Re-probe until profile fits or the teardown timeout passes: freed VRAM can take a moment to show."""
+        fit = estimate_memory_fit(profile, hardware, vision_active=vision_active)
+        deadline = time.monotonic() + self._vram_teardown_timeout_s
+        while fit.overall_status == "oom_risk" and time.monotonic() < deadline:
+            time.sleep(self._vram_poll_interval_s)
+            hardware = self._probe_fn()
+            fit = estimate_memory_fit(profile, hardware, vision_active=vision_active)
+        return hardware, fit
+
+    def _refuse_load_locked(
+        self,
+        previous_profile: ModelProfile,
+        target_profile: ModelProfile,
+        fit: MemoryFitEstimate,
+        *,
+        reason: str,
+        previous_profile_backup: ModelProfile | None,
+    ) -> SwitchDecision:
+        """Leave the running model alone and restore any tuning saved for this load."""
+        if previous_profile_backup is not None and previous_profile_backup.id == target_profile.id:
+            self.registry.upsert_profile(previous_profile_backup)
+        structured = StructuredError(
+            code="memory_fit_exceeded",
+            user_message=f"{fit.over_limit_message(target_profile.name)} Kept the current model.",
+            detail=fit.summary_text(),
+            recoverable=True,
+            category="resource",
+        )
+        self._emit_error(structured, target_profile.id)
+        decision = SwitchDecision(
+            status="refused",
+            previous_model_id=previous_profile.id,
+            active_model_id=previous_profile.id,
+            target_model_id=target_profile.id,
+            reason=f"{reason}:memory_fit_exceeded",
+            lifecycle_steps=("memory_fit_refused",),
+            budget_plan=self._last_budget_plan,
+            capabilities=previous_profile.effective_capabilities(),
+            error=structured,
+            timestamp_utc=self._now_utc(),
+        )
+        self._history.append(decision)
+        return decision
+
     def _classify_switch_error(self, exc: BaseException, target: ModelProfile) -> StructuredError:
+        if isinstance(exc, MemoryFitExceeded):
+            return StructuredError(
+                code="memory_fit_exceeded",
+                user_message=f"{exc} Did not load it with these settings.",
+                detail=str(exc),
+                recoverable=True,
+                category="resource",
+            )
         rt_code = classify_runtime_failure(exc)
         if rt_code in {"vram_oom", "ram_oom", "gpu_unavailable", "backend_crash"}:
             return StructuredError(

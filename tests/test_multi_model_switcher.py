@@ -78,8 +78,15 @@ def _make_config(root: Path) -> Config:
 class _RecordingLifecycle:
     """Deterministic test lifecycle that records exact teardown/load ordering and simulates VRAM."""
 
-    def __init__(self, *, fail_on_model_id: str | None = None, fail_exc: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on_model_id: str | None = None,
+        fail_exc: Exception | None = None,
+        desktop_vram_used_mib: int = 500,
+    ) -> None:
         self.events: list[tuple[str, str | None]] = []
+        self.desktop_vram_used_mib = desktop_vram_used_mib
         self.vram_used_mib = 5800
         self.probe_calls = 0
         self._teardown_polls_remaining = 0
@@ -92,7 +99,7 @@ class _RecordingLifecycle:
         if self._teardown_polls_remaining > 0:
             self._teardown_polls_remaining -= 1
             if self._teardown_polls_remaining == 0:
-                self.vram_used_mib = 500  # Desktop baseline once teardown finishes
+                self.vram_used_mib = self.desktop_vram_used_mib  # Desktop baseline once teardown finishes
         return simulate_hardware(
             vram_total_mib=8192,
             vram_free_mib=max(0, 8192 - self.vram_used_mib),
@@ -314,6 +321,47 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         self.assertGreater(kv_f16, kv_q8)
         self.assertGreater(kv_q8, kv_q4)
 
+    def test_memory_fit_estimate_tracks_measured_loads(self):
+        # Measured on an 8 GB laptop GPU with llama.cpp b12977 (nvidia-smi before and after load):
+        # Ornith 1.0 9B, all layers, 8K q8_0 cache: 5162 MiB (llama.cpp's own total: 5112).
+        # MiniCPM5, --n-cpu-moe 14, 24K f16 cache: 5721 MiB (llama.cpp: 5694).
+        hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=7000, ram_total_mib=16384, ram_available_mib=12288)
+        profiles = {p.id: p for p in build_default_model_profiles(hw)}
+        ornith = replace(profiles[MODEL_ID_ORNITH_9B], gguf_path="")
+        moe = replace(profiles[MODEL_ID_MINICPM_15B_MOE], gguf_path="")
+        ornith_fit = estimate_memory_fit(ornith, hw, tuning=replace(
+            ornith.tuning, gpu_layers=99, context_length=8192, kv_cache_k="q8_0", kv_cache_v="q8_0",
+            flash_attn="auto", ubatch_size=512))
+        moe_fit = estimate_memory_fit(moe, hw, tuning=replace(
+            moe.tuning, gpu_layers=99, moe_cpu_offload_all=False, moe_cpu_offload_layers=14, context_length=24576,
+            kv_cache_k="f16", kv_cache_v="f16", flash_attn="auto", ubatch_size=256))
+
+        # Within 250 MiB of each measurement, so the refusal check does not block loads that fit.
+        self.assertLess(abs(ornith_fit.estimated_vram_mib - 5162), 250)
+        self.assertLess(abs(moe_fit.estimated_vram_mib - 5721), 250)
+        # llama.cpp reported exactly these cache sizes: 8 attention layers for Ornith, 28 for MiniCPM5.
+        self.assertEqual(ornith_fit.kv_vram_mib - ornith.recurrent_state_mib, 136)
+        self.assertEqual(moe_fit.kv_vram_mib, 672)
+        # The token embedding table stays in RAM even with every layer on the GPU.
+        self.assertGreaterEqual(ornith_fit.weights_ram_mib, ornith.cpu_resident_weights_mib)
+
+    def test_saved_builtin_profiles_take_current_model_shape_and_keep_tuning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = State(Path(tmp) / "jarvis.sqlite3", "shape-test")
+            hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
+            registry = ModelRegistry(state=state, hardware=hw)
+            ornith = registry.require(MODEL_ID_ORNITH_9B)
+            stale = replace(ornith, total_layers=36, kv_bytes_per_token_f16=131072, cpu_resident_weights_mib=0,
+                            recurrent_state_mib=0, tuning=replace(ornith.tuning, context_length=12288))
+            registry.upsert_profile(stale)
+
+            reloaded = ModelRegistry(state=state, hardware=hw).require(MODEL_ID_ORNITH_9B)
+
+            self.assertEqual(reloaded.total_layers, 32)
+            self.assertEqual(reloaded.kv_bytes_per_token_f16, 32768)
+            self.assertEqual(reloaded.cpu_resident_weights_mib, 546)
+            self.assertEqual(reloaded.tuning.context_length, 12288)
+
 
 class ModelSwitcherLifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -458,6 +506,72 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertEqual(emitted_errors[0][1], MODEL_ID_QWEN_9B)
         persisted_errors = self.state.error_events(limit=5)
         self.assertTrue(any(row["code"] == "vram_oom" for row in persisted_errors))
+
+    def _switcher(self, registry, lifecycle, errors=None):
+        return ModelSwitcher(
+            registry,
+            config=self.config,
+            state=self.state,
+            runtime=self.runtime,
+            core=self.core,
+            turns=self.turns,
+            governor=self.gov,
+            lifecycle=lifecycle,
+            probe_fn=lifecycle.probe,
+            on_error_event=(lambda err, mid: errors.append(err)) if errors is not None else None,
+            vram_teardown_timeout_s=0.2,
+            vram_poll_interval_s=0.01,
+        )
+
+    def test_load_larger_than_the_gpu_is_refused_without_unloading(self):
+        lifecycle = _RecordingLifecycle()
+        registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
+        errors: list[StructuredError] = []
+        switcher = self._switcher(registry, lifecycle, errors)
+        saved = registry.require(DEFAULT_MODEL_ID).tuning
+        # All MoE experts on an 8 GB GPU at full context: about 10 GB.
+        oversized = replace(saved, gpu_layers=99, moe_cpu_offload_all=False, moe_cpu_offload_layers=0,
+                            context_length=32768, kv_cache_k="f16", kv_cache_v="f16")
+
+        decision = switcher.apply_tuning_and_reload(DEFAULT_MODEL_ID, oversized, reason="test")
+
+        self.assertEqual(decision.status, "refused")
+        self.assertEqual(decision.error.code, "memory_fit_exceeded")
+        self.assertIn("the GPU has 8.0 GiB", decision.error.user_message)
+        self.assertEqual(lifecycle.events, [])  # The running model was never unloaded.
+        self.assertEqual(registry.require(DEFAULT_MODEL_ID).tuning, saved)
+        self.assertEqual([e.code for e in errors], ["memory_fit_exceeded"])
+
+    def test_load_needing_more_than_free_vram_rolls_back_without_loading_it(self):
+        # Other programs hold 3 GB after teardown, leaving about 5.1 GB for a 5.3 GB load.
+        lifecycle = _RecordingLifecycle(desktop_vram_used_mib=3000)
+        registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
+        switcher = self._switcher(registry, lifecycle)
+
+        decision = switcher.request_switch(MODEL_ID_ORNITH_9B, reason="test")
+
+        self.assertEqual(decision.status, "rolled_back")
+        self.assertEqual(decision.active_model_id, DEFAULT_MODEL_ID)
+        self.assertEqual(decision.error.code, "memory_fit_exceeded")
+        self.assertIn("is free", decision.error.user_message)
+        self.assertIn("memory_fit_refused", decision.lifecycle_steps)
+        self.assertNotIn("rollback_teardown", decision.lifecycle_steps)
+        self.assertFalse(
+            any(kind == "load_attempt" and str(detail).startswith(MODEL_ID_ORNITH_9B) for kind, detail in lifecycle.events)
+        )
+        self.assertEqual(lifecycle.events[-1], ("loaded", DEFAULT_MODEL_ID))
+
+    def test_oversized_reload_of_the_same_model_is_not_retried(self):
+        # As at startup: the model being loaded is also the one rollback would restore.
+        lifecycle = _RecordingLifecycle(desktop_vram_used_mib=3000)
+        registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
+        switcher = self._switcher(registry, lifecycle)
+
+        decision = switcher.request_switch(DEFAULT_MODEL_ID, force_reload=True, reason="startup_autoload")
+
+        self.assertEqual(decision.status, "failed")
+        self.assertIn("rollback_skipped", decision.lifecycle_steps)
+        self.assertEqual([kind for kind, _ in lifecycle.events], ["unload"])
 
     def test_per_model_profile_persistence_across_restarts(self):
         registry1 = ModelRegistry(state=self.state, hardware=self.hw_8g)

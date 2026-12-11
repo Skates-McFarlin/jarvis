@@ -632,11 +632,15 @@ Rectangle {
             Layout.fillWidth: true
             implicitHeight: fitText.implicitHeight + 12
             radius: Theme.radiusSm
-            color: card.previewError.length > 0 || card.previewFitStatus === "error"
+            // "oom_risk" loads are refused by the switcher, so they show as errors here.
+            readonly property bool danger: card.previewError.length > 0
+                                           || card.previewFitStatus === "error"
+                                           || card.previewFitStatus === "oom_risk"
+            color: danger
                    ? Theme.dangerSoft
                    : (card.previewFitStatus === "warning" ? Theme.warningSoft : Theme.bgSidebar)
             border.width: 1
-            border.color: card.previewError.length > 0 || card.previewFitStatus === "error"
+            border.color: danger
                           ? Theme.danger
                           : (card.previewFitStatus === "warning" ? Theme.warning : Theme.borderSubtle)
 
@@ -647,8 +651,12 @@ Rectangle {
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: 6
-                text: card.previewError.length > 0 ? card.previewError : card.previewFitSummary
-                color: card.previewError.length > 0 || card.previewFitStatus === "error"
+                text: card.previewError.length > 0
+                      ? card.previewError
+                      : (card.previewFitStatus === "oom_risk"
+                         ? card.previewFitSummary + " · Too large to load"
+                         : card.previewFitSummary)
+                color: parent.danger
                        ? Theme.danger
                        : (card.previewFitStatus === "warning" ? Theme.warning : Theme.textSecondary)
                 font.family: Theme.fontMono
