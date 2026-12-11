@@ -173,8 +173,7 @@ class DesktopTurn:
                                                 serialize_links(self.links),
                                                 parent_turn_id=self.parent_turn_id)
             if isinstance(self.result, Receipt):
-                receipt_text = (f"{self.result.tool.replace('_', ' ').capitalize()} {self.result.status}. "
-                                f"{self.result.target or ''}".strip())
+                receipt_text = self.result.display_text()
                 self._chunk(receipt_text)
                 if self._emitter is not None:
                     self._emitter.run_completed(status=self.result.status, text=receipt_text,

@@ -13,6 +13,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Read your screen.** Capture a window and ask about it using Windows text recognition or a local vision model.
 - **Ask before acting.** File edits are shown as diffs for approval, and tools are limited to folders you choose.
 - **Search the web, if you want.** Cited sources, no account or API key needed. Choose Offline to skip it.
+- **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
 
 ## Requirements
 
@@ -80,10 +81,11 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 
 - Conversations, indexes and settings are stored in the `.jarvis` folder next to the app. Git ignores that folder.
 - The model server listens only on your own computer. It has no password, so other programs and web pages open on your computer can send it prompts while it runs. Their replies do not include your conversations.
-- Jarvis connects to the internet to download models, for web search, and to search mail, read mail and save drafts if you set up Fastmail. Web search sends your search terms to Exa, or to Brave if you set a key, and opens the result pages. Jarvis sends no analytics.
+- Jarvis connects to the internet to download models, for web search and list building, and to search mail, read mail and save drafts if you set up Fastmail. Building a list from the web opens each organisation's home page and one contact page, and follows its `robots.txt`. Web search sends your search terms to Exa, or to Brave if you set a key, and opens the result pages. Jarvis sends no analytics.
 - Text from documents, web pages and tools is marked as untrusted, so the model is told to ignore instructions inside it. This lowers the risk of prompt injection but cannot remove it. Read a diff before you approve it.
 - Web lookups refuse private network addresses. Answers never load remote images. Source links open scripts as text instead of running them.
 - Keep API keys in environment variables, not in `jarvis.toml`.
+- After a chat reply, Jarvis may suggest up to three facts to remember, using the local model. Suggestions wait in the **Memory** panel until you approve, edit or dismiss them. Jarvis never saves one on its own, and an approved fact enters prompts from the next session. Facts found only in emails, web pages, documents or tool results are not suggested. To turn suggestions off, set `suggestions = false` under `[memory]` in `jarvis.toml`.
 
 The conversation database is not encrypted, so anyone with access to your Windows account can read it.
 

@@ -1,0 +1,280 @@
+"""The four list steps: gather, compare, write emails and save Fastmail drafts.
+
+Each step is one message. It reads and writes CSV files in the drafts folder, so the next message can name the
+result. Jarvis does the matching, fetching and saving; the model only fills in each step's arguments and, for
+emails, writes one email per call.
+"""
+
+import hashlib
+import json
+from datetime import datetime
+from pathlib import PureWindowsPath
+
+from pydantic import ValidationError
+
+from .cancellation import check_turn
+from .config import JarvisError
+from .ledger import Ledger, domain_key, email_key
+from .lists import (compare, email_column, list_name, name_column, read_table, site_domain, slug, valid_email,
+                    write_table)
+from .tool_io import utf8_bytes
+from .tool_schema import EmailDraftCreate, ToolError
+from .web_collect import COLUMNS as WEB_COLUMNS, Collector, email_type
+from .web_route import public_queries
+
+MAIL_COLUMNS = ("email", "name", "domain", "emails", "last_email")
+EMAIL_COLUMNS = ("email", "organization", "subject", "body", "status")
+WRITTEN = "written"
+# Retrying may succeed for these, so the row is left for the next request rather than marked.
+RETRY_MESSAGES = ("did not finish", "invalid draft", "failed the", "evidence changed", "missing, repeated")
+
+
+def stem(name):
+    return PureWindowsPath(name).stem
+
+
+def plural(count, word, many=None):
+    return f"{count} {word if count == 1 else many or word + 's'}"
+
+
+class ListSteps:
+    def __init__(self, flow):
+        self.flow = flow
+
+    @property
+    def root(self):
+        return self.flow.draft_root
+
+    def run(self, attempt, name, args, cancel):
+        step = {"list_gather": self.gather, "list_compare": self.compare,
+                "list_write_emails": self.write_emails, "list_email_drafts": self.email_drafts}[name]
+        return step(attempt, args, cancel)
+
+    def save(self, attempt, name, header, rows, *, overwrite=False):
+        with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
+            self.flow.guard(db, attempt, writes=True)
+        return write_table(self.root, name, header, rows, overwrite=overwrite)
+
+    def receipt(self, tool, target, message):
+        from .tool_flow import Receipt
+        return Receipt("created", tool, target, summary=message, message=message)
+
+    # Step 1: gather
+    def gather(self, attempt, args, cancel):
+        if args.save_as is not None:
+            list_name(args.save_as)
+        if args.source == "web":
+            return self.gather_web(attempt, args, cancel)
+        return self.gather_mail(attempt, args, cancel)
+
+    def gather_web(self, attempt, args, cancel):
+        if not args.query:
+            raise ToolError("invalid_arguments", "Say what to find, such as 'donut shops in Leeds'.")
+        query = public_queries([args.query])[0]
+        self.flow.screen_queries([query], attempt.task["id"])
+        web = self.flow.web_search()
+        if web.provider is None:
+            raise ToolError("web_unavailable", "Web search is turned off, so Jarvis cannot find organisations.")
+        rows, counts = Collector(web).collect(query, args.limit, cancel)
+        check_turn(cancel)
+        if not rows:
+            raise ToolError("no_results", f"The web search for '{query}' found no organisation websites.")
+        saved = self.save(attempt, args.save_as or slug(query) + ".csv", WEB_COLUMNS, rows)
+        message = (f"Saved {plural(counts['sites'], 'organisation')} from the web search for '{query}' to {saved} "
+                   f"({plural(len(rows), 'row')}). {counts['with_address']} have a public email address on their "
+                   f"own site")
+        if counts["unreached"]:
+            message += f"; {plural(counts['unreached'], 'site')} could not be opened"
+        message += "."
+        if counts["skipped_directories"]:
+            message += (f" {plural(counts['skipped_directories'], 'directory or social site')} in the results "
+                        "were left out.")
+        return self.receipt("list_gather", saved, message)
+
+    def gather_mail(self, attempt, args, cancel):
+        fastmail = self.flow.fastmail
+        if fastmail is None:
+            raise ToolError("mail_unavailable", "Fastmail is not connected, so Jarvis cannot list people from mail.")
+        people, scanned, more = fastmail.people(args.query, args.people, args.max_emails,
+                                                should_stop=lambda: check_turn(cancel))
+        check_turn(cancel)
+        rows = [{"email": address, "name": info.get("name", ""), "domain": site_domain(address),
+                 "emails": str(info.get("count", 0)), "last_email": (info.get("last") or "")[:10]}
+                for address, info in sorted(people.items(), key=lambda item: item[1].get("last", ""), reverse=True)]
+        if not rows:
+            raise ToolError("no_results", f"No {args.people} were found in {plural(scanned, 'email')} that matched.")
+        name = args.save_as or f"mail-{args.people}-{slug(args.query) if args.query else 'all'}.csv"
+        saved = self.save(attempt, name, MAIL_COLUMNS, rows)
+        where = "sent mail" if args.people == "recipients" else "mail"
+        message = (f"Saved {plural(len(rows), 'person', 'people')} from {plural(scanned, 'email')} of {where}"
+                   + (f" matching '{args.query}'" if args.query else "") + f" to {saved}. "
+                   + ("Older matching mail was not scanned." if more else "All matching mail was scanned."))
+        return self.receipt("list_gather", saved, message)
+
+    # Step 2: compare
+    def compare(self, attempt, args, cancel):
+        if args.save_as is not None:
+            list_name(args.save_as)
+        left, right = read_table(self.root, args.file), read_table(self.root, args.other)
+        if left.name.casefold() == right.name.casefold():
+            raise ToolError("invalid_arguments", "Compare two different lists.")
+        header, rows, counts = compare(left, right, args.match_on, args.keep)
+        check_turn(cancel)
+        label = {"matches": "in", "non_matches": "not-in", "all": "vs"}[args.keep]
+        name = args.save_as or f"{stem(left.name)[:50]}-{label}-{stem(right.name)[:50]}.csv"
+        saved = self.save(attempt, name, header, rows)
+        kept = {"matches": f"Kept the {plural(len(rows), 'row')} that are in {right.name}",
+                "non_matches": f"Kept the {plural(len(rows), 'row')} that are not in {right.name}",
+                "all": f"Kept all {plural(len(rows), 'row')} with a matched column"}[args.keep]
+        message = (f"Compared {left.name} with {right.name} by {args.match_on}: {counts['matched']} matched, "
+                   f"{counts['unmatched']} did not")
+        if counts["no_key"]:
+            message += f", and {plural(counts['no_key'], 'row')} had no {args.match_on} to compare"
+        message += f". {kept}, saved to {saved}."
+        return self.receipt("list_compare", saved, message)
+
+    # Step 3: write emails
+    def write_emails(self, attempt, args, cancel):
+        from .outreach import Outreach
+        table = read_table(self.root, args.file)
+        if {"subject", "body"} <= {field.casefold() for field in table.header}:
+            raise ToolError("invalid_arguments", f"{table.name} already holds emails. Name the list to write them for.")
+        column = email_column(table)
+        if column is None:
+            raise ToolError("missing_column", f"{table.name} has no email column. Its columns are: "
+                            + ", ".join(table.header) + ".")
+        if self.flow.runtime is None:
+            raise ToolError("model_unavailable", "Writing emails needs the local model.")
+        output = stem(table.name)[:100] + "-emails.csv"
+        try:
+            done = read_table(self.root, output).rows
+        except ToolError as exc:
+            if exc.code != "not_found":
+                raise
+            done = []
+        finished = {valid_email(row.get("email", "")) for row in done}
+        names = name_column(table)
+        pending = []
+        for row in table.rows:
+            address = valid_email(row.get(column, ""))
+            if address and address not in finished and address not in {item[0] for item in pending}:
+                pending.append((address, row))
+        with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
+            self.flow.guard(db, attempt, writes=True)
+        outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
+        written = skipped = failed = 0
+        new_rows, stop = [], None
+        for address, row in pending[:args.limit]:
+            try:
+                check_turn(cancel)
+            except ToolError as exc:
+                stop = exc
+                break
+            organization = (row.get(names, "") if names else "") or site_domain(address)
+            self.add_contact(ledger, table.name, address, organization, row)
+            try:
+                draft = outreach.draft(self.flow.runtime, attempt.task["id"], address)
+            except KeyboardInterrupt:
+                stop = ToolError("canceled", "Canceled while writing emails.")
+                break
+            except JarvisError as exc:
+                text = str(exc)
+                if text.startswith("Draft blocked by ledger:"):
+                    reason = text.split(":", 1)[1].split(".")[0].strip()
+                    new_rows.append({"email": address, "organization": organization, "subject": "", "body": "",
+                                     "status": f"skipped: {reason.replace('_', ' ')}"})
+                    skipped += 1
+                    continue
+                if any(part in text for part in RETRY_MESSAGES):
+                    failed += 1
+                    continue
+                stop = ToolError("outreach_setup", text)
+                break
+            new_rows.append({"email": address, "organization": organization, "subject": draft["subject"],
+                             "body": draft["body"], "status": WRITTEN})
+            written += 1
+        saved = None
+        if new_rows:
+            saved = self.save(attempt, output, EMAIL_COLUMNS, done + new_rows, overwrite=True)
+        if stop is not None:
+            raise ToolError(stop.code, f"{stop} {plural(written, 'email')} written before stopping"
+                            + (f", saved to {saved}." if saved else "."))
+        remaining = len(pending) - written - skipped
+        message = f"Wrote {plural(written, 'email')} for {table.name}"
+        message += f", saved to {saved}." if saved else "."
+        if skipped:
+            message += (f" Skipped {plural(skipped, 'contact')} that the outreach ledger blocks (already contacted, "
+                        "opted out or bounced).")
+        if failed:
+            message += f" The model did not finish {plural(failed, 'email')}; those rows were not saved."
+        if remaining > 0:
+            message += f" {plural(remaining, 'row')} in {table.name} still {'has' if remaining == 1 else 'have'} no email."
+        message += " Nothing was sent."
+        return self.receipt("list_write_emails", saved or table.name, message)
+
+    def add_contact(self, ledger, list_file, address, organization, row):
+        """Record a listed contact in the outreach ledger, so its checks for prior contact and opt-outs apply."""
+        address = email_key(address)
+        domain = domain_key(address.partition("@")[2])
+        label = " ".join(organization.split())[:120] or domain
+        person = " ".join((row.get("name") or "").split())[:120]
+        if not person or person == label:
+            person = label
+        source = f"list {list_file}"
+        if row.get("source_url"):
+            source = f"{source} / {row['source_url']}"
+        role = "General inbox" if email_type(address) == "general" else "Contact"
+        project = self.flow.state.project
+        with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
+            db.execute("INSERT OR IGNORE INTO organizations(project,domain,name,source) VALUES(?,?,?,?)",
+                       (project, domain, label, source[:120]))
+            db.execute("INSERT OR IGNORE INTO contacts(project,email,domain,name,role,source) VALUES(?,?,?,?,?,?)",
+                       (project, address, domain, person, role, source[:120]))
+
+    # Step 4: Fastmail drafts
+    def email_drafts(self, attempt, args, cancel):
+        if self.flow.fastmail is None:
+            raise ToolError("mail_unavailable", "Fastmail is not connected, so Jarvis cannot save drafts there.")
+        table = read_table(self.root, args.file)
+        fields = {field.casefold(): field for field in table.header}
+        if not {"email", "subject", "body"} <= set(fields):
+            raise ToolError("missing_column", f"{table.name} needs email, subject and body columns, as made by "
+                            "writing emails for a list.")
+        status = fields.get("status")
+        rows = [row for row in table.rows
+                if valid_email(row[fields["email"]]) and row[fields["subject"]].strip() and row[fields["body"]].strip()
+                and (status is None or row[status] in {"", WRITTEN})]
+        created = replayed = invalid = 0
+        for row in rows:
+            if created >= args.limit:
+                break
+            check_turn(cancel)
+            subject = row[fields["subject"]].removeprefix("'")
+            body = row[fields["body"]].removeprefix("'")
+            try:
+                draft = EmailDraftCreate.model_validate({"to": [valid_email(row[fields["email"]])], "subject": subject,
+                                                         "body": body, "format": "text"})
+            except ValidationError:
+                invalid += 1
+                continue
+            intent = hashlib.sha256(json.dumps(["list_email_drafts", table.name.casefold(), draft.to, subject, body])
+                                    .encode("utf-8")).hexdigest()
+            try:
+                result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(body), None, intent,
+                                            cancel=cancel)
+            except ToolError as exc:
+                raise ToolError(exc.code, f"{exc} {plural(created, 'draft')} created before stopping.") from None
+            if result == "replayed":
+                replayed += 1
+            else:
+                created += 1
+        remaining = len(rows) - created - replayed - invalid
+        message = f"Created {plural(created, 'draft')} in Fastmail Drafts from {table.name}."
+        if replayed:
+            message += f" {plural(replayed, 'email')} {'was' if replayed == 1 else 'were'} already saved as drafts."
+        if invalid:
+            message += f" {plural(invalid, 'row')} could not be used as an email."
+        if remaining > 0:
+            message += f" {plural(remaining, 'email')} in {table.name} {'is' if remaining == 1 else 'are'} not saved yet."
+        message += " Nothing was sent."
+        return self.receipt("list_email_drafts", table.name, message)

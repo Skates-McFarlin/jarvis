@@ -772,7 +772,7 @@ _STUB_MEDIUM_RISK_PATTERNS = re.compile(
 )
 
 _STUB_READ_ONLY_PATTERNS = re.compile(
-    r"(?i)\b(?:file_read|workspace_read|workspace_list|workspace_search|workspace_status|workspace_diff|"
+    r"(?i)\b(?:file_read|draft_read|workspace_read|workspace_list|workspace_search|workspace_status|workspace_diff|"
     r"mcp_read|clipboard_read|inspect|read|list|search|status|diff|view)\b"
 )
 

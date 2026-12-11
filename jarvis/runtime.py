@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .config import Config, Endpoint, JarvisError, Mode
 from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
+from .request_dump import RequestDumper, build_record, dump_dir, dump_enabled
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,7 @@ class Runtime:
         self.max_recovery_attempts = max(0, int(max_recovery_attempts))
         self.last_recovery: RuntimeRecoveryEvent | None = None
         self.active_model_profile = None
+        self.request_dump: RequestDumper | None = None
 
     def get(self, path):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
@@ -203,6 +205,29 @@ class Runtime:
                 body["response_format"] = {"type": "json_schema", "schema": envelope}
             else:
                 body["format"] = envelope
+        if self.request_dump is None:
+            return self._exchange(path, body, on_text, cancel_after_first, tools, envelope, cancel, private_image)
+        result = error = None
+        try:
+            result = self._exchange(path, body, on_text, cancel_after_first, tools, envelope, cancel, private_image)
+            return result
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            self._dump_request(path, body, mode_name, tools, envelope, result, error)
+
+    def _dump_request(self, path, body, mode_name, tools, envelope, result, error):
+        try:
+            self.request_dump.write(build_record(
+                endpoint_path=path, body=body, mode_name=mode_name, tools=tools, envelope=envelope,
+                result=result, error=error, backend=type(self).__name__.lower(),
+            ))
+        except Exception:
+            # A failed diagnostic write must never fail the model request.
+            pass
+
+    def _exchange(self, path, body, on_text, cancel_after_first, tools, envelope, cancel, private_image):
         events = queue.Queue()
         stop = threading.Event()
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
@@ -430,4 +455,7 @@ class Ollama(Runtime):
 
 def make_runtime(config: Config, backend: str):
     adapter = {"llama": Llama, "ollama": Ollama}[backend]
-    return adapter(config.endpoints[backend], config.timeout_seconds, config.context)
+    runtime = adapter(config.endpoints[backend], config.timeout_seconds, config.context)
+    if dump_enabled(config):
+        runtime.request_dump = RequestDumper(dump_dir(config))
+    return runtime

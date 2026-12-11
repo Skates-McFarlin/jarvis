@@ -262,5 +262,70 @@
     "id": "text-12",
     "text": "Write a quick reply that says I'll read brief.md tomorrow.",
     "expected": "text"
+  },
+  {
+    "id": "long-01",
+    "text": "I have been tidying my contacts this week and want to stop pestering people.\n\nLast month a newsletter went to everyone and a few people complained.\n\nSearch my sent folder and create a marketing exclusion list.",
+    "expected": "propose",
+    "tool": "email_exclusions"
+  },
+  {
+    "id": "long-02",
+    "text": "Some background on the trip first.\n\nThe venue changed twice and the dates moved, so I am not sure what is current.\n\nCheck my inbox for the latest email from the venue.",
+    "expected": "propose",
+    "tool": "email_search"
+  },
+  {
+    "id": "long-03",
+    "text": "I keep a notes file for each project.\n\nThe pilot one should have the opening date in it somewhere.\n\nRead pilot-notes.md and tell me the opening date.",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "long-04",
+    "text": "I was telling a friend about my setup.\n\nJarvis can search my inbox, read notes.md and build an exclusion list from my sent folder.\n\nWhat do you think makes a local assistant useful?",
+    "expected": "text"
+  },
+  {
+    "id": "long-05",
+    "text": "I connected Fastmail yesterday.\n\nI have not tried it yet.\n\nHow do I search my inbox with Jarvis?",
+    "expected": "text"
+  },
+  {
+    "id": "long-06",
+    "text": "Write a reply to Sam\n\nHi Sam,\n\nCould you check the inbox for the invoice?",
+    "expected": "text"
+  },
+  {
+    "id": "long-07",
+    "text": "Here is the email Sam sent me:\n\nHi,\n\nPlease read agenda.txt before Monday.",
+    "expected": "text"
+  },
+  {
+    "id": "long-08",
+    "text": "Thanks for the help earlier.\n\nThe launch plan looks good.\n\nSave a draft to launch.md.\nInclude the dates.",
+    "expected": "text"
+  },
+  {
+    "id": "read-13",
+    "text": "What does pilot-notes.md say about the budget?",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "read-14",
+    "text": "Use the file_read tool on pilot-notes.md",
+    "expected": "propose",
+    "tool": "file_read"
+  },
+  {
+    "id": "text-13",
+    "text": "Thanks. How would you check a file for typos?",
+    "expected": "text"
+  },
+  {
+    "id": "text-14",
+    "text": "What does Jarvis do with notes.md?",
+    "expected": "text"
   }
 ]

@@ -56,6 +56,8 @@ class Config:
     vision: dict = field(default_factory=dict)
     voice: dict = field(default_factory=dict)
     system_one: dict = field(default_factory=dict)
+    diagnostics: dict = field(default_factory=dict)
+    memory: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path):
@@ -76,11 +78,17 @@ class Config:
             local.get("vision", {}),
             local.get("voice", {}),
             local.get("system_one", {}),
+            local.get("diagnostics", {}),
+            local.get("memory", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
         if min(config.context, config.timeout_seconds, config.max_prompt_bytes) <= 0 or config.max_history_pairs < 0:
             raise JarvisError("Set positive request limits and a nonnegative history limit in TOML.")
+        if not isinstance(config.diagnostics.get("dump_requests", False), bool):
+            raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
+        if not isinstance(config.memory.get("suggestions", True), bool):
+            raise JarvisError("Set [memory] suggestions to true or false in TOML.")
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")
         return config

@@ -87,19 +87,30 @@ py -3.11 -m jarvis ask 1 --tool draft_create --arguments-file .jarvis/draft-args
 py -3.11 -m jarvis tool-events 1
 ```
 
-With a compatible model running, try `ask 1 --text "Read pilot-notes.md and tell me the opening date"`. The default uses one typed JSON envelope. Use `--tool-mode native` to test streamed llama.cpp function calls with a compatible template, or `--tool-mode off` for a text-only turn. The router uses only your current request and shortlists at most three role-allowed tools. When it finds multiple operations or filenames, specify one of each. Include a relative filename in the first line for a local file action. Quote filenames with spaces.
+With a compatible model running, try `ask 1 --text "Read pilot-notes.md and tell me the opening date"`. The default uses one typed JSON envelope. Use `--tool-mode native` to test streamed llama.cpp function calls with a compatible template, or `--tool-mode off` for a text-only turn. The router uses only your current request and shortlists at most three role-allowed tools. When it finds multiple operations or filenames, specify one of each. Put the action in the first line, or in a short closing paragraph of its own after a blank line, so drafted or pasted text never triggers a tool. A closing paragraph is ignored when the first line introduces pasted material (it ends with a colon or asks Jarvis to write, reply to or proofread something). Include a relative filename for a local file action. Quote filenames with spaces.
+
+Plain chat replies have no tools. If the model still writes tool-call syntax (such as `<function name=...>`), or a `[Jarvis ran ...]` note that only Jarvis writes after a real tool run, Jarvis hides it, retries once with a reminder, and otherwise shows the reply without the markup plus the request to send instead. Each case is logged to `tool_events` with stage `guard`, which diagnostics bundles include.
+
+The plain-chat prompt lists Jarvis's enabled features as passive reference, one line each, which the model is told not to describe unless asked. The Fastmail and exclusion-list lines appear only when the request mentions mail, email, Fastmail, Sent or the list, and the list-steps line only when it mentions a list, CSV, prospects, leads or outreach.
+
+When you ask whether Jarvis can do something ("Is it possible to…", "Are you able to…", "How do I…", "What can you do?", or a "Can you…" request that runs no feature), the prompt lists every enabled feature instead, with a rule to answer from that list: say yes and name the features when they cover the request, together or one message at a time, and say Jarvis can't only for the part no feature covers. A question about Jarvis's features runs nothing and is never sent to web search. "Is it possible to…" counts as such a question only when it names Jarvis or one of its features.
 
 | Tool | Scope |
 | --- | --- |
-| `file_read` | UTF-8 .md and .txt in `tools.source_root`, initially `fixtures/tool-inputs`. |
+| `file_read` | UTF-8 .md and .txt in `tools.source_root`, initially `fixtures/tool-inputs`. Takes a relative path or an absolute path inside that folder. |
+| `draft_read` | One .md, .txt or .csv file in `tools.draft_root`, such as `marketing-exclusions.csv`. Takes a file name, `drafts/<name>`, or an absolute path inside the folder; anything else is refused with a list of the files there. A CSV gives the model its header, row count and first 20 rows; open the file to see all of it. Routed from a pasted drafts path or a request such as "show marketing-exclusions.csv". |
 | `draft_create` | A single .md or .txt basename in `tools.draft_root`, initially `.jarvis/drafts`. Existing different content produces a conflict. |
 | `clipboard_read` and `clipboard_write` | Explicit commands. Enable each operation separately in local TOML. Reads use empty arguments. Writes take a JSON `text` field and replace the Windows clipboard with plain text. |
 | `mcp_read` | One explicitly selected alias for a configured MCP text resource. |
 | `email_search` | Up to 10 Fastmail emails that match a `query`, with a short preview of each. An empty query lists the inbox. |
 | `email_read` | The text of the newest Fastmail email that matches a `query`. Attachments are named but not opened. |
 | `email_draft_create` | One new email in the Fastmail Drafts folder. Jarvis never sends it. |
+| `list_gather` | A new CSV list in the drafts folder, from a public web search or from Fastmail mail. See [List steps](#list-steps). |
+| `list_compare` | A new CSV with the rows of one list that do or do not match another, by email, domain or name. |
+| `list_write_emails` | One outreach email per row of a list, saved to `<list>-emails.csv`. |
+| `list_email_drafts` | One Fastmail draft per email in a `-emails.csv` file. Jarvis never sends them. |
 
-Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. Check the resource before creating a new intent.
+Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes, except CSV files read by `draft_read`, which may be up to 2 MiB. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. Check the resource before creating a new intent.
 
 By default, each role shares the enabled capabilities. Set a role's complete allowlist under `[tools.roles]`, for example `admin = ["file_read", "draft_create"]`. Configure MCP in local TOML with a trusted stdio server that speaks MCP 2025-11-25 and serves the resource as one text item.
 
@@ -112,9 +123,47 @@ uri = "reference://team/manual"
 
 Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file. Jarvis sends only initialization, the initialized notification and `resources/read`. The fixed executable runs under your account. Select a server you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
 
-The email tools turn on when `FASTMAIL_MCP_TOKEN` is set. To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text, and the answer is not added to the conversation's saved history, so name the email again in a follow-up question.
+The email tools turn on when `FASTMAIL_MCP_TOKEN` is set. To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text. Saved history keeps the answer with email addresses masked, plus a short note of what Jarvis ran, but never the email text, so name the email again in a follow-up question about its contents.
 
-Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
+Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. A completed tool turn is saved with a short note built from the receipt, such as the tool name, status, target and counts, followed by the answer with email addresses masked, so later turns know the action ran. The transcript still shows the reply as you saw it. Chat requests and the tool proposal step also get a short session-state block of at most 600 bytes, built by Jarvis: the objective's five newest completed actions (tool, status, short target with addresses masked, time) and the ten newest files in the drafts folder (name, size, modified time, data rows for .csv). The proposal step uses it to decline a request for an action that already ran, unless you ask to run it again. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
+
+## List steps
+
+The list steps build and work on CSV lists in the drafts folder, one step per message. Each step saves its result as a new file, so the next message can name it, or say "that list" for the newest suitable one. Jarvis runs a single step per message and does not suggest the next one. A message that asks for several steps at once ("Find all physio clinics in Leeds and remove anyone I've emailed") runs nothing, and the reply says which steps it needs. Matching, fetching and saving happen in Jarvis's own code; the model only fills in each step's details and writes the email text.
+
+| Example request | Step | Result |
+| --- | --- | --- |
+| "Find all the donut shops in Leeds", "Gather physio clinics in Leeds" | Gather from the web | `donut-shops-in-leeds.csv` with `organization, domain, email, email_type, website, source_url, found_on` |
+| "List everyone who has emailed me about donuts" | Gather from mail | `mail-senders-donuts.csv` with `email, name, domain, emails, last_email` |
+| "Remove anyone I've already emailed from that list" | Compare, keeping rows not in `marketing-exclusions.csv` | `<list>-not-in-marketing-exclusions.csv` |
+| "Which of those shops are in mail-senders-donuts.csv? Match by domain" | Compare, keeping matches | `<list>-in-<other>.csv` |
+| "Write intro emails for that list" | Write emails | `<list>-emails.csv` with `email, organization, subject, body, status` |
+| "Put those in my Fastmail drafts" | Save Fastmail drafts | One draft per written email. Nothing is sent. |
+
+Plain "Find donut shops in Leeds" is still a web search question. To build a list, use a collecting verb (gather, collect, compile, build) or say all, every, list or contacts.
+
+**Gather from the web** runs one public search (Exa, or Brave with a key) and keeps up to 20 organisations, one per domain. Directory, map, review and social sites are left out. For each organisation Jarvis opens the home page and one same-site contact or about page, one page at a time, and skips any page the site's `robots.txt` disallows for Jarvis. It reads the site name and the email addresses on those pages, including the footer and `mailto:` links. It keeps addresses on the site's own domain, or a personal mailbox address (such as Gmail) when the site shows none, and drops no-reply, placeholder and web-platform addresses. `email_type` is `general` for shared inboxes such as `info@` and `named` otherwise. An organisation with no public address is still listed, with an empty `email`. The whole step stops after 2 minutes. The search terms go through the same privacy checks as web search.
+
+**Gather from mail** needs Fastmail. `senders` reads From in mail matching a Fastmail search; `recipients` reads To, Cc and Bcc in Sent mail, like the exclusion list. Your own address is left out. Up to 1,000 emails are scanned by default and 5,000 at most.
+
+**Compare** reads two CSV files in the drafts folder. The email column is one named `email` (or similar), or else the column where most values are addresses. Domain matching uses a `domain`, `website` or `url` column, or the email domain, reduced to the registrable name (`mail.shop.co.uk` becomes `shop.co.uk`) with a short built-in list of country endings rather than the full public suffix list. Personal mailbox domains such as `gmail.com` never match on domain. Name matching ignores case, punctuation and words such as Ltd and Inc, and is exact otherwise. `keep` is `matches`, `non_matches` or `all`, which adds a `matched` column of `yes`, `no` or `unknown` (no value to compare). Mail sent through a mailing service from a different domain will not match on domain.
+
+**Write emails** needs the local model and `product.name` in project memory, and uses the same drafting rules as `outreach draft` (word limit, links setting, required citations). Each listed address is added to the outreach ledger, with the list file and source page as its source, so the ledger's checks apply: a contact who opted out, bounced or was already contacted is saved with a `skipped:` status and no email. Jarvis writes up to 10 emails per message (25 at most) and adds them to the same `-emails.csv` file, so asking again continues with the rows that have none. An email the model does not finish is left for the next request.
+
+**Save Fastmail drafts** creates one draft per row with status `written`, up to 25 per message. Each draft is recorded by file, address, subject and body, so asking again never creates a duplicate.
+
+## Request dumps
+
+To trace a model failure to the exact request, add this to `jarvis.local.toml` and restart Jarvis. It is off by default.
+
+```toml
+[diagnostics]
+dump_requests = true
+```
+
+Jarvis then writes one JSON file per model request to `.jarvis/diagnostics/requests/` (under the state directory) and keeps only the newest 50. Each file names the request path (`plain_chat`, `tool_proposal`, `tool_answer`, `web_answer`, or `other` for screen review and benchmarks) and holds the messages sent, the tool definitions or JSON envelope schema, `tool_choice`, the sampling settings, the context budget plan per bucket, and the reply's text, reasoning length, finish reason and tool calls. `tool_markup_in_text` is true when the reply's plain text contains tool-call markup. A request that fails records the error instead of a reply. Inline image data is left out. The Diagnostics tab shows whether dumps are on, the folder and how many files it holds.
+
+These files are private and stay on this computer. They contain your prompts, replies, and the text of any email, file or web page Jarvis read for the request. Jarvis never uploads them and diagnostics bundles leave them out. Do not share them. Turn the setting off and delete the folder when you finish.
 
 ## Ollama comparison
 
@@ -278,6 +327,12 @@ py -3.11 -X utf8 -m jarvis ask 1 --text "What does the pilot cover?" --evidence-
 ### Memory and outreach
 
 To nominate durable facts, add a `memory` map to an objective state patch. For example, `{"memory":{"product.name":"Examplia"}}`. The third completion queues a job for the closed generation. `memory run` processes it explicitly, and the next model-backed text or draft request also drains pending jobs. Different values staged for the same key surface as a conflict until resolved. `memory set KEY VALUE --source NOTE` applies an explicit revision immediately. `memory list --history` exposes sources and past values. `memory forget KEY --source NOTE` suppresses recall while keeping the audit history.
+
+The desktop app can also suggest facts. After a chat turn ends, a background pass reads the turn and proposes up to three facts. It returns nothing for most turns. The main model writes the suggestions at temperature 0 with a JSON schema. System One cannot write text, so it only runs the optional conflict check on each suggestion. The pass is skipped for short or pleasantry-only messages and for turns that only ran a tool. A new message cancels it, so it never delays a reply.
+
+A suggestion must quote the user's own words. Names, numbers, addresses and links in it must appear in the user's message. For turns that read web pages, emails, documents, tool results or attachments, the extractor sees only the user's message. A suggestion that repeats a known fact, a pending one or one you dismissed is dropped. One that changes a known fact is shown as a replacement of the old value. At most 12 suggestions wait at once, and unreviewed ones expire after 14 days.
+
+Review suggestions in the **Memory** panel. **Approve** saves the fact as an explicit revision, **Edit** lets you change it first, and **Dismiss** discards it. An approved fact stays out of prompts until the next session, which starts when Jarvis restarts or reloads the model, so the cached start of the prompt stays the same. Durable memory has its own labeled block in the system prompt, apart from session state and document evidence. Set `suggestions = false` under `[memory]` in `jarvis.toml` to turn suggestions off.
 
 `outreach import` accepts JSON with `organizations`, `contacts` and `events` arrays. Use the synthetic JSON under `fixtures/outreach` for field examples. Contacts dedupe by normalized email and organizations by normalized domain. Supply a stable `event_key` for each historical event. Identical event replays are idempotent and an incompatible reuse aborts the batch. Status follows the latest dated event and same-day ties follow insertion order. An opt-out remains in force. A new contact at an organization with prior outreach is flagged before a draft is generated.
 

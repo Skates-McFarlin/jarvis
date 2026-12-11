@@ -1,13 +1,23 @@
-"""Sprint memory stores only explicitly staged objective facts and user edits."""
+"""Sprint memory stores only explicitly staged objective facts, user edits and suggestions the user accepted.
+
+Suggested facts wait in memory_suggestions until the user accepts them. A fact accepted in this
+prompt session enters the durable memory block only in the next session, so the cached system
+prefix stays the same for the rest of this one.
+"""
 
 import json
 import re
 from collections import defaultdict
+from uuid import uuid4
 
 from .config import JarvisError
 
 
 KEY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\Z")
+MAX_PENDING = 12
+PENDING_DAYS = 14
+SOURCE_BYTES = 512
+_prompt_session = uuid4().hex
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sprint_memory_jobs (
     project TEXT NOT NULL REFERENCES projects(name), generation INTEGER NOT NULL,
@@ -26,6 +36,37 @@ CREATE TABLE IF NOT EXISTS memory_assertions (
 CREATE INDEX IF NOT EXISTS memory_keys ON memory_assertions(project,key,id);
 CREATE INDEX IF NOT EXISTS sprint_job_tasks ON tasks(project,completed_generation,id);
 """
+# Created by State on every start, so databases already past the baseline migration get it too.
+SUGGESTIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_suggestions (
+    id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name), key TEXT NOT NULL,
+    value TEXT NOT NULL, quote TEXT NOT NULL, replaces_key TEXT, replaces_value TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','dismissed','expired')),
+    task_id INTEGER, provenance TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    decided_at TEXT, prompt_session TEXT, assertion_ids TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS memory_suggestion_status ON memory_suggestions(project,status,id);
+"""
+
+
+def prompt_session():
+    return _prompt_session
+
+
+def new_prompt_session():
+    """Start a new prompt session, as after a model switch, so accepted facts enter the next prompt."""
+    global _prompt_session
+    _prompt_session = uuid4().hex
+    return _prompt_session
+
+
+def same_fact(left, right):
+    return " ".join(str(left or "").casefold().split()) == " ".join(str(right or "").casefold().split())
+
+
+def clip_source(text):
+    data = " ".join(str(text).split()).encode("utf-8")
+    return data[:SOURCE_BYTES].decode("utf-8", "ignore").strip() or "suggestion"
 
 
 def validate_entry(key, value):
@@ -85,34 +126,121 @@ class Memory:
             existing = self.prompt_records(db)
         return check_memory_conflicts(key, value, existing, system_one)
 
-    def propose_fact(self, key, value, source, *, system_one=None):
-        """Propose a durable memory fact; flags contradictions for user review when System One check is enabled."""
+    def propose_fact(self, key, value, source, *, quote=None, task_id=None, replaces=None, system_one=None):
+        """Stage a suggested fact for the user to accept or dismiss. Nothing reaches a prompt from here.
+
+        Returns status "pending" for a new suggestion, "updated" when it replaced a pending suggestion
+        for the same key, or "duplicate" / "dismissed" when it repeats a known or dismissed fact.
+        """
+        validate_entry(key, value)
+        quote = " ".join(str(quote or value).split())[:SOURCE_BYTES]
+        provenance = clip_source(source)
         conflict = self.check_conflicts(key, value, system_one=system_one)
-        if conflict.has_conflict:
-            return {
-                "status": "conflict_review_required",
-                "key": key,
-                "value": value,
-                "source": source.strip(),
-                "conflict": conflict.as_dict(),
-            }
-        committed = self.edit(key, value, source)
-        return committed | {"status": "committed", "conflict": conflict.as_dict()}
+        result = {"key": key, "value": value, "source": provenance, "conflict": conflict.as_dict()}
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            project = self.state.project
+            self._expire(db)
+            active = {name: record["value"] for name, record in self.prompt_records(db).items() if "value" in record}
+            pending = [dict(row) for row in db.execute(
+                "SELECT id,key,value FROM memory_suggestions WHERE project=? AND status='pending'", (project,))]
+            if any(same_fact(known, value) for known in active.values()) or any(
+                    same_fact(row["value"], value) for row in pending):
+                return result | {"status": "duplicate"}
+            dismissed = db.execute("SELECT value FROM memory_suggestions WHERE project=? AND key=? AND status='dismissed'",
+                                   (project, key)).fetchall()
+            if any(same_fact(row["value"], value) for row in dismissed):
+                return result | {"status": "dismissed"}
+            # System One conflicts stay a note: accepting a replacement forgets the old key, so only the
+            # same key or the extractor's explicit choice may name it.
+            replaces_key = key if key in active else replaces if replaces in active else None
+            replaces_value = active.get(replaces_key)
+            same_key = next((row["id"] for row in pending if row["key"] == key), None)
+            fields = (value, quote, replaces_key, replaces_value, task_id, provenance)
+            if same_key is not None:
+                db.execute("""UPDATE memory_suggestions SET value=?,quote=?,replaces_key=?,replaces_value=?,task_id=?,
+                              provenance=?,created_at=CURRENT_TIMESTAMP WHERE id=?""", (*fields, same_key))
+                return result | {"status": "updated", "id": same_key, "replaces_key": replaces_key,
+                                 "replaces_value": replaces_value}
+            row_id = db.execute("""INSERT INTO memory_suggestions(value,quote,replaces_key,replaces_value,task_id,
+                                   provenance,project,key) VALUES(?,?,?,?,?,?,?,?)""",
+                                (*fields, project, key)).lastrowid
+            db.execute("""UPDATE memory_suggestions SET status='expired',decided_at=CURRENT_TIMESTAMP
+                          WHERE id IN (SELECT id FROM memory_suggestions WHERE project=? AND status='pending'
+                                       ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?)""", (project, MAX_PENDING))
+            return result | {"status": "pending", "id": row_id, "replaces_key": replaces_key,
+                             "replaces_value": replaces_value}
+
+    def _expire(self, db):
+        db.execute("""UPDATE memory_suggestions SET status='expired',decided_at=CURRENT_TIMESTAMP
+                      WHERE project=? AND status='pending' AND created_at < datetime('now', ?)""",
+                   (self.state.project, f"-{PENDING_DAYS} days"))
+
+    def pending(self):
+        """Suggestions waiting for review, newest first. Suggestions older than PENDING_DAYS expire."""
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            self._expire(db)
+            return [dict(row) for row in db.execute(
+                """SELECT id,key,value,quote,replaces_key,replaces_value,task_id,provenance,created_at
+                   FROM memory_suggestions WHERE project=? AND status='pending' ORDER BY created_at DESC,id DESC""",
+                (self.state.project,))]
+
+    def accept(self, suggestion_id, value=None):
+        """Save a pending suggestion, edited if *value* is given. It enters prompts from the next session."""
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            row = db.execute("SELECT * FROM memory_suggestions WHERE id=? AND project=?",
+                             (suggestion_id, self.state.project)).fetchone()
+            if row is None or row["status"] != "pending":
+                raise JarvisError("This memory suggestion was already handled or has expired.")
+            value = row["value"] if value is None else " ".join(str(value).split())
+            validate_entry(row["key"], value)
+            ids = [self._insert(db, row["key"], value, f"accepted suggestion {row['id']}: {row['provenance']}")]
+            if row["replaces_key"] and row["replaces_key"] != row["key"]:
+                ids.append(self._insert(db, row["replaces_key"], None,
+                                        f"replaced by {row['key']} (suggestion {row['id']})"))
+            db.execute("""UPDATE memory_suggestions SET status='accepted',value=?,decided_at=CURRENT_TIMESTAMP,
+                          prompt_session=?,assertion_ids=? WHERE id=?""",
+                       (value, _prompt_session, json.dumps(ids), row["id"]))
+            return {"id": row["id"], "key": row["key"], "value": value, "revisions": ids,
+                    "replaces_key": row["replaces_key"], "applies": "next_session"}
+
+    def dismiss(self, suggestion_id):
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            changed = db.execute("""UPDATE memory_suggestions SET status='dismissed',decided_at=CURRENT_TIMESTAMP
+                                    WHERE id=? AND project=? AND status='pending'""",
+                                 (suggestion_id, self.state.project)).rowcount
+        if not changed:
+            raise JarvisError("This memory suggestion was already handled or has expired.")
+        return {"id": suggestion_id, "status": "dismissed"}
+
+    def _insert(self, db, key, value, source):
+        source = clip_source(source)
+        generation = self.state._sprint(db)["generation"]
+        return db.execute("""INSERT INTO memory_assertions(project,key,value,authority,generation,source)
+                             VALUES(?,?,?,'explicit',?,?)""",
+                          (self.state.project, key, value, generation, source)).lastrowid
 
     def edit(self, key, value, source):
         validate_entry(key, value if value is not None else "Forget")
         validate_entry(key, source)
         with self.state.transaction("BEGIN IMMEDIATE") as db:
-            generation = self.state._sprint(db)["generation"]
-            row_id = db.execute("""INSERT INTO memory_assertions(project,key,value,authority,generation,source)
-                                  VALUES(?,?,?,'explicit',?,?)""",
-                                (self.state.project, key, value, generation, source.strip())).lastrowid
+            row_id = self._insert(db, key, value, source.strip())
             return {"revision": row_id, "key": key, "value": value, "source": source.strip()}
 
-    def resolve(self, db, *, history=False):
+    def deferred_revisions(self, db):
+        """Assertion ids from suggestions accepted in this prompt session, kept out of its prompts."""
+        ids = set()
+        for (raw,) in db.execute("""SELECT assertion_ids FROM memory_suggestions
+                                    WHERE project=? AND status='accepted' AND prompt_session=?""",
+                                 (self.state.project, _prompt_session)):
+            ids.update(json.loads(raw))
+        return ids
+
+    def resolve(self, db, *, history=False, exclude=()):
         grouped = defaultdict(list)
         for row in db.execute("SELECT * FROM memory_assertions WHERE project=? ORDER BY key,id", (self.state.project,)):
             entry = dict(row)
+            if entry["id"] in exclude:
+                continue
             grouped[entry.pop("key")].append(entry)
         result = {}
         for key, entries in grouped.items():
@@ -128,9 +256,10 @@ class Memory:
             result[key] = current
         return result
 
-    def prompt_records(self, db):
+    def prompt_records(self, db, *, frozen=False):
+        """Active facts by key. *frozen* leaves out facts accepted in this prompt session."""
         records = {}
-        for key, item in self.resolve(db).items():
+        for key, item in self.resolve(db, exclude=self.deferred_revisions(db) if frozen else ()).items():
             if item["status"] == "active":
                 latest = item["sources"][-1]
                 records[key] = {"value": latest["value"], "source": latest["source"], "revision": latest["id"]}

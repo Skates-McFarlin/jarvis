@@ -95,7 +95,11 @@ COMPLEX_REASONING = re.compile(
 
 READ = re.compile(r"\b(?:read|open|inspect|summarize|summarise|review|quote|show|view|check|look at|look inside"
                   r"|pull up|bring me the contents|what(?:['’]s| is) in|^what .{1,35} does"
+                  r"|^what does .{1,60} (?:say|says|mention|contain|cover|list)"
                   r"|tell me (?:what|which).{0,35} (?:in|from))\b", re.I)
+# "Use the file_read tool on notes.md": the request names a Jarvis tool to run.
+NAMED_TOOL = re.compile(r"\b(?:use|run|call|try)\s+(?:the\s+)?(?:tool\s+)?([a-z]+(?:_[a-z]+)+)\b", re.I)
+DRAFTS_FOLDER = re.compile(r"\b(?:drafts?|Jarvis) folder\b", re.I)
 DRAFT = re.compile(r"\b(?:create|write|save|export|make|generate|put|leave|draft|package)\b", re.I)
 DRAFT_OBJECT = re.compile(r"\b(?:draft|artifact|file|markdown|txt|note)\b", re.I)
 CLIPBOARD = re.compile(r"\b(?:clipboard|paste buffer|copy buffer)\b", re.I)
@@ -149,9 +153,19 @@ EXCLUSION_SOURCE = re.compile(
 )
 PATH = re.compile(r'(?:"([^"\r\n]+\.(?:md|txt))"|(?<![\w])([^\s"<>|?,;!]+\.(?:md|txt)))'
                   r'(?=$|[\s.,;!?):])', re.I)
+# A path to a file in Jarvis's drafts folder: drafts/<name>, or an absolute path ending in drafts\<name>.
+DRAFT_PATH = re.compile(
+    r'"((?:[^"\r\n]*[\\/])?drafts[\\/][^"\\/\r\n]+\.(?:md|txt|csv))"'
+    r'|(?<![\w.-])((?:[A-Za-z]:[\\/][^"<>|?*\r\n]*?[\\/])?drafts[\\/][^\s"<>|?*\\/]+\.(?:md|txt|csv))'
+    r'(?=$|[\s.,;!?)\'"])', re.I)
+# A bare .csv file name. Only drafts hold CSV files Jarvis can read.
+CSV_NAME = re.compile(r'"([^"\\/\r\n]+\.csv)"|(?<![\w\\/.-])([^\s"<>|?*,;!\\/]+\.csv)(?=$|[\s.,;!?):])', re.I)
+# "What does notes.md say" asks about a file; "What does Jarvis do" does not.
+_FILE_NEXT = r'\s+(?:the\s+)?(?:(?:local\s+)?file\s+)?(?:"[^"\r\n]+\.(?:md|txt)"|[^\s"?]+\.(?:md|txt)\b)'
 MENTION_ONLY = re.compile(
-    r"^\s*(?:how (?:do|can|should|would|to)|can (?:jarvis|this app|you (?:explain|tell me how))|"
-    r"explain how|should I|what (?:is(?!\s+in\b)|does|if)|"
+    r"^\s*(?:(?:thanks|thank you|ok(?:ay)?|great|cool|got it|sure)[.!,]*\s+)?"
+    r"(?:how (?:do|can|should|would|to)|can (?:jarvis|this app|you (?:explain|tell me how))|"
+    rf"explain how|should I|what (?:is(?!\s+in\b)|does(?!{_FILE_NEXT})|if)|"
     r"(?:please )?(?:do not|don['’]t|never|avoid|no need to))\b", re.I,
 )
 
@@ -163,8 +177,44 @@ class Route:
     decision: str = "text"
 
 
+# A first line that introduces pasted or drafted material: the rest of the message is that material.
+BODY_INTRO = re.compile(
+    r"[:—-]\s*$|\b(?:below|following|this (?:e-?mail|draft|message|text|note|letter|reply|post))\b"
+    r"|^\s*(?:please\s+)?(?:write|draft|compose|rewrite|reply|respond|proofread|edit|translate|summari[sz]e|"
+    r"polish|improve|fix|shorten|tidy)\b", re.I,
+)
+ACTION_TAIL_MAX = 240
+
+
+def action_tail(text):
+    """Return the closing paragraph of a long message when it can hold the user's own request, else None.
+
+    Routing reads the first line so that drafted body text cannot trigger tools. A long message whose request
+    comes last ("...context...\\n\\nSearch my inbox for X") would otherwise reach plain chat with no tools. The
+    closing paragraph counts only when it is one short line set apart by a blank line, and only when the first
+    line does not introduce pasted material, since the end of a pasted email or draft is not the user's request.
+    """
+    stripped = text.strip()
+    paragraphs = [part.strip() for part in re.split(r"\n[ \t]*\n", stripped) if part.strip()]
+    if len(paragraphs) < 2:
+        return None
+    tail = paragraphs[-1]
+    if "\n" in tail or len(tail) > ACTION_TAIL_MAX or tail.startswith((">", '"', "“")):
+        return None
+    if BODY_INTRO.search(stripped.partition("\n")[0]):
+        return None
+    return tail
+
+
 def mailbox_tool(text):
     """Return the mailbox tool the current request asks for, or None."""
+    tool = _mailbox_request(text)
+    if tool is None and (tail := action_tail(text)) is not None:
+        tool = _mailbox_request(tail)
+    return tool
+
+
+def _mailbox_request(text):
     request, _, pasted = text.strip().partition("\n")
     if pasted.strip():
         return None
@@ -183,10 +233,149 @@ def mailbox_tool(text):
     return "email_search"
 
 
+# List requests: one operation per message, results saved as CSV files in the drafts folder.
+# "Is it possible to ..." and "how do I ..." ask about Jarvis; they never run an operation.
+LIST_QUESTION = re.compile(
+    r"^\s*(?:(?:hey |ok )?jarvis[, ]+)?(?:is it possible|would it be possible|are you able|would you be able|"
+    r"is there a way|do you (?:have a way|have the ability|support|know how)|does jarvis|can jarvis|could jarvis|"
+    r"what (?:can|could|else can) (?:you|jarvis)|how (?:do|can|would|should) (?:I|you|we|jarvis)|explain how|"
+    r"should I|what if)\b", re.I,
+)
+LIST_NOUN = (
+    r"(?:businesses|companies|shops|stores|restaurants|caf[eé]s|bakeries|bars|pubs|hotels|clinics|practices|"
+    r"dentists|physios|agencies|firms|suppliers|vendors|manufacturers|distributors|wholesalers|retailers|venues|"
+    r"studios|salons|gyms|schools|colleges|universities|charities|organi[sz]ations|non-?profits|contractors|"
+    r"builders|plumbers|electricians|accountants|lawyers|solicitors|architects|consultants|prospects|leads)"
+)
+LIST_WORD = r"(?:lists?|files?|csvs?|spreadsheets?|sheets?|rows?)"
+LIST_REF = re.compile(
+    rf"\.csv\b|\b(?:that|this|the|my|both|those|these|each|other|new)\s+(?:[\w'’-]+\s+){{0,2}}?{LIST_WORD}\b"
+    rf"|\b(?:those|these|the)\s+(?:[\w'’-]+\s+){{0,2}}?(?:{LIST_NOUN}|ones|people|contacts|addresses)\b", re.I,
+)
+# Collecting verbs that always mean a list, and everyday verbs that need a list cue as well.
+GATHER_STRONG = r"(?:gather|collect|compile|build|scrape|assemble)"
+GATHER_WEAK = r"(?:find|get|pull|search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|list|make|create)"
+LIST_CUE = re.compile(rf"\b(?:all|every|list|csv|spreadsheet|contacts?|e-?mail addresses|addresses|prospects|leads)\b",
+                      re.I)
+GATHER_WEB = re.compile(
+    rf"\b(?P<verb>{GATHER_STRONG}|{GATHER_WEAK})\b(?:\s+[\w'’-]+){{0,6}}?\s+{LIST_NOUN}\b"
+    r"|\b(?:build|make|create|compile|start)\b(?:\s+[\w'’-]+){0,3}?\s+(?:prospect|lead|outreach)\s+list\b", re.I,
+)
+MAIL_PEOPLE = re.compile(
+    rf"\b(?:{GATHER_STRONG}|{GATHER_WEAK})\b(?:\s+[\w'’-]+){{0,3}}?\s+(?:every(?:one|body)|anyone|people|senders|"
+    rf"recipients|contacts|addresses|who|{LIST_NOUN})\b.*?\b(?:e-?mailed|sent me|have sent|has sent|messaged me|"
+    r"(?:in|from) my (?:inbox|mail|mailbox|sent(?: folder| mail)?|e-?mails?))\b", re.I,
+)
+COMPARE_VERB = re.compile(
+    r"\b(?:remove|exclude|filter out|take out|drop|subtract|strip out|cross[- ]?reference|cross[- ]?check|compare|"
+    r"match|check (?:which|whether|if)|which (?:of|ones)|keep only|leave out)\b", re.I,
+)
+WRITE_EMAILS = re.compile(
+    r"\b(?:write|draft|compose|generate|prepare)\b(?:\s+[\w'’-]+){0,4}?\s+(?:e-?mails|messages|intros|"
+    r"introductions)\b", re.I,
+)
+WRITE_FOR = re.compile(r"\bfor\s+(?:each|every|all|them|everyone|every(?:one|body) on)\b", re.I)
+DRAFT_VERB = re.compile(r"\b(?:put|save|add|create|load|move|push|copy|upload|draft|make)\b", re.I)
+DRAFT_PLURAL = re.compile(r"\b(?:those|these|them|all)\b|\be-?mails\b|\.csv\b", re.I)
+LIST_CLAUSES = re.compile(r"\s*(?:,?\s*\b(?:and then|then|and also|after that|and)\b|;)\s*", re.I)
+
+
+def _list_operation(clause, *, strict):
+    """The list operation one clause asks for. strict also requires the cues that make it unambiguous."""
+    if EMAIL_DRAFT_DEST.search(clause) and DRAFT_VERB.search(clause) and (not strict or DRAFT_PLURAL.search(clause)):
+        if not (WRITE_EMAILS.search(clause) and re.search(r"\b(?:write|compose|generate|prepare)\b", clause, re.I)):
+            return "list_email_drafts"
+    if WRITE_EMAILS.search(clause) and (not strict or LIST_REF.search(clause) or WRITE_FOR.search(clause)):
+        return "list_write_emails"
+    if MAIL_PEOPLE.search(clause):
+        return "list_gather"
+    gather = GATHER_WEB.search(clause)
+    if gather and (not strict or not gather.group("verb") or re.fullmatch(GATHER_STRONG, gather.group("verb"), re.I)
+                   or LIST_CUE.search(clause)):
+        return "list_gather"
+    if COMPARE_VERB.search(clause) and (not strict or LIST_REF.search(clause)):
+        return "list_compare"
+    return None
+
+
+ABOUT_JARVIS = re.compile(r"\b(?:you|jarvis|this app)\b", re.I)
+
+
+def capability_question(text):
+    """True when the request asks whether Jarvis can do something rather than asking it to do it.
+
+    "Is it possible to find donut shops and check which emailed me?" is about Jarvis, so it is answered from the
+    feature list and runs nothing. "Is it possible to travel to Mars?" names no Jarvis feature and is left alone.
+    """
+    request = text.strip().partition("\n")[0]
+    match = LIST_QUESTION.search(request)
+    if match is None:
+        return False
+    rest = request[match.end():]
+    return bool(ABOUT_JARVIS.search(request) or _list_operation(rest, strict=False)
+                or _mailbox_request(rest) or re.search(r"\b(?:e-?mails?|inbox|fastmail|csv|files?|clipboard)\b",
+                                                       rest, re.I))
+
+
+def list_tool(text):
+    """Return the list operation the current request asks for, "compound" for several at once, or None."""
+    found = _list_request(text)
+    if found is None and (tail := action_tail(text)) is not None:
+        found = _list_request(tail)
+    return found
+
+
+def _list_request(text):
+    request, _, pasted = text.strip().partition("\n")
+    if pasted.strip() or LIST_QUESTION.search(request) or MENTION_ONLY.search(request):
+        return None
+    if _mailbox_request(request) == "email_exclusions":
+        return None
+    whole = _list_operation(request, strict=True)
+    if whole is None:
+        return None
+    # "Find all physio clinics in Leeds and remove anyone I've emailed" asks for two operations. Jarvis runs one
+    # per message, so a request for several goes to plain chat, which explains that.
+    steps = [step for clause in LIST_CLAUSES.split(request)
+             if clause.strip() and (step := _list_operation(clause, strict=False))]
+    return "compound" if len(set(steps)) > 1 else whole
+
+
+def draft_targets(request, scan):
+    """Drafts-folder files the request asks to read: a pasted drafts path, or read/open/show <name>.csv."""
+    found = tuple(dict.fromkeys(a or b for a, b in DRAFT_PATH.findall(request)))
+    bare = request.strip().strip("\"'“”").rstrip(".")
+    if found and (READ.search(scan) or bare in found) and not DRAFT.search(scan.replace(found[0], "")):
+        return found
+    if READ.search(scan):
+        if DRAFTS_FOLDER.search(scan) and not DRAFT.search(DRAFTS_FOLDER.sub("", scan)):
+            # "Read the drafts folder file summary.md": a bare name inside the drafts folder.
+            named = tuple(dict.fromkeys(a or b for a, b in PATH.findall(scan)))
+            if named:
+                return named
+        return tuple(dict.fromkeys(a or b for a, b in CSV_NAME.findall(scan)))
+    return ()
+
+
 def lexical_route(text, allowed):
+    route = _route_request(text, allowed)
+    if route.decision == "text" and (tail := action_tail(text)) is not None:
+        return _route_request(tail, allowed)
+    return route
+
+
+def _route_request(text, allowed):
     # Route on the request line only. Draft body text can contain file names or action words.
     request = text.partition("\n")[0]
-    mail = mailbox_tool(text)
+    listed = _list_request(text)
+    if listed == "compound":
+        return Route()
+    if listed is not None:
+        if listed in allowed:
+            return Route((listed,), None, "propose")
+        mail_only = listed == "list_email_drafts" or (listed == "list_gather" and MAIL_PEOPLE.search(request))
+        return Route(decision="mail_unavailable" if mail_only else "denied")
+    mail = _mailbox_request(text)
     if mail == "email_exclusions":
         # The list is one self-contained action; words like "create" or "file" must not compete with it.
         return Route((mail,), None, "propose") if mail in allowed else Route(decision="mail_unavailable")
@@ -201,13 +390,18 @@ def lexical_route(text, allowed):
         EMAIL_DRAFT_ACTION.search(scan) and EMAIL_DRAFT_DEST.search(scan) and EMAIL_WORD.search(scan)
     )
     names_file = mail is None and re.search(r"\b(?:local file|source file|file|markdown)\b", scan, re.I)
-    if READ.search(scan) and (targets or names_file):
+    drafts = draft_targets(request, scan) if mail is None else ()
+    if drafts:
+        # A drafts path also looks like a relative .md or .txt path; it belongs to draft_read alone.
+        targets = drafts
+        scores["draft_read"] = 6
+    elif READ.search(scan) and (targets or names_file):
         scores["file_read"] = 4 + bool(targets)
     if mail is not None:
         scores[mail] = 7
     if email_draft_intent:
         scores["email_draft_create"] = 7
-    if (not email_draft_intent or targets) and DRAFT.search(scan) and (DRAFT_OBJECT.search(scan) or targets) and (
+    if not drafts and (not email_draft_intent or targets) and DRAFT.search(scan) and (DRAFT_OBJECT.search(scan) or targets) and (
         targets or re.search(r"\b(?:save|export|artifact|file|markdown)\b", scan, re.I)
     ):
         scores["draft_create"] = 4 + bool(targets)
@@ -216,6 +410,10 @@ def lexical_route(text, allowed):
         scores[name] = 6
     if mail is None and MCP.search(scan) and READ.search(scan):
         scores["mcp_read"] = 6
+    named_tool = NAMED_TOOL.search(scan)
+    if named_tool and named_tool.group(1).lower() in TOOLS and not scores:
+        # A tool named outright is the request; with other signals present, they already decide it.
+        scores[named_tool.group(1).lower()] = 6
     names = tuple(sorted((name for name in scores if name in allowed), key=lambda name: (-scores[name], name)))[:3]
     if not scores:
         return Route()
@@ -446,6 +644,35 @@ def classify_request(
     # 1. Screenshot / document analysis
     screenshot_cmd = bool(SCREENSHOT_INTENT.match(text)) if not local_input else False
     has_attachments = bool(attachments) or bool(ATTACHED_FILE_MARKER.search(request))
+
+    # A question about what Jarvis can do is answered in plain chat from its feature list, without a lookup.
+    if not (has_screenshot or screenshot_cmd or has_attachments) and capability_question(text):
+        return RoutingDecision(
+            category="quick_conversational",
+            interaction_mode=norm_mode,
+            resolved_mode=forced_runtime or "fast",
+            override_applied=is_override,
+            reason="capability_question",
+            budget_profile="quick",
+            web_route=WebRoute(),
+            tool_route=Route(),
+        )
+
+    # List requests are settled before web routing, which would answer "find all donut shops" as a question.
+    listed = list_tool(text) if tool_mode != "off" and evidence_query is None and not public_queries else None
+    if listed is not None and not (has_screenshot or screenshot_cmd or has_attachments):
+        tool_route = lexical_route(text, allowed) if listed != "compound" else Route()
+        return RoutingDecision(
+            category="multi_step_tool_workflow" if listed != "compound" else "quick_conversational",
+            interaction_mode=norm_mode,
+            resolved_mode=forced_runtime or ("thinking" if complex_cue else "fast"),
+            override_applied=is_override,
+            reason=f"tool_{tool_route.decision}" if listed != "compound" else "list_compound",
+            budget_profile="tool" if listed != "compound" else "quick",
+            web_route=WebRoute(),
+            tool_route=tool_route,
+            use_tools=listed != "compound",
+        )
 
     # Mailbox requests are private, so they are settled before any web route can turn them into a public query.
     if (tool_mode != "off" and evidence_query is None and not public_queries

@@ -126,7 +126,7 @@ class _StubRuntime:
         self.replies = list(replies)
         self.seen_messages = []
 
-    def generate(self, messages, mode, mode_cfg, on_text=None, **options):
+    def generate(self, messages, mode, mode_cfg, on_text=None, cancel_after_first=False, **options):
         self.seen_messages.append(messages)
         text = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return Result(text=text, finish_reason="stop")
@@ -308,6 +308,13 @@ class FastmailMcpTests(unittest.TestCase):
                 # Confirm prior assistant draft was provided as reference context.
                 joined = "\n".join(m["content"] for m in stub.seen_messages[0])
                 self.assertIn("Hi Alice, does Thursday at 1pm work?", joined)
+
+                # The receipt-only turn is saved: the transcript shows the receipt, later prompts see the note.
+                shown = state.history(task_id)[-1]["final_text"]
+                self.assertEqual(shown, receipt3.display_text())
+                _, _, recent, _ = state.snapshot(task_id, 1)
+                self.assertTrue(recent[-1]["final_text"].startswith(
+                    "[Jarvis ran email_draft_create: created Fastmail draft M-draft-42"))
         finally:
             server.shutdown()
             server.server_close()
@@ -486,6 +493,43 @@ class FastmailMcpTests(unittest.TestCase):
         answer = stub.seen_messages[1]
         self.assertIn("marketing exclusion list", answer[0]["content"])
         self.assertIn("Exclusion list total: 2 (2 new)", answer[-1]["content"])
+
+    def test_tool_turn_is_remembered_without_mail_content(self):
+        mock_state = self._sent_state()
+        url = self._serve(mock_state)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._make_config(Path(tmp), f'[tools.fastmail]\nurl = "{url}"\ntoken = "test-secret-token"\n')
+            state = State(config.state_dir / "state.db", config.project)
+            task_id = state.create("admin", "Marketing")
+            answer = "Saved 2 addresses, including ann@example.com."
+            stub = _StubRuntime('{"action":"email_exclusions","arguments":{"query":"","max_emails":1000}}',
+                                answer, "It is already done.")
+            turns = Turns(config, state, stub)
+            first = turns.ask(task_id, "Search my sent folder and create an exclusion list for marketing", "fast")
+            self.assertEqual(first.text, answer)
+            second = turns.ask(task_id, "Thanks. Is there anything left to do?", "fast")
+            history = state.history(task_id)
+        self.assertEqual(second.text, "It is already done.")
+        self.assertEqual(len(stub.seen_messages), 3)
+        prompt = "\n".join(str(m["content"]) for m in stub.seen_messages[2])
+        note = ("[Jarvis ran email_exclusions: scanned 3 sent emails, 2 addresses, 2 new, 2 in the list, "
+                "saved to drafts/marketing-exclusions.csv. All matching sent mail was scanned.]")
+        self.assertIn(note, prompt)
+        self.assertLessEqual(len(note.encode("utf-8")), 300)
+        self.assertIn("Saved 2 addresses, including [address].", prompt)
+        for address in ("ann@example.com", "Ann@Example.com", "bob@example.org", "me@example.com"):
+            self.assertNotIn(address, prompt)
+        # The transcript keeps exactly what the user saw, and both turns form one branch.
+        self.assertEqual([turn["final_text"] for turn in history], [answer, "It is already done."])
+        self.assertEqual(history[1]["parent_turn_id"], history[0]["id"])
+
+    def test_history_note_is_capped_and_omits_source(self):
+        from jarvis.tool_flow import Receipt, history_note
+        note = history_note(Receipt("read", "file_read", "notes.md", "SOURCE-BODY " * 100))
+        self.assertEqual(note, "[Jarvis ran file_read: read notes.md. Its content is not kept in history.]")
+        long = history_note(Receipt("created", "draft_create", "x" * 1000))
+        self.assertLessEqual(len(long.encode("utf-8")), 300)
+        self.assertTrue(long.endswith("...]"))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from .cancellation import check_turn
 from .config import JarvisError
 from .desktop_turn import DesktopTurn
 from .errors import classify_error
+from .memory_suggest import MemorySuggester
 from .recovery import RecoveryReport, RunJournal
 from .runtime_events import (
     ContextBudgetEvent,
@@ -99,6 +100,7 @@ class RuntimeController:
         self._shutting_down = False
         self._shutdown_report: ShutdownReport | None = None
         self._last_recovery_report: RecoveryReport | None = None
+        self.memory_suggester = MemorySuggester()
 
     def _active_system_one(self) -> Any | None:
         if self.system_one is not None:
@@ -482,6 +484,8 @@ class RuntimeController:
             if self._shutting_down:
                 raise JarvisError("RuntimeController is shutting down; new work cannot be submitted.")
 
+        # A memory suggestion pass from the last turn must not hold the model while this turn waits.
+        self.memory_suggester.cancel()
         resolved_turn_id = turn_id or uuid4().hex
         resolved_run_id = run_id or uuid4().hex
         cancel_holder: list[threading.Event] = []
@@ -531,6 +535,11 @@ class RuntimeController:
                 cancel_holder.append(turn.cancel)
                 started.set()
                 turn.thread.join()
+                if not turn.error and not turn.cancel.is_set() and not isinstance(turn.result, Receipt):
+                    try:
+                        self.memory_suggester.schedule(turns, task_id, prompt, turn.result)
+                    except Exception:
+                        pass
                 if self.journal is not None:
                     try:
                         if turn.cancel.is_set() or getattr(turn.result, "canceled", False):

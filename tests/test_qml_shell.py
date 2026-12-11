@@ -392,6 +392,8 @@ def test_model_switching_updates_app_state_diagnostics_and_palette(qml_session, 
     assert app_state.modelName == target["name"]
     assert any(m["id"] == target["id"] and m["active"] for m in app_state.availableModels)
     assert any(row["label"] == "Active Model" and row["value"] == target["name"] for row in ws.diagnosticsRows)
+    assert any(row["label"] == "Request dumps" and row["value"].startswith("Off. Folder: ")
+               for row in ws.diagnosticsRows)
 
     # Command palette also exposes models and can switch back
     ov.openPalette()

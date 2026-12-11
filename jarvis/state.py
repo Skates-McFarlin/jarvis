@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .config import JarvisError, ROLES
 from .knowledge_vec import load_sqlite_vec
-from .memory import SCHEMA as MEMORY_SCHEMA, validate_staged
+from .memory import SCHEMA as MEMORY_SCHEMA, SUGGESTIONS_SCHEMA, validate_staged
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
     PHASE1_CORE_SCHEMA as SCHEMA,
@@ -27,6 +27,23 @@ CREATE TABLE IF NOT EXISTS turn_branches (
 );
 CREATE INDEX IF NOT EXISTS idx_turn_branches_task ON turn_branches(task_id, parent_turn_id, turn_id);
 CREATE INDEX IF NOT EXISTS idx_turn_branches_group ON turn_branches(task_id, branch_group, turn_id);
+"""
+
+# Tool turns save a code-built note plus the reply as final_text for later prompts.
+# shown keeps the exact text the user saw, so transcripts display it unchanged.
+_TOOL_TURNS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tool_turns (
+    turn_id INTEGER PRIMARY KEY REFERENCES turns(id),
+    shown TEXT NOT NULL
+);
+"""
+
+# A short target for a tool outcome, so the session-state block can say what an action touched.
+_TOOL_TARGETS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tool_targets (
+    event_id INTEGER PRIMARY KEY REFERENCES tool_events(id),
+    target TEXT NOT NULL
+);
 """
 
 _MODEL_REGISTRY_SCHEMA = """
@@ -84,8 +101,11 @@ class State:
         self.migration_report = migrate_sqlite(self.path)
         with self.transaction("BEGIN IMMEDIATE") as db:
             db.executescript(_TURN_BRANCHES_SCHEMA)
+            db.executescript(_TOOL_TURNS_SCHEMA)
+            db.executescript(_TOOL_TARGETS_SCHEMA)
             db.executescript(_MODEL_REGISTRY_SCHEMA)
             db.executescript(_SYSTEM_ONE_AUDIT_SCHEMA)
+            db.executescript(SUGGESTIONS_SCHEMA)
             db.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (project,))
             db.execute(
                 "INSERT OR IGNORE INTO project_metadata(project, schema_version, metadata) VALUES (?, ?, '{}')",
@@ -397,7 +417,10 @@ class State:
             saved = db.execute("SELECT 1 FROM memory_assertions WHERE task_id=? LIMIT 1", (task_id,)).fetchone()
             if saved or (task["status"] == "completed" and task["state"].get("memory")):
                 raise JarvisError("This chat is the source of facts in Memory, so it can't be deleted.")
-            db.execute("DELETE FROM desktop_references WHERE turn_id IN (SELECT id FROM turns WHERE task_id=?)", (task_id,))
+            for table in ("desktop_references", "tool_turns"):
+                db.execute(f"DELETE FROM {table} WHERE turn_id IN (SELECT id FROM turns WHERE task_id=?)", (task_id,))
+            db.execute("DELETE FROM tool_targets WHERE event_id IN (SELECT id FROM tool_events WHERE task_id=?)",
+                       (task_id,))
             # One statement removes every branch row, so parent links never point at a missing turn.
             for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
                           "permission_records", "workflow_runs", "system_one_audit"):
@@ -566,7 +589,8 @@ class State:
         with self.transaction("BEGIN") as db:
             self._task(db, task_id)
             row = db.execute(
-                "SELECT id, user_text, final_text FROM turns WHERE id=? AND task_id=?",
+                "SELECT id, user_text, COALESCE(tool_turns.shown, final_text) AS final_text FROM turns "
+                "LEFT JOIN tool_turns ON tool_turns.turn_id=turns.id WHERE id=? AND task_id=?",
                 (turn_id, task_id),
             ).fetchone()
             if row is None:
@@ -609,8 +633,9 @@ class State:
             selected_ids = active_ids[-limit:] if limit and len(active_ids) > limit else active_ids
             placeholders = ",".join("?" for _ in selected_ids)
             rows = db.execute(
-                f"SELECT turns.id, user_text, final_text, links FROM turns LEFT JOIN desktop_references "
-                f"ON desktop_references.turn_id=turns.id WHERE turns.id IN ({placeholders})",
+                f"SELECT turns.id, user_text, COALESCE(tool_turns.shown, final_text) AS final_text, links "
+                f"FROM turns LEFT JOIN desktop_references ON desktop_references.turn_id=turns.id "
+                f"LEFT JOIN tool_turns ON tool_turns.turn_id=turns.id WHERE turns.id IN ({placeholders})",
                 tuple(selected_ids),
             ).fetchall()
             by_id = {int(row["id"]): row for row in rows}
@@ -687,13 +712,18 @@ class State:
         ordered = [by_id[tid] for tid in lineage_ids if tid in by_id]
         return task, linked, ordered[-history_limit:], sprint["generation"]
 
-    def save_turn(self, task, generation, user_text, final_text, *, parent_turn_id=_UNSET):
+    def save_turn(self, task, generation, user_text, final_text, *, parent_turn_id=_UNSET, note=None, shown=None):
+        """Save a turn. A tool turn passes note, which leads final_text, and shown, the text the user saw."""
+        if note is not None:
+            final_text = f"{note}\n\n{final_text}" if final_text else note
         with self.transaction("BEGIN IMMEDIATE") as db:
             latest = self._task(db, task["id"])
             if latest["revision"] != task["revision"] or self._sprint(db)["generation"] != generation:
                 raise JarvisError("Task state changed while generating. The reply was not saved. Retry the turn.")
             turn_id = db.execute("INSERT INTO turns(task_id,generation,user_text,final_text) VALUES(?,?,?,?)",
                                  (task["id"], generation, user_text, final_text)).lastrowid
+            if shown is not None:
+                db.execute("INSERT INTO tool_turns VALUES(?,?)", (turn_id, shown))
             self._record_branch_turn(db, task["id"], int(turn_id), parent_turn_id=parent_turn_id)
             db.execute("UPDATE tasks SET revision=revision+1 WHERE id=?", (task["id"],))
             return int(turn_id)
@@ -707,12 +737,31 @@ class State:
             )
             return [dict(row) | {"names": json.loads(row["names"])} for row in rows]
 
-    def log_tool(self, task_id, attempt, stage, channel, names, code):
+    def log_tool(self, task_id, attempt, stage, channel, names, code, target=None):
         with self.transaction() as db:
-            db.execute(
+            event_id = db.execute(
                 "INSERT INTO tool_events(task_id, attempt, stage, channel, names, code) VALUES (?, ?, ?, ?, ?, ?)",
                 (task_id, attempt, stage, channel, json.dumps(names), code),
-            )
+            ).lastrowid
+            if target:
+                db.execute("INSERT INTO tool_targets VALUES (?, ?)", (event_id, target))
+
+    def completed_tools(self, task_id, statuses, limit):
+        """Newest completed tool outcomes for one objective: tool, status, short target and UTC time."""
+        statuses = sorted(statuses)
+        with self.transaction("BEGIN") as db:
+            rows = db.execute(
+                f"SELECT names, code, time, target FROM tool_events LEFT JOIN tool_targets "
+                f"ON tool_targets.event_id=tool_events.id WHERE task_id=? AND stage='outcome' "
+                f"AND code IN ({','.join('?' for _ in statuses)}) ORDER BY tool_events.id DESC LIMIT ?",
+                (task_id, *statuses, limit),
+            ).fetchall()
+        result = []
+        for row in rows:
+            names = json.loads(row["names"])
+            if names:
+                result.append({"tool": names[0], "status": row["code"], "target": row["target"], "time": row["time"]})
+        return result
 
     def tool_guard(self, db, task, generation, *, writes):
         latest = self._task(db, task["id"])

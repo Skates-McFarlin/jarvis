@@ -28,8 +28,32 @@ def relative_parts(value, *, draft=False, extensions=(".md", ".txt")):
         raise ToolError("path_denied", "Use a regular relative path inside the configured tool directory.")
     if (draft and len(parts) != 1) or (extensions is not None and
                                        PureWindowsPath(parts[-1]).suffix.lower() not in extensions):
-        raise ToolError("path_denied", "Use a .md or .txt file. Drafts require a single filename.")
+        kinds = " or ".join(extensions or (".md", ".txt"))
+        raise ToolError("path_denied", f"Use a {kinds} file. Drafts require a single filename.")
     return parts
+
+
+def scoped_parts(root, value, *, draft=False, extensions=(".md", ".txt"), strip_root_name=False):
+    """Relative parts of value inside root.
+
+    value is a relative path, an absolute Windows path that resolves inside root, or with strip_root_name a path
+    that starts with root's own folder name (such as drafts/name.csv). Handle checks happen when the file opens.
+    """
+    parsed = PureWindowsPath(value)
+    if parsed.anchor:
+        if not re.fullmatch(r"[A-Za-z]:\\", parsed.anchor):
+            raise ToolError("path_denied", "Use a regular relative path inside the configured tool directory.")
+        # Validate the given components first, so "..", trailing dots and device names are refused, not resolved.
+        relative_parts(value[len(parsed.anchor):], extensions=extensions)
+        base, full = os.path.abspath(root), os.path.abspath(value)
+        if not os.path.normcase(full).startswith(os.path.normcase(base.rstrip("\\")) + "\\"):
+            raise ToolError("path_denied", "The path is outside the configured tool directory.")
+        value = full[len(base.rstrip("\\")) + 1:]
+    elif strip_root_name:
+        head, *rest = re.split(r"[/\\]", value, maxsplit=1)
+        if rest and rest[0] and head.casefold() == Path(root).name.casefold():
+            value = rest[0]
+    return relative_parts(value, draft=draft, extensions=extensions)
 
 
 def utf8_bytes(text):
@@ -42,14 +66,17 @@ def utf8_bytes(text):
     return data
 
 
-def decode_text(data):
-    if len(data) > MAX_BYTES:
-        raise ToolError("size_limit", f"Source exceeds the {MAX_BYTES}-byte limit.")
+def decode_text(data, limit=MAX_BYTES):
+    if len(data) > limit:
+        raise ToolError("size_limit", f"Source exceeds the {limit}-byte limit.")
     try:
         result = data.decode("utf-8-sig")
     except UnicodeError:
         raise ToolError("invalid_text", "Source must be UTF-8 text.") from None
-    utf8_bytes(result)
+    if limit <= MAX_BYTES:
+        utf8_bytes(result)
+    elif "\0" in result:
+        raise ToolError("invalid_text", "Source must contain no NUL.")
     return result
 
 
@@ -123,11 +150,12 @@ def pinned_directory(path, *, create=False):
         yield path
 
 
-def read_file(root, relative):
-    parts = relative_parts(relative)
+def read_file(root, value, *, limit=MAX_BYTES, **scope):
+    """Read one UTF-8 file under root. scope takes scoped_parts options. Returns (relative name, text)."""
+    parts = scoped_parts(root, value, **scope)
     target = root.joinpath(*parts)
     with pinned_directory(target.parent), win_open(target) as handle:
-        return decode_text(handle.read(MAX_BYTES + 1))
+        return "/".join(parts), decode_text(handle.read(limit + 1), limit)
 
 
 def publish_draft(root, name, data):

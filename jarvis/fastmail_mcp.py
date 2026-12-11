@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import JarvisError
+from .lists import cell as _cell
 from .tool_schema import ToolError, strict_json
 
 
@@ -159,11 +160,6 @@ def _addresses(value) -> list[tuple[str, str]]:
         if EMAIL_PATTERN.fullmatch(address):
             found.append((name, address))
     return found
-
-
-def _cell(value: str) -> str:
-    # Stop spreadsheet apps from treating a contact name as a formula.
-    return "'" + value if value[:1] in {"=", "+", "-", "@", "\t", "\r"} else value
 
 
 def save_exclusions(path: Path, recipients: dict[str, dict]) -> tuple[int, int]:
@@ -427,9 +423,25 @@ class FastmailMcpClient:
         Returns (recipients by address, emails scanned, whether more sent mail remained unscanned).
         Your own sending addresses are left out.
         """
+        return self.people(query, "recipients", max_emails, should_stop)
+
+    def people(self, query: str = "", side: str = "recipients", max_emails: int = 1000,
+               should_stop=None) -> tuple[dict, int, bool]:
+        """Collect the addresses on one side of matching mail, with a count and the newest date for each.
+
+        side "recipients" scans Sent mail and reads To, Cc and Bcc. side "senders" scans the mail that query
+        matches and reads From. Your own addresses are left out either way. Returns (people by address, emails
+        scanned, whether more matching mail remained unscanned).
+        """
+        if side not in {"recipients", "senders"}:
+            raise ToolError("invalid_arguments", "Choose senders or recipients.")
         session = self._connect()
-        filters = " ".join(term for term in query.split() if term.lower() != SENT_QUERY)
-        search = f"{SENT_QUERY} {filters}".strip()
+        if side == "recipients":
+            filters = " ".join(term for term in query.split() if term.lower() != SENT_QUERY)
+            search = f"{SENT_QUERY} {filters}".strip()
+            fields = ("to", "cc", "bcc")
+        else:
+            search, fields = query.strip(), ("from",)
         recipients: dict[str, dict] = {}
         senders = {self.from_address.lower()} if self.from_address else set()
         scanned, cursor, more = 0, None, False
@@ -445,10 +457,11 @@ class FastmailMcpClient:
                 raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
             for email in results:
                 scanned += 1
-                senders.update(address for _, address in _addresses(email.get("from")))
+                if side == "recipients":
+                    senders.update(address for _, address in _addresses(email.get("from")))
                 when = email.get("sentAt") or email.get("receivedAt")
                 when = when if isinstance(when, str) else ""
-                for field in ("to", "cc", "bcc"):
+                for field in fields:
                     for name, address in _addresses(email.get(field)):
                         info = recipients.setdefault(address, {"name": "", "count": 0, "last": ""})
                         info["count"] += 1

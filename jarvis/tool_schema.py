@@ -32,6 +32,10 @@ class FileRead(Strict):
     path: Location
 
 
+class DraftRead(Strict):
+    path: Location
+
+
 class DraftCreate(Strict):
     name: Location
     content: Body
@@ -73,6 +77,38 @@ class EmailRead(Strict):
 class EmailExclusions(Strict):
     query: MailQuery = ""
     max_emails: int = Field(default=1000, ge=1, le=5000)
+
+
+ListFile = Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=160,
+                                          pattern=r"^[^*?\"<>|\x00-\x1f]+\.[cC][sS][vV]$")]
+ListQuery = Annotated[str, StringConstraints(strip_whitespace=True, max_length=240, pattern=r"^[^\x00-\x1f\x7f]*$")]
+
+
+class ListGather(Strict):
+    source: Literal["web", "mail"]
+    query: ListQuery
+    people: Literal["senders", "recipients"] = "senders"
+    limit: int = Field(default=20, ge=1, le=20)
+    max_emails: int = Field(default=1000, ge=1, le=5000)
+    save_as: ListFile | None = None
+
+
+class ListCompare(Strict):
+    file: ListFile
+    other: ListFile
+    match_on: Literal["email", "domain", "name"] = "email"
+    keep: Literal["matches", "non_matches", "all"]
+    save_as: ListFile | None = None
+
+
+class ListWriteEmails(Strict):
+    file: ListFile
+    limit: int = Field(default=10, ge=1, le=25)
+
+
+class ListEmailDrafts(Strict):
+    file: ListFile
+    limit: int = Field(default=25, ge=1, le=25)
 
 
 class WebLookup(Strict):
@@ -139,7 +175,11 @@ MAIL_QUERY_HELP = (
 )
 
 TOOLS = {
-    "file_read": ToolSpec(FileRead, "Read one UTF-8 .txt or .md file under the configured source directory."),
+    "file_read": ToolSpec(FileRead, "Read one UTF-8 .txt or .md file under the configured source directory. "
+                          "path is relative to that directory or an absolute path inside it."),
+    "draft_read": ToolSpec(DraftRead, "Read one .md, .txt or .csv file in Jarvis's local drafts folder, such as "
+                           "marketing-exclusions.csv. path is the file name, drafts/<name>, or an absolute path "
+                           "inside the drafts folder. A CSV returns its header, row count and first rows."),
     "draft_create": ToolSpec(DraftCreate, "Create one local .md or .txt draft with the given filename and content.",
                              writes=True),
     "clipboard_read": ToolSpec(ClipboardRead, "Read Windows clipboard plain text.", explicit=True),
@@ -166,6 +206,34 @@ TOOLS = {
         "optional extra filters such as after:1y or to:example.com; leave it empty to scan all sent mail. "
         "max_emails caps how many sent emails are scanned.",
     ),
+    "list_gather": ToolSpec(
+        ListGather,
+        "Make a new list and save it as a CSV in the drafts folder. source web: search the public web for "
+        "organisations that match query, such as 'donut shops in Leeds', and save each one's name, website and "
+        "public email addresses (limit is how many organisations, up to 20). source mail: save the people in the "
+        "user's Fastmail mail that match query, which holds only Fastmail filters such as from:, subject:word or "
+        "after:1y; people is senders (who emailed the user) or recipients (who the user emailed). save_as is an "
+        "optional file name ending in .csv.",
+    ),
+    "list_compare": ToolSpec(
+        ListCompare,
+        "Compare a CSV list in the drafts folder (file) with another (other) and save the result as a new CSV. "
+        "match_on is email, domain (website or email domain) or name. keep is matches (rows of file that are also "
+        "in other), non_matches (rows of file that are not in other) or all (every row of file with a matched "
+        "column). marketing-exclusions.csv holds everyone the user has emailed, so use it as other with "
+        "non_matches to remove people already emailed. save_as is an optional file name ending in .csv.",
+    ),
+    "list_write_emails": ToolSpec(
+        ListWriteEmails,
+        "Write one outreach email for each row of a CSV list in the drafts folder, from project memory "
+        "(product.name and outreach preferences), and save them to <file>-emails.csv. limit is how many to "
+        "write in this message. Never sends.",
+    ),
+    "list_email_drafts": ToolSpec(
+        ListEmailDrafts,
+        "Save each email in a CSV made by list_write_emails to the user's Fastmail Drafts folder, one draft per "
+        "row. Never sends.",
+    ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
     "workspace_search": ToolSpec(WorkspaceSearch, "Find a literal string in project source.", managed=True),
@@ -180,6 +248,11 @@ TOOLS = {
 class ReadAction(Strict):
     action: Literal["file_read"]
     arguments: FileRead
+
+
+class DraftReadAction(Strict):
+    action: Literal["draft_read"]
+    arguments: DraftRead
 
 
 class DraftAction(Strict):
@@ -222,21 +295,44 @@ class EmailExclusionsAction(Strict):
     arguments: EmailExclusions
 
 
+class ListGatherAction(Strict):
+    action: Literal["list_gather"]
+    arguments: ListGather
+
+
+class ListCompareAction(Strict):
+    action: Literal["list_compare"]
+    arguments: ListCompare
+
+
+class ListWriteEmailsAction(Strict):
+    action: Literal["list_write_emails"]
+    arguments: ListWriteEmails
+
+
+class ListEmailDraftsAction(Strict):
+    action: Literal["list_email_drafts"]
+    arguments: ListEmailDrafts
+
+
 class NoAction(Strict):
     action: Literal["none"]
     arguments: ClipboardRead
 
 
 ENVELOPE = TypeAdapter(Annotated[
-    Union[ReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
-          EmailSearchAction, EmailReadAction, EmailExclusionsAction, NoAction],
+    Union[ReadAction, DraftReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
+          EmailSearchAction, EmailReadAction, EmailExclusionsAction, ListGatherAction, ListCompareAction,
+          ListWriteEmailsAction, ListEmailDraftsAction, NoAction],
     Field(discriminator="action"),
 ])
 ENVELOPE_MODELS = {
-    "file_read": ReadAction, "draft_create": DraftAction, "clipboard_read": ClipboardReadAction,
+    "file_read": ReadAction, "draft_read": DraftReadAction, "draft_create": DraftAction, "clipboard_read": ClipboardReadAction,
     "clipboard_write": ClipboardWriteAction, "mcp_read": McpReadAction,
     "email_draft_create": EmailDraftAction, "email_search": EmailSearchAction, "email_read": EmailReadAction,
     "email_exclusions": EmailExclusionsAction,
+    "list_gather": ListGatherAction, "list_compare": ListCompareAction,
+    "list_write_emails": ListWriteEmailsAction, "list_email_drafts": ListEmailDraftsAction,
     "none": NoAction,
 }
 

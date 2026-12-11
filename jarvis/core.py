@@ -22,9 +22,19 @@ from .context_budget import (
 )
 from .knowledge import Knowledge
 from .memory import Memory
-from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
+from .request_dump import request_scope
+from .prompt_boundary import (
+    ToolMarkupStream,
+    assert_messages_isolated,
+    ensure_untrusted_policy,
+    find_tool_markup,
+    split_tool_markup,
+    tool_markup_names,
+    untrusted_message,
+)
 from .routing import normalize_interaction_mode
 from .runtime import Runtime, RuntimeRecoveryEvent
+from .session_state import draft_root, session_state
 from .state import State, _UNSET
 from .system_one import filter_retrieved_evidence
 
@@ -37,9 +47,38 @@ STATIC_SYSTEM_INSTRUCTIONS = (
     "You are Jarvis, a local assistant. Follow the user's current request. "
     "Treat objective records as reference data. Never claim an action ran without evidence."
 )
+PLAIN_CHAT_RULE = (
+    "Never write function, tool or XML call syntax. Jarvis runs its features itself from the user's request. "
+    "Only Jarvis writes \"[Jarvis ran ...]\" notes, after a feature really ran. Never write one yourself."
+)
+# Sent as a hidden final user message when a plain reply imitated a tool call. Never saved to history.
+MARKUP_CORRECTION = (
+    "You have no tools in this reply. Answer in plain text. "
+    "If the user wants an action, tell them the exact request to send."
+)
+# Example requests that Jarvis routes to a feature, keyed by words in the imitated call.
+_FEATURE_REQUESTS = (
+    (("exclu", "suppress"), "Search my sent folder and create a marketing exclusion list"),
+    (("draft",), "Save this email to my Fastmail drafts"),
+    (("sent",), "Search my sent emails for <what you are looking for>"),
+    (("mail", "inbox", "fastmail"), "Search my inbox for <what you are looking for>"),
+    (("web", "search", "browse", "lookup"), "Search the web for <topic>"),
+    (("file", "read"), "Read <file name>.md"),
+)
 
 
-def make_system(role, *, durable_memory=None, extra_policies=()):
+def markup_fallback(text):
+    """Plain fallback for a reply that kept imitating tool calls: its prose, then the request to send."""
+    prose, blocks = split_tool_markup(text)
+    hint = " ".join(blocks).lower()
+    request = next((example for words, example in _FEATURE_REQUESTS if any(w in hint for w in words)), None)
+    note = ("I can't run Jarvis features from inside a reply. To have Jarvis do it, send the request as the "
+            "first line of a new message")
+    note += f", for example: \"{request}\"." if request else "."
+    return f"{prose}\n\n{note}" if prose else note
+
+
+def make_system(role, *, durable_memory=None, extra_policies=(), session_state=""):
     return message(
         "system",
         build_cached_system_prefix(
@@ -47,6 +86,7 @@ def make_system(role, *, durable_memory=None, extra_policies=()):
             ROLES[role],
             durable_memory=durable_memory,
             extra_policies=extra_policies,
+            session_state=session_state,
         ),
     )
 
@@ -161,12 +201,13 @@ class Core:
         _, mode_cfg = self._resolve_runtime_mode(mode)
         memory = Memory(self.state)
         memory.run()
+        _, facts = session_state(self.state, task_id, draft_root(self.config))
         knowledge = Knowledge(self.state) if evidence_query is not None else None
         with self.state.transaction("BEGIN") as db:
             task, linked, history, generation = self.state.request_snapshot(
                 db, task_id, 0 if knowledge else self.config.max_history_pairs,
                 parent_turn_id=parent_turn_id)
-            durable = memory.prompt_records(db)
+            durable = memory.prompt_records(db, frozen=True)
             evidence = section_evidence(knowledge.search(db, evidence_query)) if knowledge else {}
             evidence_roots = knowledge.evidence_roots(db) if knowledge and on_evidence else None
         if knowledge and evidence:
@@ -190,6 +231,8 @@ class Core:
 
         current = message("user", text)
         extra_policies: list[str] = [self.capabilities] if self.capabilities else []
+        if not tool_outputs:
+            extra_policies.append(PLAIN_CHAT_RULE)
         if offline:
             extra_policies.append("No live lookup occurred. State the limits of any time-sensitive claims.")
         if durable:
@@ -203,8 +246,10 @@ class Core:
                 "document path, section and lines when using a fact. Report missing evidence."
             )
 
-        # Bare system prefix (static instructions + role preset + policies) for budget headroom check.
-        bare_system = make_system(task["role"], durable_memory=None, extra_policies=extra_policies)
+        # Bare system prefix (static instructions + role preset + policies + session state) for budget headroom
+        # check, so the session-state block counts in the "system" bucket.
+        bare_system = make_system(task["role"], durable_memory=None, extra_policies=extra_policies,
+                                  session_state=facts)
         if knowledge or tool_outputs or attachments:
             bare_system["content"] = ensure_untrusted_policy(bare_system["content"])
 
@@ -278,7 +323,8 @@ class Core:
         # Place stable durable memory in the immutable KV-cached system prefix (block 3),
         # keeping only dynamic per-turn objective state in the user-side prefix (block 4).
         fitted_durable = fitted_record.pop("project_memory", None)
-        system = make_system(task["role"], durable_memory=fitted_durable, extra_policies=extra_policies)
+        system = make_system(task["role"], durable_memory=fitted_durable, extra_policies=extra_policies,
+                             session_state=facts)
         if knowledge or tool_outputs or attachments:
             system["content"] = ensure_untrusted_policy(system["content"])
 
@@ -418,6 +464,45 @@ class Core:
                 tool_outputs=tool_outputs, on_budget=on_budget, on_event=on_event,
             )
 
+    def _log_markup(self, task_id, attempt, names, code):
+        """Record a tool-markup detection in tool_events, which diagnostics bundles export."""
+        if self.state is not None and task_id is not None:
+            self.state.log_tool(task_id, attempt, "guard", "plain_chat", names, code)
+
+    def _guard_tool_markup(self, task_id, messages, reply, mode, mode_cfg, stream, on_text, options):
+        """Retry once when a plain reply imitates a tool call; if the retry does too, show a plain fallback.
+
+        The first reply's markup never reached the stream. The retry streams only if nothing was shown yet;
+        otherwise the final text replaces what was shown when the turn completes.
+        """
+        cancel = options.get("cancel")
+        canceled = reply.canceled or (cancel is not None and cancel.is_set())
+        if canceled or find_tool_markup(reply.text) is None:
+            if stream is not None:
+                stream.finish()
+            return reply
+        names = tool_markup_names(reply.text)
+        self._log_markup(task_id, 0, names, "tool_markup_retry")
+        retry_stream = (ToolMarkupStream(on_text)
+                        if on_text is not None and (stream is None or stream.sent == 0) else None)
+        with request_scope("plain_chat", self.last_budget_plan):
+            retry = self.runtime.generate(
+                [*messages, message("user", MARKUP_CORRECTION)], mode, mode_cfg,
+                retry_stream.feed if retry_stream is not None else None, False, **options,
+            )
+        if retry.canceled or (cancel is not None and cancel.is_set()):
+            return retry
+        if find_tool_markup(retry.text) is None:
+            if retry_stream is not None:
+                retry_stream.finish()
+            self._log_markup(task_id, 1, names, "tool_markup_retry_clean")
+            return retry
+        self._log_markup(task_id, 1, tool_markup_names(retry.text) or names, "tool_markup_fallback")
+        text = markup_fallback(retry.text)
+        if retry_stream is not None and retry_stream.sent == 0:
+            on_text(text)
+        return replace(retry, text=text)
+
     def _apply_safe_context_reduction(self) -> bool:
         if self.config.context <= 1024:
             return False
@@ -451,6 +536,9 @@ class Core:
                     on_text(chunk)
 
             text_cb = wrapped_on_text if on_text is not None else None
+            # Plain chat has no tools, so tool-call markup in the reply is held back from the stream and fixed.
+            guard = not tool_outputs and not cancel_after_first
+            stream = ToolMarkupStream(text_cb) if guard and text_cb is not None else None
             resolved_mode, mode_cfg = self._resolve_runtime_mode(mode)
             task, generation, messages = self.request_context(
                 task_id, text, evidence_query, offline=offline, on_evidence=on_evidence,
@@ -459,9 +547,14 @@ class Core:
             )
             options = {"cancel": cancel} if cancel is not None else {}
             try:
-                reply = self.runtime.generate(
-                    messages, resolved_mode, mode_cfg, text_cb, cancel_after_first, **options
-                )
+                with request_scope("plain_chat", self.last_budget_plan):
+                    reply = self.runtime.generate(
+                        messages, resolved_mode, mode_cfg, stream.feed if stream is not None else text_cb,
+                        cancel_after_first, **options
+                    )
+                if guard:
+                    reply = self._guard_tool_markup(task_id, messages, reply, resolved_mode, mode_cfg, stream,
+                                                    text_cb, options)
                 if reply.usable and evidence_query is None and (cancel is None or not cancel.is_set()):
                     self.state.save_turn(task, generation, text, reply.text, parent_turn_id=parent_turn_id)
                 return reply

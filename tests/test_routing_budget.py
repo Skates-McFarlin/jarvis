@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 import tempfile
@@ -28,7 +29,7 @@ from jarvis.context_budget import (
 from jarvis.core import Core
 from jarvis.knowledge import Knowledge
 from jarvis.memory import Memory
-from jarvis.routing import CATEGORY_LABELS, INTERACTION_MODES, classify_request
+from jarvis.routing import CATEGORY_LABELS, INTERACTION_MODES, classify_request, mailbox_tool
 from jarvis.runtime import Result
 from jarvis.screen_capture import Rect
 from jarvis.screen_review import VisionModel
@@ -98,6 +99,78 @@ class RecordingRuntime:
 
 class AdaptiveRoutingPolicyTests(unittest.TestCase):
     """Verify deterministic classification across all 7 categories and mode override precedence."""
+
+    def test_drafts_paths_and_csv_names_route_to_draft_read(self) -> None:
+        from jarvis.routing import lexical_route
+        from jarvis.tool_schema import TOOLS
+
+        absolute = r"C:\Users\Some One\Project\.jarvis\drafts\list.csv"
+        routed = {
+            absolute: absolute,
+            "Read " + absolute: absolute,
+            f'Open "{absolute}" please': absolute,
+            "open drafts/notes.md": "drafts/notes.md",
+            "Show list.csv": "list.csv",
+            "What's in report.csv?": "report.csv",
+        }
+        for text, target in routed.items():
+            with self.subTest(text=text):
+                route = lexical_route(text, set(TOOLS))
+                self.assertEqual((route.names, route.target, route.decision), (("draft_read",), target, "propose"))
+        self.assertEqual(lexical_route("Read pilot-notes.md", set(TOOLS)).names, ("file_read",))
+        for text in ("Write a summary of list.csv", "How do I open drafts/notes.md?"):
+            with self.subTest(text=text):
+                self.assertNotIn("draft_read", lexical_route(text, set(TOOLS)).names)
+        self.assertEqual(lexical_route("Show list.csv", {"file_read"}).decision, "denied")
+
+    def test_file_questions_and_named_tools_reach_the_tool(self) -> None:
+        from jarvis.routing import lexical_route
+        from jarvis.tool_schema import TOOLS
+
+        routed = {
+            "Use the file_read tool on pilot-notes.md": ("file_read", "pilot-notes.md"),
+            "Use draft_read on summary.md": ("draft_read", "summary.md"),
+            "What does pilot-notes.md say about the budget?": ("file_read", "pilot-notes.md"),
+            'What does the file "room notes.txt" mention about chairs?': ("file_read", "room notes.txt"),
+            "Read the drafts folder file summary.md": ("draft_read", "summary.md"),
+            "Open summary.md from the drafts folder": ("draft_read", "summary.md"),
+        }
+        for text, (tool, target) in routed.items():
+            with self.subTest(text=text):
+                route = lexical_route(text, set(TOOLS))
+                self.assertEqual((route.names[:1], route.target, route.decision), ((tool,), target, "propose"))
+        for text in ("Thanks. How would you check a file for typos?", "OK, how do I open drafts/notes.md?",
+                     "What does Jarvis do with notes.md?", "What does a .md file contain?",
+                     "How does file_read work?", "Don't use file_read on notes.md"):
+            with self.subTest(text=text):
+                self.assertEqual(lexical_route(text, set(TOOLS)).decision, "text")
+
+    def test_long_prompt_routes_on_a_closing_request_but_not_on_body_text(self) -> None:
+        from jarvis.tool_schema import TOOLS
+
+        context = "Some background first.\n\nThe venue moved twice this month and the dates changed.\n\n"
+        routed = {
+            context + "Check my inbox for the latest email from the venue.": "email_search",
+            context + "Search my sent folder and create a marketing exclusion list.": "email_exclusions",
+            context + "Read pilot-notes.md and tell me the opening date.": "file_read",
+        }
+        for prompt, tool in routed.items():
+            with self.subTest(prompt=prompt[-40:]):
+                decision = classify_request(prompt, allowed_tools=set(TOOLS), online=False)
+                self.assertEqual(decision.category, "multi_step_tool_workflow")
+                self.assertEqual(decision.tool_route.names[:1], (tool,))
+        for prompt in (
+            context + "Jarvis can search my inbox and read notes.md.\n\nWhat makes a local assistant useful?",
+            context + "How do I search my inbox with Jarvis?",
+            "Write a reply to Sam\n\nHi Sam,\n\nCould you check the inbox for the invoice?",
+            "Here is the email Sam sent me:\n\nHi,\n\nPlease read agenda.txt before Monday.",
+            "Proofread this\n\nThanks for coming.\n\nSearch my inbox for the agenda.",
+            context + "Check my inbox for the venue email\nand tell me the date.",
+        ):
+            with self.subTest(prompt=prompt[-40:]):
+                decision = classify_request(prompt, allowed_tools=set(TOOLS), online=False)
+                self.assertNotEqual(decision.category, "multi_step_tool_workflow")
+                self.assertIsNone(mailbox_tool(prompt))
 
     def test_all_seven_categories_classified_deterministically(self) -> None:
         cases = [
@@ -581,8 +654,10 @@ class EndToEndIntegrationTests(unittest.TestCase):
     def test_pyside6_composer_mode_selector_and_override_precedence(self) -> None:
         app = _get_app()
         theme = ThemeManager(app, initial_mode=ThemeMode.LIGHT)
-        ctx = ShellContext.create(self.config)
-        ctx.turns = Turns(self.config, ctx.state, self.runtime)
+        # This test counts turn requests, so leave out the memory suggestion pass that follows a turn.
+        config = replace(self.config, memory={"suggestions": False})
+        ctx = ShellContext.create(config)
+        ctx.turns = Turns(config, ctx.state, self.runtime)
         window = JarvisShellWindow(ctx, theme, restore_state=False)
         try:
             # Verify Auto / Quick / Deep buttons and default Auto indication.

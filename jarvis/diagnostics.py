@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 import zipfile
 
 from .persistence import atomic_write_bytes
+from .request_dump import KEEP as REQUEST_DUMP_KEEP, dump_dir as request_dump_dir, dump_enabled
 
 
 BUNDLE_SCHEMA_VERSION = 1
@@ -232,6 +233,15 @@ def scrub_data(
     return obj
 
 
+def request_dump_summary(config: Any) -> dict[str, Any]:
+    """Say whether per-request dumps are on, where they go and how many are kept. Never their content."""
+    if getattr(config, "state_dir", None) is None:
+        return {"dump_requests": False, "folder": None, "files": 0, "keep": REQUEST_DUMP_KEEP}
+    folder = request_dump_dir(config)
+    files = sum(1 for _ in folder.glob("*.json")) if folder.is_dir() else 0
+    return {"dump_requests": dump_enabled(config), "folder": str(folder), "files": files, "keep": REQUEST_DUMP_KEEP}
+
+
 def _collect_config_summary(config: Any) -> dict[str, Any]:
     if config is None:
         return {}
@@ -267,6 +277,7 @@ def _collect_config_summary(config: Any) -> dict[str, Any]:
         "vision": dict(getattr(config, "vision", {}) or {}),
         "voice": dict(getattr(config, "voice", {}) or {}),
         "system_one": dict(getattr(config, "system_one", {}) or {}),
+        "diagnostics": request_dump_summary(config),
     }
 
 

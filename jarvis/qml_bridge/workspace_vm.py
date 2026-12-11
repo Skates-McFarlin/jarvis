@@ -9,7 +9,10 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..diagnostics import request_dump_summary
+from ..config import JarvisError
 from ..knowledge import Knowledge
+from ..memory import Memory
 from ..ui.knowledge_workspace_model import (
     ActiveTurnContextModel,
     IndexedDocumentsModel,
@@ -41,6 +44,7 @@ class WorkspaceVM(QObject):
     knowledgeAutoSyncFinished = Signal(bool)  # False when the sync should be tried again later
     selectedCitationChanged = Signal()
     memoryChanged = Signal()
+    memorySuggestionsReady = Signal()  # Emitted from the suggestion worker thread; delivered queued.
     tasksChanged = Signal()
     approvalsChanged = Signal()
     diagnosticsChanged = Signal()
@@ -98,6 +102,8 @@ class WorkspaceVM(QObject):
         # Memory filter state
         self._memory_query: str = ""
         self._memory_only_flagged: bool = False
+        self._memory_suggestions: list[dict[str, Any]] = []
+        self.memorySuggestionsReady.connect(self.refreshMemory)
 
         # Tasks & Diffs/Approvals lists
         self._tasks: list[dict[str, Any]] = []
@@ -141,6 +147,9 @@ class WorkspaceVM(QObject):
         adapter.run_completed.connect(self._on_run_completed)
         adapter.run_error.connect(self._on_run_error)
         adapter.run_canceled.connect(self._on_run_canceled)
+        suggester = getattr(getattr(adapter, "controller", None), "memory_suggester", None)
+        if suggester is not None:
+            suggester.listeners.append(lambda _staged: self.memorySuggestionsReady.emit())
 
     def _set_sync_progress(self, active: bool, progress: float, stage: str) -> None:
         clamped = max(0.0, min(1.0, float(progress)))
@@ -340,6 +349,14 @@ class WorkspaceVM(QObject):
     @Property(bool, notify=memoryChanged)
     def memoryOnlyFlagged(self) -> bool:
         return self._memory_only_flagged
+
+    @Property("QVariantList", notify=memoryChanged)
+    def memorySuggestions(self) -> list[dict[str, Any]]:
+        return list(self._memory_suggestions)
+
+    @Property(int, notify=memoryChanged)
+    def memorySuggestionCount(self) -> int:
+        return len(self._memory_suggestions)
 
     @Property("QVariantList", notify=tasksChanged)
     def tasks(self) -> list[dict[str, Any]]:
@@ -686,7 +703,47 @@ class WorkspaceVM(QObject):
             self._memory_model.set_filter(self._memory_query, only_flagged=self._memory_only_flagged)
         except Exception:
             self._memory_model.set_records([])
+        try:
+            self._memory_suggestions = [
+                {
+                    "suggestionId": int(row["id"]),
+                    "memKey": row["key"],
+                    "memValue": row["value"],
+                    "quote": row["quote"],
+                    "replacesKey": row["replaces_key"] or "",
+                    "replacesValue": row["replaces_value"] or "",
+                    "provenance": row["provenance"],
+                }
+                for row in Memory(self._context.state).pending()
+            ]
+        except Exception:
+            self._memory_suggestions = []
         self.memoryChanged.emit()
+
+    @Slot(int, str)
+    def acceptMemorySuggestion(self, suggestion_id: int, value: str) -> None:
+        """Save a suggestion, with *value* as the edited text when it is not empty."""
+        if self._context is None or self._context.state is None:
+            return
+        try:
+            Memory(self._context.state).accept(int(suggestion_id), value.strip() or None)
+            message, tone = "Saved to memory. Jarvis uses it from the next session.", "info"
+        except JarvisError as exc:
+            message, tone = str(exc), "warning"
+        if self._app_state is not None:
+            self._app_state.showBanner(message, tone)
+        self.refreshMemory()
+
+    @Slot(int)
+    def dismissMemorySuggestion(self, suggestion_id: int) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        try:
+            Memory(self._context.state).dismiss(int(suggestion_id))
+        except JarvisError as exc:
+            if self._app_state is not None:
+                self._app_state.showBanner(str(exc), "warning")
+        self.refreshMemory()
 
     @Slot(str)
     def setMemoryQuery(self, query: str) -> None:
@@ -784,6 +841,12 @@ class WorkspaceVM(QObject):
                                 "value": f"{ram_avail / 1024:.1f} GB free / {ram_total / 1024:.1f} GB",
                             }
                         )
+            dumps = request_dump_summary(cfg)
+            rows.append({
+                "label": "Request dumps",
+                "value": (f"On, {dumps['files']} of {dumps['keep']} kept in {dumps['folder']}"
+                          if dumps["dump_requests"] else f"Off. Folder: {dumps['folder']}"),
+            })
         self._diagnostics_rows = rows
         self.diagnosticsChanged.emit()
 

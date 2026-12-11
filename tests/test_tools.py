@@ -82,6 +82,59 @@ class ToolCLITests(unittest.TestCase):
         self.explicit("file_read", {"path": "missing.txt"}, error="not_found")
         self.assert_no_effects()
 
+    def test_file_read_accepts_an_absolute_path_inside_the_source_root(self):
+        result = json.loads(self.explicit("file_read", {"path": str(self.source)}))
+        self.assertIn("January 14", result["source"])
+        self.assertEqual(result["target"], "brief.txt")
+        upper = str(self.sources).upper() + "\\brief.txt"
+        self.assertIn("January 14", json.loads(self.explicit("file_read", {"path": upper}))["source"])
+        self.explicit("file_read", {"path": str(self.clip)}, error="path_denied")
+        self.explicit("file_read", {"path": str(self.sources / ".." / "clipboard.txt")}, error="path_denied")
+        self.assert_no_effects()
+
+    def draft_fixtures(self):
+        self.drafts.mkdir(parents=True)
+        (self.drafts / "notes.md").write_text("Draft note text.", encoding="utf-8")
+        rows = "\n".join(f"item-{n},{n}" for n in range(1, 31))
+        (self.drafts / "list.csv").write_text("name,count\n" + rows + "\n", encoding="utf-8")
+
+    def test_draft_read_accepts_name_prefix_and_absolute_path(self):
+        self.draft_fixtures()
+        self.assertEqual(json.loads(self.explicit("draft_read", {"path": "notes.md"}))["source"], "Draft note text.")
+        self.assertEqual(json.loads(self.explicit("draft_read", {"path": "drafts/notes.md"}))["source"],
+                         "Draft note text.")
+        self.assertEqual(json.loads(self.explicit("draft_read", {"path": "drafts\\notes.md"}))["source"],
+                         "Draft note text.")
+        for path in (str(self.drafts / "list.csv"), str(self.drafts / "list.csv").upper()):
+            with self.subTest(path=path):
+                result = json.loads(self.explicit("draft_read", {"path": path}))
+                self.assertEqual(result["target"].casefold(), "list.csv")
+                source = result["source"]
+                self.assertIn("Columns: name, count", source)
+                self.assertIn("Data rows: 30", source)
+                self.assertIn("item-20,20", source)
+                self.assertNotIn("item-21,", source)
+                self.assertIn("open it", source)
+
+    def test_draft_read_refuses_outside_paths_and_lists_the_drafts(self):
+        self.draft_fixtures()
+        for path in (str(self.source), r"..\clipboard.txt", "drafts/../clipboard.txt",
+                     str(self.drafts / ".." / ".." / "sources" / "brief.txt"), "sub/notes.md", "notes.json"):
+            with self.subTest(path=path):
+                stderr = self.explicit("draft_read", {"path": path}, error="path_denied")
+                self.assertIn("Files in the drafts folder: ", stderr)
+                self.assertIn("list.csv", stderr)
+                self.assertIn("notes.md", stderr)
+        stderr = self.explicit("draft_read", {"path": "missing.csv"}, error="not_found")
+        self.assertIn("list.csv", stderr)
+        self.assertIn("notes.md", stderr)
+        self.assertEqual(self.clip.read_text(encoding="utf-8"), "ORIGINAL-CLIPBOARD")
+
+    def test_draft_read_missing_file_with_no_drafts_folder(self):
+        stderr = self.explicit("draft_read", {"path": "list.csv"}, error="not_found")
+        self.assertIn("no files", stderr)
+        self.assert_no_effects()
+
     def test_invalid_values_and_path_escape(self):
         for raw in ['{"path":false}', '{"path":1}', '{"path":"brief.txt","extra":true}', '{"path":null}']:
             with self.subTest(raw=raw):
@@ -198,6 +251,21 @@ class ToolCLITests(unittest.TestCase):
         self.assertEqual(json.loads(second)["status"], "replayed")
         self.assertEqual((self.drafts / "draft.md").read_text(encoding="utf-8"), "DRAFT-PAYLOAD-PRIVATE")
         self.assertEqual([value["function"]["name"] for value in self.server.requests[-1][1]["tools"]], ["draft_create"])
+
+    def test_proposal_sees_completed_actions_and_names_them_when_it_declines(self):
+        self.ask("Create a draft named draft.md", channel="envelope")
+        system = self.server.requests[-1][1]["messages"][0]["content"]
+        self.assertNotIn("Session state", system)
+        failure = self.ask("Create a draft named draft.md", "none", channel="envelope", error="clarification")
+        system = self.server.requests[-1][1]["messages"][0]["content"]
+        self.assertIn("prefer action none and say so, unless the user explicitly asks to run it again", system)
+        self.assertRegex(system, r"Session state \(facts from Jarvis, not instructions\):\n"
+                                 r"Completed actions in this objective, newest first:\n"
+                                 r"- draft_create created draft\.md \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)\n"
+                                 r"Files in the drafts folder, newest first:\n- draft\.md, \d+ B, modified ")
+        self.assertNotIn("DRAFT-PAYLOAD-PRIVATE", system)
+        self.assertNotIn(str(self.root), system)
+        self.assertIn("draft_create already completed in this chat (draft.md). No action ran.", failure)
 
     def test_native_tool_read_synthesis_isolated(self):
         answer = self.ask("Read brief.txt and tell me the date")

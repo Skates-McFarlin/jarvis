@@ -375,7 +375,7 @@ class SystemOneRoutingAndContextTests(unittest.TestCase):
             self.assertIn("D1", kept_filtered)
             self.assertNotIn("D2", kept_filtered)
 
-            # Memory conflict check flags contradiction for user review
+            # Memory conflict check flags the contradiction on a pending suggestion for user review
             mem = Memory(state)
             mem.edit("product.price", "The monthly plan costs 29 dollars.", "pricing.spec")
             proposal = mem.propose_fact(
@@ -384,7 +384,8 @@ class SystemOneRoutingAndContextTests(unittest.TestCase):
                 "pricing.update",
                 system_one=clf_optin,
             )
-            self.assertEqual(proposal["status"], "conflict_review_required")
+            self.assertEqual(proposal["status"], "pending")
+            self.assertEqual(proposal["replaces_value"], "The monthly plan costs 29 dollars.")
             self.assertTrue(proposal["conflict"]["has_conflict"])
             self.assertIn("product.price", proposal["conflict"]["conflicting_keys"])
 

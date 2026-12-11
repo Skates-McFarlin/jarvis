@@ -100,12 +100,14 @@ def build_cached_system_prefix(
     durable_memory: Any = None,
     *,
     extra_policies: Sequence[str] = (),
+    session_state: str = "",
 ) -> str:
     """Build a deterministic KV-cache-friendly system prefix in strict immutability order:
 
     1. Static system instructions
-    2. Active role preset (@admin, @marketing, @vision, @spec_prep)
-    3. Stable durable memory facts (sorted, volatile timestamps/IDs stripped)
+    2. Active role preset (@admin, @marketing, @vision, @spec_prep), then extra policies
+    3. Code-built session state, which changes only when an action completes or a draft changes
+    4. Stable durable memory facts (sorted, volatile timestamps/IDs stripped)
     """
     sections: list[str] = []
     base = strip_volatile_prefix_strings(static_instructions)
@@ -118,6 +120,9 @@ def build_cached_system_prefix(
         cleaned_policy = strip_volatile_prefix_strings(policy)
         if cleaned_policy:
             sections.append(cleaned_policy)
+    # Not stripped: its action and file times are facts the model needs, and change only with the state.
+    if session_state and session_state.strip():
+        sections.append(session_state.strip())
     normalized_memory = normalize_durable_memory(durable_memory)
     if normalized_memory:
         sections.append(

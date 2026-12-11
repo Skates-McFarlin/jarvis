@@ -16,7 +16,7 @@ from jarvis.public_http import HttpReply, PublicHTTP, public_url, resolve_public
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
-from jarvis.turns import Turns, WebTurn, capability_note
+from jarvis.turns import Turns, WebTurn, capability_note, quote_supported, validate_answer
 from jarvis.web_route import route_web
 from jarvis.web_search import BRAVE_ENDPOINT, EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
 from tests.baseline import ROOT, fixture_config
@@ -270,6 +270,8 @@ class WebBoundaryTests(unittest.TestCase):
     def test_chat_prompt_lists_available_features(self):
         mail = ("email_search", "email_read")
         note = capability_note("auto", mail)
+        self.assertTrue(note.startswith("Reference: features Jarvis can run (do not describe unless the user asks"))
+        self.assertIn("never repeat completed actions", note)
         self.assertIn("Web search:", note)
         self.assertIn("Fastmail:", note)
         self.assertIn("cannot send", note)
@@ -277,7 +279,30 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertNotIn("Web search:", capability_note("off", mail))
         self.assertEqual(capability_note("off", ()), "")
         self.assertNotIn("exclusion", note)
-        self.assertIn("Marketing exclusion list:", capability_note("off", (*mail, "email_exclusions")))
+        every = (*mail, "email_exclusions")
+        listed = capability_note("off", every)
+        self.assertIn("Marketing exclusion list:", listed)
+        self.assertNotIn("Example request", listed)
+        # One line per feature.
+        self.assertEqual(len(capability_note("auto", every).splitlines()), 4)
+
+    def test_chat_prompt_lists_mail_features_only_when_the_request_is_about_mail(self):
+        every = ("email_search", "email_read", "email_exclusions")
+        unrelated = capability_note("auto", every, "Give me three ideas for a team lunch.")
+        self.assertIn("Web search:", unrelated)
+        self.assertNotIn("Fastmail:", unrelated)
+        self.assertNotIn("exclusion", unrelated)
+        self.assertEqual(capability_note("off", every, "Tell me a joke."), "")
+        for text in ("Did anyone reply to my email?", "Check Fastmail", "How many people are on the list?",
+                     "What was in my Sent folder?"):
+            with self.subTest(text=text):
+                note = capability_note("off", every, text)
+                self.assertIn("Fastmail:", note)
+                self.assertIn("Marketing exclusion list:", note)
+                self.assertNotIn("Example request", note)
+        for text in ("What can Jarvis do?", "How do I make a marketing exclusion list?"):
+            with self.subTest(text=text):
+                self.assertIn("Example request", capability_note("off", every, text))
 
     def test_nonpublic_destination_denied_and_all_resolved_ips_checked(self):
         for url in ("file:///tmp/local", "http://127.0.0.1/", "https://169.254.169.254/", "http://[::1]/",
@@ -328,6 +353,31 @@ class WebBoundaryTests(unittest.TestCase):
                     finally:
                         release.set()
                         worker.join(2)
+
+
+class QuoteCheckTests(unittest.TestCase):
+    PASSAGE = ("Elena Marsh is the harbour authority’s 4th director. She took office in March 2025. "
+               "She oversees the ferries.\nSecond line here.")
+
+    def test_accepts_whole_consecutive_sentences_only(self):
+        for quote in ("Elena Marsh is the harbour authority’s 4th director.",
+                      "Elena Marsh is the harbour authority’s 4th director. She took office in March 2025.",
+                      "She took office in March 2025. She oversees the ferries.",
+                      "Second line here."):
+            with self.subTest(quote=quote):
+                self.assertTrue(quote_supported(quote, self.PASSAGE))
+        for quote in ("", "Marsh is the harbour authority’s 4th director.", "Elena Marsh is the harbour",
+                      "She oversees the ferries. Second line here.", "She took office in April 2025."):
+            with self.subTest(quote=quote):
+                self.assertFalse(quote_supported(quote, self.PASSAGE))
+
+    def test_multi_sentence_claim_validates(self):
+        source = Mock(passage=self.PASSAGE, url="https://example.org/")
+        quote = "Elena Marsh is the harbour authority’s 4th director.  She took office in March 2025."
+        raw = json.dumps({"assessment": "answer", "claims": [{"source_id": "W0123456789ab", "quote": quote}]})
+        status, claims = validate_answer(raw, {"W0123456789ab": source})
+        self.assertEqual(status, "answer")
+        self.assertEqual(claims[0][1], " ".join(quote.split()))
 
 
 if __name__ == "__main__":

@@ -721,6 +721,162 @@ Rectangle {
                 }
             }
 
+            // Suggested facts wait here until approved; nothing enters a prompt before that.
+            Text {
+                textFormat: Text.PlainText
+                visible: WorkspaceVM.memorySuggestionCount > 0
+                text: "Suggested (" + WorkspaceVM.memorySuggestionCount + ") · nothing is saved until you approve it"
+                color: Theme.textMuted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+
+            ListView {
+                id: suggestionList
+                visible: WorkspaceVM.memorySuggestionCount > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 320)
+                clip: true
+                spacing: 6
+                model: WorkspaceVM.memorySuggestions
+
+                delegate: Rectangle {
+                    id: suggestionCard
+                    property bool editing: false
+                    width: ListView.view.width
+                    height: sugCol.implicitHeight + 16
+                    radius: Theme.radiusSm
+                    color: Theme.bgElevated
+                    border.width: 1
+                    border.color: Qt.alpha(Theme.warning, 0.5)
+
+                    ColumnLayout {
+                        id: sugCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                textFormat: Text.PlainText
+                                text: modelData.memKey
+                                color: Theme.textPrimary
+                                font.family: Theme.fontMono
+                                font.pixelSize: Theme.fontSizeXs
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            PillBadge {
+                                text: modelData.replacesValue.length > 0 ? "replaces" : "new"
+                                tone: modelData.replacesValue.length > 0 ? "warning" : "accent"
+                            }
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            visible: modelData.replacesValue.length > 0
+                            text: "− " + (modelData.replacesKey !== modelData.memKey ? modelData.replacesKey + ": " : "") + modelData.replacesValue
+                            color: Theme.danger
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            font.strikeout: true
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            visible: !suggestionCard.editing
+                            text: (modelData.replacesValue.length > 0 ? "+ " : "") + modelData.memValue
+                            color: modelData.replacesValue.length > 0 ? Theme.success : Theme.textSecondary
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        TextField {
+                            id: sugEdit
+                            visible: suggestionCard.editing
+                            Layout.fillWidth: true
+                            text: modelData.memValue
+                            maximumLength: 240
+                            color: Theme.textPrimary
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            selectByMouse: true
+                            background: Rectangle {
+                                radius: Theme.radiusSm
+                                color: Theme.bgSidebar
+                                border.width: 1
+                                border.color: sugEdit.activeFocus ? Theme.accent : Theme.borderSubtle
+                            }
+                            onAccepted: WorkspaceVM.acceptMemorySuggestion(modelData.suggestionId, text)
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: "From " + modelData.provenance + " · “" + modelData.quote + "”"
+                            color: Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                            elide: Text.ElideRight
+                            maximumLineCount: 2
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        RowLayout {
+                            spacing: 6
+                            Button {
+                                text: "Approve"
+                                onClicked: WorkspaceVM.acceptMemorySuggestion(
+                                    modelData.suggestionId, suggestionCard.editing ? sugEdit.text : "")
+                                background: Rectangle { radius: Theme.radiusSm; color: Theme.accent }
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text; color: Theme.textOnAccent
+                                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.weight: Font.DemiBold
+                                    leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
+                                }
+                            }
+                            Button {
+                                text: suggestionCard.editing ? "Cancel edit" : "Edit"
+                                onClicked: {
+                                    suggestionCard.editing = !suggestionCard.editing
+                                    sugEdit.text = modelData.memValue
+                                    if (suggestionCard.editing) sugEdit.forceActiveFocus()
+                                }
+                                background: Rectangle { radius: Theme.radiusSm; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text; color: Theme.textPrimary
+                                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs
+                                    leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
+                                }
+                            }
+                            Button {
+                                text: "Dismiss"
+                                onClicked: WorkspaceVM.dismissMemorySuggestion(modelData.suggestionId)
+                                background: Rectangle { radius: Theme.radiusSm; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text; color: Theme.danger
+                                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs
+                                    leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             ListView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true

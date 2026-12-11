@@ -22,7 +22,8 @@ from .core import Core, make_system, message
 from .knowledge import Knowledge
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .public_http import check_cancel
-from .routing import RoutingDecision, classify_request
+from .request_dump import request_scope
+from .routing import RoutingDecision, capability_question, classify_request, list_tool
 from .runtime import Result
 from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
@@ -35,31 +36,100 @@ from .web_search import Lookup, resolve_provider
 
 PUBLIC_CLARIFICATION = ("No live lookup took place. Give me a standalone public query without local or private "
                         "details, or use an offline turn.")
-WEB_FEATURE = ("Web search: when the user asks to search, look up or verify something, or asks about current "
-               "facts, Jarvis searches the public web first and you answer from the cited results.")
-MAIL_FEATURE = ("Fastmail: when the user asks to check, search or read their email, Jarvis opens their Fastmail "
-                "mailbox first and you answer from the result. Jarvis can also save drafts there. It cannot send, "
-                "move or delete mail.")
-EXCLUSION_FEATURE = ("Marketing exclusion list: when the user asks to search their Sent folder for an exclusion, "
-                     "suppression or do-not-email list, Jarvis scans their Fastmail Sent mail and saves everyone they "
-                     "have emailed to marketing-exclusions.csv in its local drafts folder, so marketing is not sent "
-                     "to existing contacts. The list only grows. Example request: \"Search my sent folder and create "
-                     "a marketing exclusion list\".")
+CAPABILITY_LABEL = ("Reference: features Jarvis can run (do not describe unless the user asks what Jarvis can do; "
+                    "never repeat completed actions)")
+WEB_FEATURE = "Web search: Jarvis searches the public web for requests to look up or verify current facts."
+MAIL_FEATURE = "Fastmail: Jarvis can search and read the user's mailbox and save drafts; it cannot send, move or delete."
+EXCLUSION_FEATURE = ("Marketing exclusion list: Jarvis can save everyone the user has emailed from Sent mail to "
+                     "marketing-exclusions.csv in its drafts folder.")
+EXCLUSION_EXAMPLE = ' Example request: "Search my sent folder and create a marketing exclusion list".'
+# The mail lines matter only when the request is about mail or the list, or asks what Jarvis can do.
+MAIL_TOPIC = re.compile(r"\b(?:e-?mails?|mail(?:box)?|inbox|fastmail|sent|(?:the|my|that|this|exclusion|"
+                        r"suppression|do-not-email)\s+list)\b", re.I)
+CAPABILITY_QUESTION = re.compile(
+    r"\bwhat\s+(?:else\s+)?(?:can|could)\s+(?:you|jarvis)\s+do\b|\b(?:your|jarvis(?:['’]s)?)\s+(?:features|"
+    r"capabilities|tools)\b|\bwhat\s+(?:features|capabilities|tools)\b|\bhow\s+(?:do|can|should)\s+I\s+"
+    r"(?:use|ask|get|make|create|build)\b", re.I)
 
 
-def capability_note(search_provider, tools):
-    """Describe the features Jarvis runs before a reply, so the model can say what is available."""
+LIST_TOPIC = re.compile(r"\b(?:lists?|csv|spreadsheets?|prospects?|leads|outreach)\b", re.I)
+FILE_FEATURE = ("Files: Jarvis can read .md and .txt files in its source folder, read .md, .txt and .csv files in its "
+                "drafts folder, and save new .md or .txt drafts there.")
+CLIPBOARD_FEATURE = "Clipboard: Jarvis can read or replace the Windows clipboard text through an explicit tool command."
+MCP_FEATURE = "Connected source: Jarvis can read one configured MCP reference through an explicit tool command."
+LIST_LEAD = "Lists: Jarvis works on CSV lists in its drafts folder, one step per message, saving each result as a new CSV"
+LIST_STEPS = (
+    # (tool, needs web search, needs Fastmail, step)
+    ("list_gather", True, False, "find organisations on the public web that match a description, such as all the "
+                                 "donut shops in a city, with their websites and public email addresses (up to 20 "
+                                 "per message)"),
+    ("list_gather", False, True, "list the people who emailed the user, or who the user emailed, from Fastmail mail "
+                                 "that matches a search"),
+    ("list_compare", False, False, "compare two lists by email, domain or name, keeping the rows that match, the "
+                                   "rows that do not, or every row marked"),
+    ("list_write_emails", False, False, "write one outreach email per row from project memory such as product.name"),
+    ("list_email_drafts", False, True, "save those emails to Fastmail Drafts, which never sends them"),
+)
+CAPABILITY_RULE = (
+    "If the user is asking whether Jarvis can do something, answer from the list above, which is complete. "
+    "Jarvis runs one feature "
+    "per message, and the user sends each message. If the listed features cover the request, together or in "
+    "steps, say yes and name the features it uses. Say Jarvis cannot do something only when no listed feature "
+    "covers it, and name the part that is missing. Nothing has run in this reply."
+)
+# Plain chat is reached only when no feature ran, so "Can you ...?" here is usually a question about Jarvis.
+CAN_YOU = re.compile(r"^\s*(?:(?:hey |ok )?jarvis[, ]+)?(?:can|could|would|will) (?:you|jarvis)\b"
+                     r"|\b(?:are you able|do you (?:have|support)|is jarvis able)\b", re.I)
+COMPOUND_RULE = (
+    "The request asks for several list steps in one message. Jarvis runs one list step per message, so nothing has "
+    "run. Say which listed features the request needs, in order, so the user can ask for each one."
+)
+
+
+def list_line(tools, web, mail):
+    steps = [step for tool, needs_web, needs_mail, step in LIST_STEPS
+             if tool in tools and (web or not needs_web) and (mail or not needs_mail)]
+    return LIST_LEAD + ": " + "; ".join(steps) + "." if steps else ""
+
+
+def capability_note(search_provider, tools, text=None):
+    """List the features Jarvis runs outside the reply.
+
+    As passive reference, the mail lines are left out unless the request is about mail, and the list line unless
+    it is about lists. When the user asks whether Jarvis can do something, every enabled feature is listed with a
+    rule to answer from the list, so a request that combines features is not refused.
+    """
+    tools = set(tools)
+    asking = text is not None and bool(CAPABILITY_QUESTION.search(text) or capability_question(text)
+                                       or CAN_YOU.search(text.strip().partition("\n")[0]))
+    compound = text is not None and not asking and list_tool(text) == "compound"
+    mail_topic = text is None or asking or compound or bool(MAIL_TOPIC.search(text))
+    web = resolve_provider(search_provider) != "off"
+    mail = {"email_search", "email_read"} <= tools
     features = []
-    if resolve_provider(search_provider) != "off":
+    if web:
         features.append(WEB_FEATURE)
-    if {"email_search", "email_read"} <= set(tools):
+    if asking and tools & {"file_read", "draft_read", "draft_create"}:
+        features.append(FILE_FEATURE)
+    if asking and tools & {"clipboard_read", "clipboard_write"}:
+        features.append(CLIPBOARD_FEATURE)
+    if asking and "mcp_read" in tools:
+        features.append(MCP_FEATURE)
+    if mail_topic and mail:
         features.append(MAIL_FEATURE)
-    if "email_exclusions" in set(tools):
-        features.append(EXCLUSION_FEATURE)
+    if mail_topic and "email_exclusions" in tools:
+        features.append(EXCLUSION_FEATURE + (EXCLUSION_EXAMPLE if asking else ""))
+    if text is None or asking or compound or LIST_TOPIC.search(text):
+        if line := list_line(tools, web, mail):
+            features.append(line)
     if not features:
         return ""
-    return ("Jarvis features that run outside your reply:\n- " + "\n- ".join(features) + "\nIf the user asks, say "
-            "these are available and how to ask for them. None of them ran for this reply.")
+    note = CAPABILITY_LABEL + ":\n- " + "\n- ".join(features)
+    if asking:
+        note += "\n\n" + CAPABILITY_RULE
+    elif compound:
+        note += "\n\n" + COMPOUND_RULE
+    return note
 
 
 OFFLINE_NOTICE = "Offline for this turn. No live lookup took place.\n\n"
@@ -124,6 +194,22 @@ def evidence_spans(passage):
         yield from re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", normalize_space(block))
 
 
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+
+
+def quote_supported(quote, passage):
+    """True when the quote is one or more whole, consecutive sentences of one passage line, or the whole line."""
+    if not quote:
+        return False
+    for block in passage.splitlines():
+        line = normalize_space(block)
+        starts = [0] + [m.end() for m in _SENTENCE_BREAK.finditer(line)]
+        ends = {m.start() for m in _SENTENCE_BREAK.finditer(line)} | {len(line)}
+        if any(line.startswith(quote, start) and start + len(quote) in ends for start in starts):
+            return True
+    return False
+
+
 def validate_answer(raw, supplied):
     try:
         answer = Answer.model_validate(strict_json(raw))
@@ -135,7 +221,7 @@ def validate_answer(raw, supplied):
             raise ToolError("unknown_source", "The model cited a source outside the supplied page evidence.")
         source = supplied[claim.source_id]
         quote = normalize_space(claim.quote)
-        if quote not in set(evidence_spans(source.passage)):
+        if not quote_supported(quote, source.passage):
             raise ToolError("unsupported_quote", "The model supplied a claim absent from the cited passage.")
         if (claim.source_id, quote) not in used:
             claims.append((source, quote))
@@ -188,6 +274,8 @@ class Turns:
         self.last_budget_plan: ContextBudgetPlan | None = None
         self.last_recovery = None
         self.active_model_profile = None
+        # True unless the last turn was plain chat that read no web page, tool output, document or attachment.
+        self.last_turn_untrusted = True
 
     def _active_system_one(self):
         if self.system_one is not None:
@@ -272,6 +360,7 @@ class Turns:
                 on_budget(plan)
 
         callback = stream if on_speech is not None else on_text
+        self.last_turn_untrusted = True
         screenshot = INTENT.match(text) if not local_input else None
         if not screenshot and not text.strip():
             raise JarvisError("Provide a nonempty message.")
@@ -363,8 +452,10 @@ class Turns:
             reply = flow.ask(
                 task_id, text, resolved_mode, tool_mode or "envelope", callback,
                 cancel=cancel, route=decision.tool_route, on_budget=record_budget,
+                parent_turn_id=parent_turn_id,
             )
         if reply is None:
+            self.last_turn_untrusted = effective_evidence_query is not None or bool(attachments)
             core = Core(
                 self.config,
                 self.state,
@@ -374,7 +465,7 @@ class Turns:
                 on_recovery=self.on_recovery,
                 backend_recover=self.backend_recover,
                 capabilities=capability_note(self.config.search.get("provider", "auto"),
-                                             allowed_tools if tool_flow is not None else ()),
+                                             allowed_tools if tool_flow is not None else (), text),
             )
             try:
                 reply = core.ask(
@@ -509,7 +600,8 @@ class Turns:
                 try:
                     if on_status is not None:
                         on_status("Thinking")
-                    generated = self.runtime.generate(messages, resolved_mode, mode_cfg, cancel=cancel)
+                    with request_scope("web_answer", plan):
+                        generated = self.runtime.generate(messages, resolved_mode, mode_cfg, cancel=cancel)
                     if generated.canceled:
                         return generated
                     if not generated.usable:
