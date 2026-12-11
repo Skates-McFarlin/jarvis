@@ -255,6 +255,15 @@ class LocalCoreTests(unittest.TestCase):
         self.assertEqual(starts, expected)
         self.assertEqual(len(set(starts)), 3)
 
+    def test_document_questions_keep_conversation_history(self):
+        task = self.state.create("admin", "Goal")
+        snapshot, _, _, generation = self.state.snapshot(task, 1)
+        self.state.save_turn(snapshot, generation, "Summarise section 2 of the guide", "Section 2 covers setup.")
+        context = self.core.request_context(task, "and section 3?", offline=True, evidence_query="section 3")[2]
+        self.assertIn(message("user", "Summarise section 2 of the guide"), context)
+        self.assertIn(message("assistant", "Section 2 covers setup."), context)
+        self.assertGreater(self.core.last_budget_plan.used["history"], 0)
+
     def test_session_state_goes_in_the_turn_note_before_the_current_message(self):
         task = self.state.create("admin", "Goal")
         bare_system = self.core.request_context(task, "What did you do?")[2][0]["content"]
