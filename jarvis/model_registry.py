@@ -815,7 +815,8 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
             thinking_max_tokens=1024,
             chat_template=None,
             reasoning_format=None,
-            enable_thinking_kwarg=None,
+            # The template opens every reply with <think> unless enable_thinking is false.
+            enable_thinking_kwarg="enable_thinking",
         ),
         tuning=ModelTuningConfig(
             gpu_layers=ornith_ngl,

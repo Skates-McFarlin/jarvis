@@ -9,7 +9,7 @@ import unittest
 
 from jarvis.config import Endpoint, Mode
 from jarvis.desktop_turn import DesktopTurn
-from jarvis.model_registry import MODEL_ID_MINICPM_15B_MOE, build_default_model_profiles
+from jarvis.model_registry import MODEL_ID_MINICPM_15B_MOE, MODEL_ID_ORNITH_9B, build_default_model_profiles
 from jarvis.hardware_probe import simulate_hardware
 from jarvis.runtime import Llama, Result
 from jarvis.runtime_events import RunCompletedEvent, RunErrorEvent
@@ -58,6 +58,19 @@ class TestThinkingAndContextFixes(unittest.TestCase):
         )
         self.assertFalse(fast_body["chat_template_kwargs"]["enable_thinking"])
         self.assertTrue(think_body["chat_template_kwargs"]["enable_thinking"])
+
+    def test_ornith_always_sends_enable_thinking_false(self) -> None:
+        hw = simulate_hardware(vram_total_mib=8192, ram_total_mib=16384, ram_available_mib=12288, backend="cuda")
+        prof = {p.id: p for p in build_default_model_profiles(hw)}[MODEL_ID_ORNITH_9B]
+        rt = Llama(Endpoint(url="http://127.0.0.1:8080", model=prof.id), timeout=90, context=8192)
+        rt.active_model_profile = prof
+        for mode_name in ("fast", "thinking"):
+            _, body = rt.request(
+                [{"role": "user", "content": "hi"}],
+                mode_name,
+                Mode(max_tokens=512, temperature=0.7, top_p=0.9, top_k=40),
+            )
+            self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_desktop_turn_emits_error_when_thinking_exhausts_budget(self) -> None:
         events = []
