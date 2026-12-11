@@ -625,3 +625,66 @@ def test_knowledge_multi_folder_code_sync_no_outdated_and_no_chat_pollution(
 
 
 
+
+
+def test_finished_sync_bar_clears_itself(qml_session) -> None:
+    ws_vm = qml_session.workspace_vm
+    ws_vm._set_sync_progress(False, 1.0, "Done")
+    assert ws_vm._sync_done_timer.isActive()
+    ws_vm._sync_done_timer.timeout.emit()
+    assert ws_vm.knowledgeSyncStage == ""
+    assert ws_vm.knowledgeSyncProgress == 0.0
+
+    # A new sync that starts before the timer fires keeps its bar.
+    ws_vm._set_sync_progress(False, 1.0, "Done")
+    ws_vm._set_sync_progress(True, 0.2, "Indexing")
+    assert not ws_vm._sync_done_timer.isActive()
+
+
+def test_panel_widths_are_clamped_and_remembered(qml_session, tmp_path: Path) -> None:
+    from jarvis.qml_bridge.app_state import AppState
+
+    state = qml_session.app_state
+    state.setSidebarWidth(10_000)
+    assert state.sidebarWidth == state.sidebarMaxWidth
+    state.setDrawerWidth(10)
+    assert state.drawerWidth == state.drawerMinWidth
+    state.setDrawerWidth(500)
+    state.savePanelWidths()
+
+    reopened = AppState(context=qml_session.context)
+    assert (reopened.sidebarWidth, reopened.drawerWidth) == (state.sidebarMaxWidth, 500)
+
+
+def test_window_layout_ignores_a_damaged_file(tmp_path: Path) -> None:
+    from jarvis.qml_bridge.window_layout import FILE_NAME, WindowLayoutStore
+
+    (tmp_path / FILE_NAME).write_text("{not json", encoding="utf-8")
+    store = WindowLayoutStore(tmp_path)
+    assert store.geometry() is None
+    store.update({"geometry": {"x": 10, "y": 20, "width": 900, "height": 600}})
+    assert WindowLayoutStore(tmp_path).geometry() == {"x": 10, "y": 20, "width": 900, "height": 600}
+
+
+def test_frameless_resize_hit_test() -> None:
+    from jarvis.ui import frameless_snap as fs
+
+    rect = (100, 100, 900, 700)
+    assert fs.hit_test(500, 400, rect, 6) == 0
+    assert fs.hit_test(101, 400, rect, 6) == fs.HTLEFT
+    assert fs.hit_test(899, 400, rect, 6) == fs.HTRIGHT
+    assert fs.hit_test(500, 101, rect, 6) == fs.HTTOP
+    assert fs.hit_test(500, 699, rect, 6) == fs.HTBOTTOM
+    assert fs.hit_test(101, 101, rect, 6) == fs.HTTOPLEFT
+    assert fs.hit_test(899, 699, rect, 6) == fs.HTBOTTOMRIGHT
+
+
+def test_tray_uses_the_shortcut_icon(qapp) -> None:
+    from jarvis.ui.system_tray import APP_ICON_PATH, JarvisSystemTray, app_icon
+
+    assert APP_ICON_PATH.is_file()
+    assert not app_icon().isNull()
+    tray = JarvisSystemTray(create_native_tray=False)
+    assert not tray._build_tray_icon().isNull()
+    tray.set_status("error", "boom")
+    assert not tray._build_tray_icon().isNull()

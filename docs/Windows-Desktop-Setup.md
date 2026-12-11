@@ -16,6 +16,10 @@ Closing the window keeps Jarvis in the notification area. Quit from the tray ico
    py -3.11 .\scripts\install-desktop.py
    ```
 
+   This also refreshes the shortcuts, so a pinned Jarvis and the open window share one taskbar button and icon. Add `--desktop-shortcut` again if you use the desktop icon. If an old pin still shows a separate button, unpin it and pin the open window.
+
+The window remembers its size, position and side panel widths in `.jarvis\window-layout.json`. Drag the edge of either side panel to resize it. Delete that file to go back to the default layout.
+
 ## Models
 
 Jarvis starts the model server itself when llama.cpp is installed and the selected model is downloaded. Models are stored in the `JarvisModels` folder in your user folder. Models you already have in [Jan](https://jan.ai) are found too.

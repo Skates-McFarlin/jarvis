@@ -92,6 +92,11 @@ class WorkspaceVM(QObject):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self._run_pending_knowledge_search)
+        # "Sync complete" shows briefly, then the bar goes away.
+        self._sync_done_timer = QTimer(self)
+        self._sync_done_timer.setSingleShot(True)
+        self._sync_done_timer.setInterval(3000)
+        self._sync_done_timer.timeout.connect(self._clear_finished_sync)
 
         # Inspected citation passage
         self._citation_title: str = ""
@@ -162,7 +167,15 @@ class WorkspaceVM(QObject):
         self._knowledge_sync_active = active
         self._knowledge_sync_progress = clamped
         self._knowledge_sync_stage = stage
+        if not active and stage == "Done":
+            self._sync_done_timer.start()
+        else:
+            self._sync_done_timer.stop()
         self.knowledgeSyncProgressChanged.emit()
+
+    def _clear_finished_sync(self) -> None:
+        if not self._knowledge_sync_active and self._knowledge_sync_stage == "Done":
+            self._set_sync_progress(False, 0.0, "")
 
     def _on_phase_changed(self, event: Any) -> None:
         run_id = getattr(event, "run_id", None)

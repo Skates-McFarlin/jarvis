@@ -17,6 +17,7 @@ from .config import Config
 from .model_registry import default_model_dir, discover_llama_server
 from .model_switcher import SubprocessLlamaLifecycle
 from .ui.shell import JarvisShellWindow, ShellContext
+from .ui.system_tray import app_icon
 from .ui.theme import ThemeManager
 from .ui.tokens import ThemeMode
 from .ui.voice_assistant import VoiceAssistantWindow
@@ -57,6 +58,21 @@ def _build_llama_lifecycle(config: Config) -> SubprocessLlamaLifecycle | None:
         model_dir=default_model_dir(),
         health_check=lambda: _probe_llama_health(host, port),
     )
+
+
+APP_USER_MODEL_ID = "Jarvis.Desktop"
+
+
+def _set_taskbar_identity() -> None:
+    """Group Jarvis under its own taskbar button and icon instead of pythonw.exe's."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         from dataclasses import replace
         config = replace(config, backend=args.backend)
 
+    _set_taskbar_identity()
     app = QApplication.instance()
     if app is None:
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -111,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication(sys.argv[:1])
     assert isinstance(app, QApplication)
     app.setApplicationName("Jarvis")
+    app.setWindowIcon(app_icon())
 
     lifecycle = _build_llama_lifecycle(config)
     context = ShellContext.create(config, lifecycle=lifecycle)

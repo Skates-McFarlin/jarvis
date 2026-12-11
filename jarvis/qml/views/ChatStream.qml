@@ -10,6 +10,7 @@ Item {
 
     ListView {
         id: streamView
+        objectName: "streamView"
         anchors.fill: parent
         clip: true
         spacing: 16
@@ -17,34 +18,74 @@ Item {
         bottomMargin: 24
         boundsBehavior: Flickable.StopAtBounds
         model: ChatVM.transcriptModel
+        // Build every message up front so contentHeight is measured, not estimated.
+        // Estimated heights are what made the view jump while following a reply.
+        cacheBuffer: 1000000
+        // A mouse drag selects text; the wheel, the scroll bar and touch still scroll.
+        acceptedButtons: Qt.NoButton
 
         ScrollBar.vertical: ScrollBar {
+            id: streamScrollBar
             policy: ScrollBar.AsNeeded
-            onPressedChanged: streamView.followTail = !pressed && streamView.atYEnd
+            onPressedChanged: if (pressed) tailAnimation.stop()
         }
+
+        // The user takes over: stop gliding so the wheel or a flick is not fought.
+        onMovementStarted: tailAnimation.stop()
 
         // Follow the newest message unless the user has scrolled up to read history.
         property bool followTail: true
+        readonly property real endY: Math.max(originY - topMargin, originY + contentHeight + bottomMargin - height)
 
-        function scrollToEnd() {
-            positionViewAtEnd()
-            // Delegates above may resize after layout; settle once more on the next frame.
-            Qt.callLater(function() { if (streamView.followTail) streamView.positionViewAtEnd() })
+        // Jump to the end with no animation: opening a chat, sending, resizing.
+        function snapToEnd() {
+            tailAnimation.stop()
+            contentY = endY
         }
 
-        onMovementStarted: followTail = false
-        onMovementEnded: followTail = atYEnd
-        onCountChanged: if (followTail) Qt.callLater(scrollToEnd)
-        onContentHeightChanged: if (followTail && !moving) Qt.callLater(positionViewAtEnd)
-        onHeightChanged: if (followTail) Qt.callLater(positionViewAtEnd)
+        // Glide to the end as a reply grows. Restarting from the current position keeps it smooth;
+        // a big jump (a long paste, a burst of tokens) is not worth animating.
+        function glideToEnd() {
+            var gap = endY - contentY
+            if (Math.abs(gap) < 1)
+                return
+            if (gap > height / 2) {
+                snapToEnd()
+                return
+            }
+            tailAnimation.to = endY
+            tailAnimation.restart()
+        }
+
+        NumberAnimation {
+            id: tailAnimation
+            target: streamView
+            property: "contentY"
+            duration: 160
+            easing.type: Easing.OutCubic
+        }
+
+        // Only the user's own scrolling (wheel, touch, scroll bar) changes follow mode. The view
+        // also moves contentY itself while text above reflows, and that must not stop following.
+        onContentYChanged: {
+            if (moving || streamScrollBar.pressed)
+                followTail = endY - contentY < 48
+        }
+        onCountChanged: if (followTail) Qt.callLater(snapToEnd)
+        // endY moves when text reflows above as well as when content grows.
+        onEndYChanged: if (followTail) glideToEnd()
+        onHeightChanged: if (followTail) Qt.callLater(snapToEnd)
 
         Connections {
             target: ChatVM
             function onScrollToBottomRequested(force) {
-                if (force)
+                if (force) {
                     streamView.followTail = true
-                if (streamView.followTail)
-                    streamView.scrollToEnd()
+                    // Let new rows lay out before measuring the end.
+                    Qt.callLater(streamView.snapToEnd)
+                } else if (streamView.followTail) {
+                    streamView.glideToEnd()
+                }
             }
         }
 
@@ -96,24 +137,19 @@ Item {
                         radius: Theme.radiusLg
                         color: Theme.bgUserBubble
 
-                        TextEdit {
+                        SelectableText {
                             id: userText
                             anchors.fill: parent
                             anchors.margins: 12
-                            readOnly: true
-                            selectByMouse: true
+                            textFormat: TextEdit.PlainText
                             text: model.text
-                            color: Theme.textPrimary
-                            selectionColor: Theme.accentSoft
-                            font.family: Theme.fontSans
-                            font.pixelSize: Theme.fontSizeBody
-                            wrapMode: TextEdit.Wrap
                         }
                     }
                 }
 
                 // Assistant turn: de-boxed directly on bgCanvas
                 ColumnLayout {
+                    id: assistantColumn
                     visible: !msgDelegate.isUser
                     Layout.fillWidth: true
                     spacing: 8
@@ -156,11 +192,30 @@ Item {
                     }
 
                     // Structured Markdown blocks (prose vs syntax-highlighted CodeBlock)
+                    // Each streamed token replaces the block list. Feeding that list (or its length) to the
+                    // Repeater rebuilds every block, which collapses the message's height for a frame and
+                    // makes the view jump. This model only grows or shrinks at the end instead.
+                    ListModel { id: blockSlots }
+
+                    function syncBlockSlots() {
+                        var wanted = msgDelegate.msgBlocks.length
+                        while (blockSlots.count > wanted)
+                            blockSlots.remove(blockSlots.count - 1)
+                        while (blockSlots.count < wanted)
+                            blockSlots.append({ "slot": blockSlots.count })
+                    }
+
+                    Connections {
+                        target: msgDelegate
+                        function onMsgBlocksChanged() { assistantColumn.syncBlockSlots() }
+                    }
+                    Component.onCompleted: syncBlockSlots()
+
                     Repeater {
-                        model: msgDelegate.msgBlocks
+                        model: blockSlots
                         delegate: Loader {
                             Layout.fillWidth: true
-                            readonly property var blockData: modelData
+                            readonly property var blockData: msgDelegate.msgBlocks[index] || ({})
                             sourceComponent: blockData.kind === "code" ? codeBlockComp : proseBlockComp
                         }
                     }
@@ -278,17 +333,9 @@ Item {
 
     Component {
         id: proseBlockComp
-        TextEdit {
-            readOnly: true
-            selectByMouse: true
+        SelectableText {
             textFormat: blockData.htmlBody && blockData.htmlBody.length > 0 ? TextEdit.RichText : TextEdit.PlainText
             text: blockData.htmlBody && blockData.htmlBody.length > 0 ? blockData.htmlBody : (blockData.rawText || "")
-            color: Theme.textPrimary
-            selectionColor: Theme.accentSoft
-            selectedTextColor: Theme.textPrimary
-            font.family: Theme.fontSans
-            font.pixelSize: Theme.fontSizeBody
-            wrapMode: TextEdit.Wrap
         }
     }
 

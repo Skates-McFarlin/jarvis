@@ -15,8 +15,8 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from PySide6.QtCore import QObject, QUrl, Slot
-from PySide6.QtGui import QWindow
+from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import QGuiApplication, QWindow
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterSingletonType
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog
@@ -25,7 +25,8 @@ from .qml_bridge.app_state import AppState
 from .qml_bridge.chat_vm import ChatVM
 from .qml_bridge.composer_vm import ComposerVM
 from .ui.shell import ShellContext
-from .ui.system_tray import JarvisSystemTray
+from .ui.frameless_snap import enable_native_snap
+from .ui.system_tray import JarvisSystemTray, app_icon
 from .ui.theme import ThemeManager
 from .ui.tokens import ThemeMode
 from .ui.windows_native import Win32PowerDeviceMonitor
@@ -74,6 +75,33 @@ def apply_windows_dwm_style(window: QWindow, *, dark: bool = True, enable_mica: 
         return False
 
 
+def save_window_layout(window: QWindow | None, app_state: AppState) -> None:
+    """Remember the window's size and place. A maximized window keeps its last normal size."""
+    if window is None:
+        return
+    state = window.windowState()
+    if state & Qt.WindowState.WindowMinimized:
+        return
+    values: dict[str, Any] = {"maximized": bool(state & Qt.WindowState.WindowMaximized)}
+    if state == Qt.WindowState.WindowNoState and window.isVisible():
+        geo = window.geometry()
+        values["geometry"] = {"x": geo.x(), "y": geo.y(), "width": geo.width(), "height": geo.height()}
+    app_state.window_layout.update(values)
+
+
+def restore_window_layout(window: QWindow, app_state: AppState) -> None:
+    """Put the window back where it was, if that place is still on a screen."""
+    geo = app_state.window_layout.geometry()
+    if geo is None:
+        return
+    rect = QRect(geo["x"], geo["y"], geo["width"], geo["height"])
+    for screen in QGuiApplication.screens():
+        visible = screen.availableGeometry().intersected(rect)
+        if visible.width() >= 120 and visible.height() >= 80:
+            window.setGeometry(rect)
+            return
+
+
 @dataclass
 class QmlShellSession:
     """Owns the QQmlApplicationEngine, view-models, tray, and native monitors."""
@@ -90,6 +118,8 @@ class QmlShellSession:
     root_window: QWindow | None = None
     warnings: list[str] | None = None
     knowledge_auto_sync: Any = None
+    native_snap: Any = None
+    layout_saver: Any = None
 
     def show(self) -> None:
         if self.root_window is not None:
@@ -117,6 +147,12 @@ class QmlShellSession:
 
     def close(self) -> None:
         self.stop_knowledge_auto_sync()
+        save_window_layout(self.root_window, self.app_state)
+        if self.native_snap is not None:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self.native_snap)
+            self.native_snap = None
         if self.tray is not None:
             self.tray.cleanup()
         if self.power_monitor is not None:
@@ -213,8 +249,12 @@ def create_qml_shell(
     root_window = roots[0] if roots and isinstance(roots[0], QWindow) else None
 
     if root_window is not None:
+        root_window.setIcon(app_icon())
+        restore_window_layout(root_window, app_state)
         if not show_window:
             root_window.setVisible(False)
+        elif app_state.window_layout.get("maximized"):
+            root_window.showMaximized()
         mica_ok = apply_windows_dwm_style(
             root_window,
             dark=(app_state.themeMode != "light"),
@@ -285,6 +325,21 @@ def create_qml_shell(
             lambda: tray.set_status(app_state.runtimeStatus, app_state.runtimeStatusDetail)
         )
 
+    # Native resize frame and Aero Snap for the frameless window (Windows only).
+    native_snap = enable_native_snap(root_window) if root_window is not None and show_window else None
+
+    # Save the window's place shortly after it stops moving, so a crash does not lose it.
+    layout_saver: QTimer | None = None
+    if root_window is not None:
+        layout_saver = QTimer()
+        layout_saver.setSingleShot(True)
+        layout_saver.setInterval(800)
+        layout_saver.timeout.connect(lambda: save_window_layout(root_window, app_state))
+        for changed in (root_window.xChanged, root_window.yChanged,
+                        root_window.widthChanged, root_window.heightChanged,
+                        root_window.windowStateChanged):
+            changed.connect(layout_saver.start)
+
     power_monitor: Win32PowerDeviceMonitor | None = None
     if qt_app is not None:
         power_monitor = Win32PowerDeviceMonitor(app=qt_app, auto_install=(sys.platform == "win32"))
@@ -301,6 +356,8 @@ def create_qml_shell(
         power_monitor=power_monitor,
         root_window=root_window,
         warnings=warnings,
+        native_snap=native_snap,
+        layout_saver=layout_saver,
     )
 
     # Keep session alive on the engine so Python GC never collects VMs prematurely

@@ -6,15 +6,33 @@ and clean exit wired to QApplication.aboutToQuit teardown.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, QSize, Signal, Slot
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtCore import QObject, QRectF, QSize, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from .icons import make_themed_icon, render_svg_pixmap
 from .theme import ThemeManager
 from .tokens import ThemeTokens, get_theme_tokens
+
+
+# The same icon as the desktop shortcut, so the tray and taskbar match it.
+APP_ICON_PATH = Path(__file__).resolve().parent.parent / "assets" / "jarvis.ico"
+
+_DOT_COLORS = {
+    "info": "info_fg",
+    "warning": "warning_fg",
+    "danger": "danger_fg",
+    "muted": "text_muted",
+    "accent": "accent",
+}
+
+
+def app_icon() -> QIcon:
+    """The Jarvis icon, or an empty icon when the file is missing."""
+    return QIcon(str(APP_ICON_PATH)) if APP_ICON_PATH.is_file() else QIcon()
 
 
 _STATUS_SPECS: dict[str, tuple[str, str, str]] = {
@@ -143,12 +161,20 @@ class JarvisSystemTray(QObject):
     def _build_tray_icon(self) -> QIcon:
         _, icon_name, role = _STATUS_SPECS.get(self._status_key, _STATUS_SPECS["ready"])
         tokens = self._tokens()
-        # Populate standard Windows tray icon sizes (16, 20, 24, 32 px) cleanly from SVG
-        # so 100%, 125%, 150%, and 200% taskbars always get a crisp native-sized icon.
-        base = make_themed_icon(icon_name, tokens, role=role)
+        base = app_icon()
+        if base.isNull():
+            base = make_themed_icon(icon_name, tokens, role=role)
+        # Any state but Ready adds a small coloured dot, so the status still shows at a glance.
+        dot = None
+        if self._status_key != "ready":
+            dot = QColor(getattr(tokens.colors, _DOT_COLORS.get(role, "accent"), tokens.colors.accent))
+        # Standard Windows tray sizes, so 100% to 200% scaling all get a crisp icon.
         icon = QIcon()
         for px in (16, 20, 24, 32):
-            icon.addPixmap(base.pixmap(QSize(px, px), 1.0))
+            pixmap = base.pixmap(QSize(px, px), 1.0)
+            if dot is not None and not pixmap.isNull():
+                pixmap = _with_status_dot(pixmap, dot)
+            icon.addPixmap(pixmap)
         return icon
 
     def _refresh_visuals(self) -> None:
@@ -228,3 +254,16 @@ class JarvisSystemTray(QObject):
         if self._tray_icon is not None:
             self._tray_icon.hide()
             self._tray_icon.setContextMenu(None)
+
+
+def _with_status_dot(pixmap: QPixmap, color: QColor) -> QPixmap:
+    result = QPixmap(pixmap)
+    size = min(result.width(), result.height())
+    diameter = max(5.0, size * 0.42)
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QColor(0, 0, 0, 160))
+    painter.setBrush(color)
+    painter.drawEllipse(QRectF(size - diameter - 0.5, size - diameter - 0.5, diameter, diameter))
+    painter.end()
+    return result

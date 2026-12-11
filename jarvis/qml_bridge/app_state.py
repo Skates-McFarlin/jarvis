@@ -11,6 +11,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..model_registry import ModelTuningConfig, infer_model_source
 from ..model_switcher import NoOpBackendLifecycle
 from ..ui.shell import ShellContext
+from .window_layout import DRAWER_RANGE, SIDEBAR_RANGE, WindowLayoutStore, clamp_width
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
@@ -56,6 +57,10 @@ def format_tokens_short(tokens: int) -> str:
     return str(tokens)
 
 
+# Context sizes offered by the context pill, capped at each model's own limit.
+_CONTEXT_SIZES = (4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072)
+
+
 @QmlElement
 @QmlSingleton
 class AppState(QObject):
@@ -74,6 +79,7 @@ class AppState(QObject):
     contextBudgetChanged = Signal()
     bannerChanged = Signal()
     micaEnabledChanged = Signal()
+    panelWidthsChanged = Signal()
 
     # Internal thread-safe bridge for background model downloads
     _downloadStateUpdated = Signal(object)
@@ -125,6 +131,12 @@ class AppState(QObject):
 
         # Windows 11 Mica backdrop flag
         self._mica_enabled: bool = False
+
+        # Side panel widths the user dragged, remembered between launches
+        state_dir = getattr(getattr(context, "config", None), "state_dir", None)
+        self.window_layout = WindowLayoutStore(state_dir)
+        self._sidebar_width = clamp_width(self.window_layout.get("sidebar_width"), SIDEBAR_RANGE, 264)
+        self._drawer_width = clamp_width(self.window_layout.get("drawer_width"), DRAWER_RANGE, 340)
 
         self._banner_timer = QTimer(self)
         self._banner_timer.setSingleShot(True)
@@ -607,6 +619,49 @@ class AppState(QObject):
         self._sidebar_open = val
         self.sidebarOpenChanged.emit()
 
+    @Property(int, notify=panelWidthsChanged)
+    def sidebarWidth(self) -> int:
+        return self._sidebar_width
+
+    @Property(int, notify=panelWidthsChanged)
+    def drawerWidth(self) -> int:
+        return self._drawer_width
+
+    @Property(int, constant=True)
+    def sidebarMinWidth(self) -> int:
+        return SIDEBAR_RANGE[0]
+
+    @Property(int, constant=True)
+    def sidebarMaxWidth(self) -> int:
+        return SIDEBAR_RANGE[1]
+
+    @Property(int, constant=True)
+    def drawerMinWidth(self) -> int:
+        return DRAWER_RANGE[0]
+
+    @Property(int, constant=True)
+    def drawerMaxWidth(self) -> int:
+        return DRAWER_RANGE[1]
+
+    @Slot(int)
+    def setSidebarWidth(self, width: int) -> None:
+        value = clamp_width(width, SIDEBAR_RANGE, self._sidebar_width)
+        if value != self._sidebar_width:
+            self._sidebar_width = value
+            self.panelWidthsChanged.emit()
+
+    @Slot(int)
+    def setDrawerWidth(self, width: int) -> None:
+        value = clamp_width(width, DRAWER_RANGE, self._drawer_width)
+        if value != self._drawer_width:
+            self._drawer_width = value
+            self.panelWidthsChanged.emit()
+
+    @Slot()
+    def savePanelWidths(self) -> None:
+        """Called when a drag ends, so the file is written once per drag."""
+        self.window_layout.update({"sidebar_width": self._sidebar_width, "drawer_width": self._drawer_width})
+
     @Slot()
     def toggleSidebar(self) -> None:
         self.setSidebarOpen(not self._sidebar_open)
@@ -894,6 +949,38 @@ class AppState(QObject):
         except Exception as exc:
             self.showBanner(f"Invalid tuning: {exc}", "danger")
         self._refresh_hardware_telemetry()
+
+    @Slot(result="QVariantList")
+    def contextSizeOptions(self) -> list[dict[str, Any]]:
+        """Context sizes the active model accepts, each with whether it fits this machine."""
+        registry = getattr(self._context, "model_registry", None) if self._context is not None else None
+        if registry is None:
+            return []
+        try:
+            prof = registry.require(self._active_model_id or registry.active_model_id)
+        except Exception:
+            return []
+        current = int(prof.tuning.context_length)
+        sizes = sorted({size for size in _CONTEXT_SIZES if size <= prof.max_context_limit} | {current})
+        options = []
+        for size in sizes:
+            preview = self.previewModelTuning({"modelId": prof.id, "contextLength": size})
+            options.append({
+                "tokens": size,
+                "label": f"{size // 1024}K" if size % 1024 == 0 else format_tokens_short(size),
+                "current": size == current,
+                "fitStatus": preview.get("fitStatus", "ok"),
+                "fitSummary": preview.get("fitSummary", "") or preview.get("error", ""),
+            })
+        return options
+
+    @Slot(int)
+    def setContextLength(self, tokens: int) -> None:
+        """Reload the active model with a new context size."""
+        model_id = self._active_model_id
+        if not model_id and self._context is not None and getattr(self._context, "model_registry", None) is not None:
+            model_id = self._context.model_registry.active_model_id
+        self.applyModelTuning({"modelId": model_id, "contextLength": int(tokens)})
 
     @Slot(str)
     def resetModelTuning(self, model_id: str = "") -> None:

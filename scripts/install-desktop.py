@@ -14,6 +14,19 @@ ICON = ROOT / "jarvis" / "assets" / "jarvis.ico"
 CLSID_SHELL_LINK = "00021401-0000-0000-c000-000000000046"
 IID_SHELL_LINK_W = "000214f9-0000-0000-c000-000000000046"
 IID_PERSIST_FILE = "0000010b-0000-0000-c000-000000000046"
+IID_PROPERTY_STORE = "886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"
+PKEY_APP_USER_MODEL_ID = ("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3", 5)
+# Must match jarvis.qt_app.APP_USER_MODEL_ID so a pinned shortcut and the open window share one taskbar button.
+APP_USER_MODEL_ID = "Jarvis.Desktop"
+VT_LPWSTR = 31
+
+
+class PropertyKey(ct.Structure):
+    _fields_ = [("fmtid", ct.c_ubyte * 16), ("pid", win.DWORD)]
+
+
+class PropVariant(ct.Structure):
+    _fields_ = [("vt", ct.c_ushort), ("reserved", ct.c_ushort * 3), ("value", ct.c_wchar_p), ("pad", ct.c_void_p)]
 
 
 def guid(value):
@@ -35,6 +48,19 @@ def set_string(pointer, method, value):
     checked(com_call(pointer, method, win.LONG, (win.LPCWSTR,), str(value)))
 
 
+def set_app_id(link):
+    store = ct.c_void_p()
+    checked(com_call(link, 0, win.LONG, (ct.c_void_p, ct.c_void_p),
+                     ct.byref(guid(IID_PROPERTY_STORE)), ct.byref(store)))
+    try:
+        key = PropertyKey(guid(PKEY_APP_USER_MODEL_ID[0]), PKEY_APP_USER_MODEL_ID[1])
+        value = PropVariant(VT_LPWSTR, (0, 0, 0), APP_USER_MODEL_ID, None)
+        checked(com_call(store, 6, win.LONG, (ct.c_void_p, ct.c_void_p), ct.byref(key), ct.byref(value)))  # SetValue
+        checked(com_call(store, 7, win.LONG, ()))  # Commit
+    finally:
+        com_call(store, 2, win.ULONG, ())
+
+
 def shortcut(path, pythonw):
     dll = ct.windll.ole32
     link, persist = ct.c_void_p(), ct.c_void_p()
@@ -48,6 +74,7 @@ def shortcut(path, pythonw):
         set_string(link, 7, "Jarvis local desktop assistant")
         if ICON.is_file():
             checked(com_call(link, 17, win.LONG, (win.LPCWSTR, ct.c_int), str(ICON), 0))  # IShellLinkW.SetIconLocation
+        set_app_id(link)
         checked(com_call(link, 0, win.LONG, (ct.c_void_p, ct.c_void_p),
                          ct.byref(guid(IID_PERSIST_FILE)), ct.byref(persist)))
         checked(com_call(persist, 6, win.LONG, (win.LPCWSTR, win.BOOL), str(path), True))

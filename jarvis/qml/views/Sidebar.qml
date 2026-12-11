@@ -156,21 +156,29 @@ Rectangle {
                     }
                 }
 
-                contentItem: RowLayout {
-                    anchors.centerIn: parent
-                    spacing: 6
-                    LucideIcon {
-                        name: "plus"
-                        size: 14
-                        color: Theme.textOnAccent
-                    }
-                    Text {
-                        textFormat: Text.PlainText
-                        text: "New"
-                        color: Theme.textOnAccent
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fontSizeSm
-                        font.weight: Font.DemiBold
+                // The button stretches contentItem to its full width, so centre the row inside it.
+                contentItem: Item {
+                    implicitWidth: newRow.implicitWidth
+                    implicitHeight: newRow.implicitHeight
+                    RowLayout {
+                        id: newRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        LucideIcon {
+                            Layout.alignment: Qt.AlignVCenter
+                            name: "plus"
+                            size: 14
+                            color: Theme.textOnAccent
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            Layout.alignment: Qt.AlignVCenter
+                            text: "New chat"
+                            color: Theme.textOnAccent
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            font.weight: Font.DemiBold
+                        }
                     }
                 }
             }

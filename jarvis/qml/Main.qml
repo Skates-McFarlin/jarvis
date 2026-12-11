@@ -302,13 +302,24 @@ ApplicationWindow {
                     isOverlay: false
                     visible: !root.isCompactWidth && (AppState.sidebarOpen || width > 0)
                     Layout.minimumWidth: 0
-                    Layout.preferredWidth: (!root.isCompactWidth && AppState.sidebarOpen) ? Theme.sidebarWidth : 0
+                    Layout.preferredWidth: (!root.isCompactWidth && AppState.sidebarOpen) ? AppState.sidebarWidth : 0
                     Layout.fillHeight: true
                     clip: true
 
                     Behavior on Layout.preferredWidth {
+                        enabled: !sidebarSplitter.dragging
                         NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic }
                     }
+                }
+
+                PanelSplitter {
+                    id: sidebarSplitter
+                    visible: !root.isCompactWidth && AppState.sidebarOpen
+                    Layout.fillHeight: true
+                    direction: 1
+                    panelWidth: AppState.sidebarWidth
+                    onResized: (w) => AppState.setSidebarWidth(w)
+                    onFinished: AppState.savePanelWidths()
                 }
 
                 // Center Conversation Column (Stream + Floating Composer Dock)
@@ -330,18 +341,31 @@ ApplicationWindow {
                     }
                 }
 
+                PanelSplitter {
+                    id: drawerSplitter
+                    visible: AppState.drawerOpen
+                    Layout.fillHeight: true
+                    direction: -1
+                    panelWidth: rightDrawer.width
+                    onResized: (w) => AppState.setDrawerWidth(w)
+                    onFinished: AppState.savePanelWidths()
+                }
+
                 // Right Workspace Drawer (animated 140ms OutCubic)
                 WorkspaceDrawer {
                     id: rightDrawer
                     objectName: "rightDrawer"
                     visible: AppState.drawerOpen || width > 0
                     Layout.minimumWidth: 0
+                    // The width the user chose, narrowed when the window cannot fit it beside the chat.
                     Layout.preferredWidth: AppState.drawerOpen
-                                           ? Math.min(Theme.drawerWidth, Math.max(240, root.width * 0.34))
+                                           ? Math.max(240, Math.min(AppState.drawerWidth,
+                                                                    root.width - dockedSidebar.width - Theme.railWidth - 360))
                                            : 0
                     Layout.fillHeight: true
 
                     Behavior on Layout.preferredWidth {
+                        enabled: !drawerSplitter.dragging
                         NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic }
                     }
                 }

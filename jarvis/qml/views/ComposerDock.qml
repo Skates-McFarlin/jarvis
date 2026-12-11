@@ -65,6 +65,8 @@ Item {
                 contentHeight: inputField.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
+                // A mouse drag selects text instead of scrolling; the wheel still scrolls.
+                acceptedButtons: Qt.NoButton
 
                 TextArea {
                     id: inputField
@@ -430,38 +432,46 @@ Item {
                 // Primary Send / Stop button
                 AbstractButton {
                     id: sendBtn
-                    implicitHeight: 30
-                    implicitWidth: ComposerVM.isBusy ? 64 : 34
+                    // One size for both states so the bar does not shift when a reply starts or ends.
+                    implicitHeight: 32
+                    implicitWidth: 32
                     enabled: ComposerVM.isBusy || ComposerVM.canSend
                     hoverEnabled: true
                     onClicked: ComposerVM.isBusy ? ComposerVM.cancel() : ComposerVM.send()
 
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 400
+                    ToolTip.text: ComposerVM.isBusy ? "Stop generating" : "Send (Enter)"
+
                     background: Rectangle {
-                        radius: Theme.radiusSm
+                        radius: width / 2
                         color: ComposerVM.isBusy
-                               ? Theme.danger
+                               ? (sendBtn.hovered ? Theme.bgHover : Theme.bgCanvas)
                                : (sendBtn.enabled ? (sendBtn.hovered ? Theme.accentHover : Theme.accent) : Theme.bgHover)
+                        border.width: ComposerVM.isBusy ? 1 : 0
+                        border.color: Theme.borderStrong
                         Behavior on color {
                             ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
                         }
                     }
 
-                    contentItem: RowLayout {
-                        anchors.centerIn: parent
-                        spacing: 5
-                        LucideIcon {
-                            name: ComposerVM.isBusy ? "stop" : "send"
-                            size: 14
-                            color: sendBtn.enabled ? Theme.textOnAccent : Theme.textMuted
-                        }
-                        Text {
-                            textFormat: Text.PlainText
+                    // The button stretches contentItem, so centre the glyph inside it.
+                    contentItem: Item {
+                        // Stop: a filled square, the familiar "stop generating" glyph.
+                        Rectangle {
                             visible: ComposerVM.isBusy
-                            text: "Stop"
-                            color: Theme.textOnAccent
-                            font.family: Theme.fontSans
-                            font.pixelSize: Theme.fontSizeXs
-                            font.weight: Font.DemiBold
+                            anchors.centerIn: parent
+                            width: 10
+                            height: 10
+                            radius: 2
+                            color: Theme.textPrimary
+                        }
+                        LucideIcon {
+                            visible: !ComposerVM.isBusy
+                            anchors.centerIn: parent
+                            name: "send"
+                            size: 15
+                            color: sendBtn.enabled ? Theme.textOnAccent : Theme.textMuted
                         }
                     }
                 }
