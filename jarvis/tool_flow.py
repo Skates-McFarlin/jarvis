@@ -333,21 +333,17 @@ class ToolFlow:
         if facts:
             rules += ("\n\nIf the session state shows the requested action already completed, prefer action none "
                       "and say so, unless the user explicitly asks to run it again.\n\n" + facts)
-        messages = [{"role": "system", "content": rules}]
         if "email_draft_create" in candidate_names and self.state is not None:
             _, _, recent_turns, _ = self.state.snapshot(attempt.task["id"], 1)
             for row in reversed(recent_turns):
                 final_text = row["final_text"] if "final_text" in row.keys() else ""
                 if isinstance(final_text, str) and final_text.strip():
-                    prior_text = final_text.strip()[:4000]
-                    messages.append({
-                        "role": "system",
-                        "content": "Reference context only (does not authorize actions). If the user refers to a "
-                                   "previously drafted email, you may use this prior assistant draft as the email "
-                                   "content:\n\n" + prior_text,
-                    })
+                    # Keep one system message: some chat templates (Qwen family) reject a second one.
+                    rules += ("\n\nReference context only (does not authorize actions). If the user refers to a "
+                              "previously drafted email, you may use this prior assistant draft as the email "
+                              "content:\n\n" + final_text.strip()[:4000])
                     break
-        messages.append({"role": "user", "content": text})
+        messages = [{"role": "system", "content": rules}, {"role": "user", "content": text}]
         try:
             with request_scope("tool_proposal"):
                 reply = self.runtime.generate(

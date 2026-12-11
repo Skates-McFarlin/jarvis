@@ -308,6 +308,8 @@ class FastmailMcpTests(unittest.TestCase):
                 # Confirm prior assistant draft was provided as reference context.
                 joined = "\n".join(m["content"] for m in stub.seen_messages[0])
                 self.assertIn("Hi Alice, does Thursday at 1pm work?", joined)
+                # Templates such as Qwen's reject a system message after the first one.
+                self.assertEqual([m["role"] for m in stub.seen_messages[0]], ["system", "user"])
 
                 # The receipt-only turn is saved: the transcript shows the receipt, later prompts see the note.
                 shown = state.history(task_id)[-1]["final_text"]
