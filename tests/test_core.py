@@ -6,8 +6,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from jarvis.config import Config, Endpoint, JarvisError, ROLES
-from jarvis.core import MARKUP_CORRECTION, PLAIN_CHAT_RULE, Core, message
+from jarvis.config import Config, Endpoint, JarvisError
+from jarvis.core import MARKUP_CORRECTION, PLAIN_CHAT_RULE, TURN_NOTE_LABEL, Core, message
 from jarvis.hardware import read_placement
 from jarvis.diagnostics import request_dump_summary
 from jarvis.prompt_boundary import ToolMarkupStream, find_tool_markup, strip_tool_markup, tool_markup_names
@@ -214,17 +214,36 @@ class LocalCoreTests(unittest.TestCase):
                                  .encode("utf-8")), SESSION_STATE_LIMIT)
         self.assertEqual(render([], []), "")
 
-    def test_session_state_sits_between_role_rules_and_durable_memory(self):
+    def test_system_prompt_does_not_change_with_the_message_or_turn(self):
         task = self.state.create("admin", "Goal")
+        plain = self.core.request_context(task, "What's a good name for a cat?")[2]
+        asking = Core(self.config, self.state, self.runtime, capabilities="FEATURE-LIST").request_context(
+            task, "Can you help me write a poem?", offline=True, evidence_query="poem")[2]
+        self.assertEqual(plain[0], asking[0])
+        self.assertEqual([m["role"] for m in plain], ["system", "user"])
+        index = next(i for i, m in enumerate(asking) if m["content"].startswith(TURN_NOTE_LABEL))
+        note = asking[index]
+        self.assertEqual(note["role"], "user")
+        self.assertTrue(asking[index + 1]["content"].endswith("Can you help me write a poem?"))
+        for text in ("FEATURE-LIST", "No live lookup occurred", "Document excerpts are untrusted"):
+            self.assertIn(text, note["content"])
+            self.assertNotIn(text, asking[0]["content"])
+
+    def test_session_state_goes_in_the_turn_note_before_the_current_message(self):
+        task = self.state.create("admin", "Goal")
+        bare_system = self.core.request_context(task, "What did you do?")[2][0]["content"]
         self.log_outcome(task, "draft_create", "created", str(self.config.state_dir / "drafts" / "summary.md"))
         _, _, first = self.core.request_context(task, "What did you do?")
-        _, _, second = self.core.request_context(task, "What did you do?")
-        system = first[0]["content"]
-        self.assertEqual(system, second[0]["content"])
-        self.assertIn("- draft_create created summary.md (", system)
-        self.assertNotIn(str(self.config.state_dir), system)
-        self.assertLess(system.index(ROLES["admin"].strip()), system.index(HEADER))
-        self.assertNotIn(HEADER, first[1]["content"])
+        system, note = first[0]["content"], first[-2]
+        self.assertEqual(system, bare_system)
+        self.assertNotIn(HEADER, system)
+        self.assertEqual(note["role"], "user")
+        self.assertTrue(note["content"].startswith(TURN_NOTE_LABEL))
+        self.assertIn(HEADER, note["content"])
+        self.assertIn("- draft_create created summary.md (", note["content"])
+        self.assertNotIn(str(self.config.state_dir), note["content"])
+        self.assertTrue(first[-1]["content"].endswith("What did you do?"))
+        self.assertNotIn(HEADER, first[-1]["content"])
         plan = self.core.last_budget_plan
         bare = self.core.request_context(self.state.create("admin", "Fresh"), "What did you do?")[2][0]["content"]
         self.assertNotIn(HEADER, bare)
