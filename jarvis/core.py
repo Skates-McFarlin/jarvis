@@ -23,6 +23,7 @@ from .context_budget import (
     fit_knowledge_evidence,
     fit_record_state,
     fit_tool_output,
+    history_block,
     normalize_durable_memory,
 )
 from .knowledge import Knowledge
@@ -255,6 +256,7 @@ class Core:
                 "document path, section and lines when using a fact. Report missing evidence."
             )
         note = message("user", TURN_NOTE_LABEL + "\n\n".join(turn_notes)) if turn_notes else None
+        # The objective record and any dropped-turn summary join this note once they are fitted.
 
         # Bare system prefix (static instructions + role preset + policies) plus the turn note, for the budget
         # headroom check, so the note counts in the "system" bucket.
@@ -281,7 +283,8 @@ class Core:
 
         # Estimate raw demands per bucket.
         base_system_tokens = estimate_message_tokens(bare_system) + note_tokens + estimate_tokens(
-            "Stable durable memory (JSON data):\n\nCurrent explicit objective record (JSON data):\n\n\nUser turn:\n"
+            "Stable durable memory (JSON data):\n\nCurrent explicit objective record (JSON data):\n\n"
+            + ("" if note else TURN_NOTE_LABEL)
         )
         record_tokens = estimate_json_tokens(record)
         user_tokens = estimate_message_tokens(current)
@@ -335,13 +338,15 @@ class Core:
         preserved_signals.extend(record_signals)
 
         # Place stable durable memory in the immutable KV-cached system prefix (block 3),
-        # keeping only dynamic per-turn objective state in the user-side prefix (block 4).
+        # keeping only dynamic per-turn objective state in the note at the end of the prompt.
         fitted_durable = fitted_record.pop("project_memory", None)
         system = make_system(task["role"], durable_memory=fitted_durable, extra_policies=extra_policies)
         system["content"] = ensure_untrusted_policy(system["content"])
 
         # 2. Fit conversation history into history bucket (summarizing dropped constraints/preferences).
-        kept_history, history_summary, history_truncated, history_signals = fit_history(history, buckets["history"])
+        block = history_block(self.config.max_history_pairs)
+        kept_history, history_summary, history_truncated, history_signals = fit_history(
+            history, buckets["history"], block)
         if history_truncated:
             truncated_buckets.append("history")
         preserved_signals.extend(history_signals)
@@ -412,31 +417,27 @@ class Core:
                 external.append(att_msg)
                 attachment_used = estimate_message_tokens(att_msg)
 
-        prefix = "Current explicit objective record (JSON data):\n" + json.dumps(fitted_record, ensure_ascii=False)
-        if history_summary:
-            prefix += "\n\n" + history_summary
-        prefix += "\n\nUser turn:\n"
+        # The objective record changes from turn to turn, so it goes in the note at the end of the prompt with
+        # the summary of dropped turns. Everything before the note stays the same for the server to reuse.
+        record_text = "Current explicit objective record (JSON data):\n" + json.dumps(fitted_record, ensure_ascii=False)
+        note = message("user", TURN_NOTE_LABEL + "\n\n".join(
+            [*turn_notes, record_text, *([history_summary] if history_summary else [])]))
 
-        # Enforce hard max_prompt_bytes safety cap as well (shedding oldest history pairs if needed).
+        # Enforce hard max_prompt_bytes safety cap as well (shedding oldest history pairs, a block at a time).
         pairs = [[message("user", item["user_text"]), message("assistant", item["final_text"])] for item in kept_history]
-        fixed_bytes = sum(map(byte_size, [current, system, *external])) + note_bytes + len(prefix.encode("utf-8"))
+        fixed_bytes = sum(map(byte_size, [current, system, note, *external]))
         if fixed_bytes > allocator.max_prompt_bytes:
             raise JarvisError("Current request and explicit task state exceed the local prompt budget. Shorten them.")
         while pairs and fixed_bytes + sum(byte_size(m) for pair in pairs for m in pair) > allocator.max_prompt_bytes:
-            pairs.pop(0)
+            del pairs[:block]
             if "history" not in truncated_buckets:
                 truncated_buckets.append("history")
 
-        messages = [system] + [item for pair in pairs for item in pair] + [current]
-        # When state is unchanged, the next turn starts with the same user message for prefix reuse.
-        messages[1]["content"] = prefix + messages[1]["content"]
-        if note:
-            messages.insert(len(messages) - 1, note)
-        assembled = messages + external
+        assembled = [system] + [item for pair in pairs for item in pair] + [note, current] + external
         assert_messages_isolated(assembled)
 
         history_used = sum(estimate_message_tokens(m) for pair in pairs for m in pair)
-        system_used = estimate_message_tokens(system) + note_tokens + estimate_tokens(prefix)
+        system_used = estimate_message_tokens(system) + estimate_message_tokens(note)
         total_tokens = estimate_messages_tokens(assembled)
         plan = allocator.make_plan(
             buckets=buckets,

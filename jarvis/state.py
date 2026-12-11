@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import JarvisError, ROLES
+from .context_budget import block_start, history_block
 from .knowledge_vec import load_sqlite_vec
 from .memory import SCHEMA as MEMORY_SCHEMA, SUGGESTIONS_SCHEMA, validate_staged
 from .persistence import (
@@ -710,7 +711,9 @@ class State:
         ).fetchall()
         by_id = {int(row["id"]): row for row in rows}
         ordered = [by_id[tid] for tid in lineage_ids if tid in by_id]
-        return task, linked, ordered[-history_limit:], sprint["generation"]
+        # Drop old turns in blocks, so the history sent starts at the same turn for several turns.
+        start = block_start(len(ordered), len(ordered) - history_limit, history_block(history_limit))
+        return task, linked, ordered[start:], sprint["generation"]
 
     def save_turn(self, task, generation, user_text, final_text, *, parent_turn_id=_UNSET, note=None, shown=None):
         """Save a turn. A tool turn passes note, which leads final_text, and shown, the text the user saw."""

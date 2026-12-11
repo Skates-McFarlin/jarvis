@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from jarvis.config import Config, Endpoint, Mode
 from jarvis.context_budget import (
+    MESSAGE_FRAMING_TOKENS,
     BUCKET_NAMES,
     ContextBudgetAllocator,
     VISION_IMAGE_TOKENS,
@@ -347,6 +348,20 @@ class DeterministicContextBudgetTests(unittest.TestCase):
         self.assertIn("never skip verification", summary)
         self.assertIn("user_preferences", signals)
         self.assertIn("unresolved_constraints", signals)
+
+    def test_overflow_history_drops_whole_blocks(self) -> None:
+        history = [{"user_text": f"question {n} " + "word " * 20, "final_text": "answer " * 20} for n in range(7)]
+        one_pair = fit_history(history[:1], max_tokens=10_000)[0]
+        pair_tokens = sum(estimate_tokens(row["user_text"]) + estimate_tokens(row["final_text"]) + 2 * MESSAGE_FRAMING_TOKENS
+                          for row in one_pair)
+        budget = pair_tokens * 5
+        single = fit_history(history, max_tokens=budget)[0]
+        kept, _, truncated, _ = fit_history(history, max_tokens=budget, block=4)
+        self.assertTrue(truncated)
+        self.assertEqual(len(single), 5)
+        self.assertEqual([row["user_text"] for row in kept], [row["user_text"] for row in history[4:]])
+        # Rounding up would drop every turn, so the turns that fit are kept.
+        self.assertEqual(len(fit_history(history[:6], max_tokens=pair_tokens * 3, block=6)[0]), 3)
 
     def test_overflow_knowledge_tool_attachment_and_ocr_preserve_citations(self) -> None:
         evidence = {

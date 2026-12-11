@@ -188,11 +188,11 @@ def lifecycle(config, runtime, fixture, emit=None):
         fourth = script["fourth"]
         four = state.create("admin", fourth["goal"], source_id=three)
         _, generation, request = core.request_context(four, fourth["first"])
-        checks["fresh_history"] = generation == 2 and len(request) == 2 and third["marker"] not in str(request)
-        checks["explicit_state_recovered"] = third["fact"] in request[-1]["content"]
+        checks["fresh_history"] = generation == 2 and len(request) == 3 and third["marker"] not in str(request)
+        checks["explicit_state_recovered"] = third["fact"] in request[-2]["content"]
         ask("fourth_first_turn", four, fourth["first"], fourth["first_expected"])
         _, _, request = core.request_context(four, fourth["second"])
-        checks["fourth_followup_has_new_history"] = len(request) == 4 and request[-2] == message(
+        checks["fourth_followup_has_new_history"] = len(request) == 5 and request[-3] == message(
             "assistant", fourth["first_expected"]
         ) and third["marker"] not in str(request)
         ask("fourth_followup", four, fourth["second"], fourth["second_expected"])

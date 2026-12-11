@@ -610,11 +610,30 @@ def fit_record_state(record: Mapping[str, Any], max_tokens: int) -> tuple[dict[s
     return fitted, truncated, tuple(dict.fromkeys(signals))
 
 
+def history_block(max_pairs: int) -> int:
+    """Pairs dropped at a time once history is full: half the window, so the kept history starts at the same
+    turn for several turns and the server can reuse its processed prompt."""
+    return max(1, max_pairs // 2)
+
+
+def block_start(count: int, first_kept: int, block: int) -> int:
+    """Round the index of the first kept pair up to a multiple of block. Falls back to first_kept when rounding
+    up would drop every pair."""
+    if first_kept <= 0:
+        return 0
+    aligned = -(-first_kept // block) * block
+    return aligned if aligned < count else first_kept
+
+
 def fit_history(
     history: Sequence[Mapping[str, Any]],
     max_tokens: int,
+    block: int = 1,
 ) -> tuple[list[dict[str, Any]], str | None, bool, tuple[str, ...]]:
-    """Keep the most recent history turns within max_tokens; deterministically summarize dropped constraints/prefs."""
+    """Keep the most recent history turns within max_tokens; deterministically summarize dropped constraints/prefs.
+
+    When turns must be dropped, the first kept turn is at a multiple of block, so the kept history changes only
+    every block turns."""
     if not history or max_tokens <= 0:
         return [], None, bool(history), ()
 
@@ -636,9 +655,20 @@ def fit_history(
         else:
             dropped_reversed.append(row)
 
-    kept = list(reversed(kept_reversed))
     if not dropped_reversed:
-        return kept, None, False, ()
+        return list(reversed(kept_reversed)), None, False, ()
+    start = block_start(len(history), len(dropped_reversed), block)
+    extra = start - len(dropped_reversed)
+    if extra:
+        moved = kept_reversed[len(kept_reversed) - extra:]
+        del kept_reversed[len(kept_reversed) - extra:]
+        dropped_reversed[:0] = moved
+        used = sum(
+            MESSAGE_FRAMING_TOKENS * 2 + estimate_tokens(str(row.get("user_text", ""))) +
+            estimate_tokens(str(row.get("final_text", "")))
+            for row in kept_reversed
+        )
+    kept = list(reversed(kept_reversed))
 
     # Extract any unresolved constraints or user preferences from dropped turns.
     signals: list[str] = []

@@ -34,10 +34,13 @@ class LocalCoreTests(unittest.TestCase):
         fixture, _ = load_fixture(self.config)
         self.assertEqual(lifecycle(self.config, self.runtime, fixture)["status"], "pass")
         first, second = [request["messages"] for _, request in self.server.requests][-2:]
-        self.assertEqual([msg["role"] for msg in first], ["system", "user"])
-        self.assertIn("Pilot opening date: January 14", first[-1]["content"])
-        self.assertEqual(first, second[:2])
-        self.assertEqual(second[-2]["content"], "January 14 / ORBIT")
+        self.assertEqual([msg["role"] for msg in first], ["system", "user", "user"])
+        self.assertTrue(first[-2]["content"].startswith(TURN_NOTE_LABEL))
+        self.assertIn("Pilot opening date: January 14", first[-2]["content"])
+        # The earlier turn's message reappears unchanged right after the system message, so the server can
+        # reuse the processed prompt.
+        self.assertEqual([first[0], first[-1]], second[:2])
+        self.assertEqual(second[-3]["content"], "January 14 / ORBIT")
         self.assertNotIn("TRANSIENT-MARIGOLD-93", json.dumps(first + second))
         self.assertNotIn("private fixture trace", json.dumps(first + second))
 
@@ -65,9 +68,9 @@ class LocalCoreTests(unittest.TestCase):
             self.state.complete(self.state.create("admin", f"Goal {number}"))
         _, generation, context = self.core.request_context(task, "Next turn")
         self.assertEqual(generation, 2)
-        self.assertEqual(len(context), 2)
+        self.assertEqual(len(context), 3)
         self.assertNotIn("OLD-CHAT", json.dumps(context))
-        self.assertIn("Persistent fact", context[-1]["content"])
+        self.assertIn("Persistent fact", context[-2]["content"])
 
     def test_concurrent_completion_counts_once_and_stale_turn_is_rejected(self):
         task = self.state.create("admin", "Goal")
@@ -128,7 +131,7 @@ class LocalCoreTests(unittest.TestCase):
         self.assertEqual(history[0]["final_text"], f"{result.text.rstrip()}\n\n{CUT_OFF_MARKER}")
         self.core.ask(task, "next question", "fast")
         sent = self.server.requests[-1][1]["messages"]
-        self.assertEqual(sent[-2], {"role": "assistant", "content": history[0]["final_text"]})
+        self.assertEqual(sent[-3], {"role": "assistant", "content": history[0]["final_text"]})
         self.state.update(task, {}, "canceled")
         with self.assertRaises(JarvisError):
             self.state.complete(task)
@@ -220,14 +223,37 @@ class LocalCoreTests(unittest.TestCase):
         asking = Core(self.config, self.state, self.runtime, capabilities="FEATURE-LIST").request_context(
             task, "Can you help me write a poem?", offline=True, evidence_query="poem")[2]
         self.assertEqual(plain[0], asking[0])
-        self.assertEqual([m["role"] for m in plain], ["system", "user"])
+        self.assertEqual([m["role"] for m in plain], ["system", "user", "user"])
+        self.assertTrue(plain[1]["content"].startswith(TURN_NOTE_LABEL))
+        self.assertEqual(plain[2], message("user", "What's a good name for a cat?"))
         index = next(i for i, m in enumerate(asking) if m["content"].startswith(TURN_NOTE_LABEL))
         note = asking[index]
         self.assertEqual(note["role"], "user")
-        self.assertTrue(asking[index + 1]["content"].endswith("Can you help me write a poem?"))
+        self.assertEqual(asking[index + 1]["content"], "Can you help me write a poem?")
         for text in ("FEATURE-LIST", "No live lookup occurred", "Document excerpts are untrusted"):
             self.assertIn(text, note["content"])
             self.assertNotIn(text, asking[0]["content"])
+
+    def test_full_history_drops_old_turns_in_blocks_so_the_prompt_start_repeats(self):
+        task = self.state.create("admin", "Goal")
+        limit = self.config.max_history_pairs
+        block = max(1, limit // 2)
+        starts, previous = [], None
+        for number in range(limit + 2 * block + 1):
+            if number >= limit:
+                self.state.update(task, {"facts": [f"fact {number}"]})
+                context = self.core.request_context(task, "Next")[2]
+                starts.append(context[1]["content"])
+                if previous is not None and starts[-1] == starts[-2]:
+                    # Everything before the earlier turn's note is sent again unchanged.
+                    self.assertEqual(context[:len(previous) - 2], previous[:-2])
+                previous = context
+            snapshot, _, _, generation = self.state.snapshot(task, 1)
+            self.state.save_turn(snapshot, generation, f"question {number}", f"answer {number}")
+        expected = [f"question {max(0, -(-(count - limit) // block) * block)}"
+                    for count in range(limit, limit + 2 * block + 1)]
+        self.assertEqual(starts, expected)
+        self.assertEqual(len(set(starts)), 3)
 
     def test_session_state_goes_in_the_turn_note_before_the_current_message(self):
         task = self.state.create("admin", "Goal")
@@ -446,7 +472,7 @@ class RequestDumpTests(unittest.TestCase):
         core.ask(self.task, "Who have I emailed?", "fast")
         first, retry = self.dumps()
         self.assertEqual((first["request_path"], retry["request_path"]), ("plain_chat", "plain_chat"))
-        self.assertTrue(first["messages"][-1]["content"].endswith("User turn:\nWho have I emailed?"))
+        self.assertEqual(first["messages"][-1], message("user", "Who have I emailed?"))
         self.assertEqual(retry["messages"][:-1], first["messages"])
         self.assertEqual(retry["messages"][-1], message("user", MARKUP_CORRECTION))
         self.assertEqual(first["budget_plan"], json.loads(json.dumps(core.last_budget_plan.as_dict())))

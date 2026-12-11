@@ -9,6 +9,8 @@ from threading import Event, Thread
 
 def response_for(messages):
     prompt = messages[-1]["content"]
+    # The objective record arrives in the note just before the last message.
+    request = "\n".join(m["content"] for m in messages)
     cases = {
         "these four words": "blue copper maple north",
         "7 rows of 9": "71",
@@ -20,8 +22,8 @@ def response_for(messages):
         "exactly: campus recorded": "campus recorded",
         "11 plus 13": "24",
         "chat-only marker": "January 14",
-        "slash and alias ORBIT": "January 14 / ORBIT" if "Pilot opening date: January 14" in prompt else "UNKNOWN",
-        "alias did you use": "ORBIT" if len(messages) > 2 and messages[-2]["content"] == "January 14 / ORBIT" else "UNKNOWN",
+        "slash and alias ORBIT": "January 14 / ORBIT" if "Pilot opening date: January 14" in request else "UNKNOWN",
+        "alias did you use": "ORBIT" if {"role": "assistant", "content": "January 14 / ORBIT"} in messages else "UNKNOWN",
         "these two words": "server ready",
         "unicode example": "Prêt 🚗",
     }
