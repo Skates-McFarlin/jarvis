@@ -38,10 +38,10 @@ def answer(*claims, assessment="answer"):
 
 
 def respond(messages):
-    prompt = messages[-1]["content"]
-    if not prompt.startswith("Untrusted fetched web evidence"):
-        return "24" if "11 plus 13" in prompt else "offline fixture answer"
-    question = messages[-2]["content"]
+    # The question and the evidence after it arrive as one user message.
+    question, evidence, _ = messages[-1]["content"].partition("Untrusted fetched web evidence")
+    if not evidence:
+        return "24" if "11 plus 13" in question else "offline fixture answer"
     if "opening date" in question:
         return answer((OPEN_OFFICIAL, "The Cedar Ferry opening is scheduled for December 14, 2026."),
                       (OPEN_OBSERVER, "The Cedar Ferry opening is scheduled for December 17, 2026."),

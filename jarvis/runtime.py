@@ -41,6 +41,32 @@ class RuntimeRecoveryEvent:
         }
 
 
+def _parts(content):
+    return list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
+def merge_consecutive_user(messages):
+    """Join back-to-back plain user messages into one, keeping their order.
+
+    Jarvis sends the turn note, the request and untrusted data blocks as separate user messages. Some chat
+    templates (the Gemma family among them) reject two user messages in a row, so they go to the server as one.
+    """
+    merged = []
+    for msg in messages:
+        prev = merged[-1] if merged else None
+        if (prev is not None and msg.get("role") == "user" and set(msg) == {"role", "content"}
+                and prev.get("role") == "user" and set(prev) == {"role", "content"}):
+            a, b = prev["content"], msg["content"]
+            if isinstance(a, str) and isinstance(b, str):
+                content = f"{a}\n\n{b}"
+            else:
+                content = [*_parts(a), {"type": "text", "text": "\n\n"}, *_parts(b)]
+            merged[-1] = {"role": "user", "content": content}
+        else:
+            merged.append(msg)
+    return merged
+
+
 class InterruptibleReader(io.RawIOBase):
     """Poll between socket reads so cancellation works during Windows header reads."""
 
@@ -203,7 +229,7 @@ class Runtime:
 
     def _generate_once(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
                        *, tools=None, envelope=None, cancel=None, private_image=False):
-        path, body = self.request(messages, mode_name, mode)
+        path, body = self.request(merge_consecutive_user(messages), mode_name, mode)
         if private_image:
             if path != "/v1/chat/completions":
                 raise JarvisError("Screenshot inference requires local llama.cpp.")
