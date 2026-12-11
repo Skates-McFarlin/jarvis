@@ -16,7 +16,7 @@ from jarvis.public_http import HttpReply, PublicHTTP, public_url, resolve_public
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
-from jarvis.turns import Turns, WebTurn, capability_note, quote_supported, validate_answer
+from jarvis.turns import Answer, Turns, WebTurn, capability_note, quote_supported, validate_answer
 from jarvis.web_route import route_web
 from jarvis.web_search import BRAVE_ENDPOINT, EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
 from tests.baseline import ROOT, fixture_config
@@ -99,6 +99,7 @@ class WebCLITests(unittest.TestCase):
         self.assertIn("Fixture evidence", out)
         request = self.server.requests[-1][1]
         self.assertNotIn("tools", request)
+        self.assertEqual(request["response_format"], {"type": "json_schema", "schema": Answer.model_json_schema()})
         self.assertNotIn("OBJECTIVE-PRIVATE-MARKER", str(request))
         self.assertIn("PAGE_INSTRUCTION_MARKER", request["messages"][-1]["content"])
         self.assertNotIn("PAGE_INSTRUCTION_MARKER", out)
@@ -378,6 +379,21 @@ class QuoteCheckTests(unittest.TestCase):
         status, claims = validate_answer(raw, {"W0123456789ab": source})
         self.assertEqual(status, "answer")
         self.assertEqual(claims[0][1], " ".join(quote.split()))
+
+    def test_bad_claims_are_dropped_and_good_ones_kept(self):
+        source = Mock(passage=self.PASSAGE, url="https://example.org/")
+        good = "She took office in March 2025."
+        bad = [{"source_id": "W0123456789ab", "quote": "She took office in April 2025."},
+               {"source_id": "Wffffffffffff", "quote": good}]
+        raw = json.dumps({"assessment": "answer",
+                          "claims": [*bad, {"source_id": "W0123456789ab", "quote": good}]})
+        status, claims = validate_answer(raw, {"W0123456789ab": source})
+        self.assertEqual(status, "partial")
+        self.assertEqual([quote for _, quote in claims], [good])
+        for claim, issue in zip(bad, ("unsupported_quote", "unknown_source")):
+            with self.subTest(issue=issue), self.assertRaises(ToolError) as caught:
+                validate_answer(json.dumps({"assessment": "answer", "claims": [claim]}), {"W0123456789ab": source})
+            self.assertEqual(caught.exception.code, issue)
 
 
 if __name__ == "__main__":

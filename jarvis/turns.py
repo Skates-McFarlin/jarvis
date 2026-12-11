@@ -215,20 +215,29 @@ def validate_answer(raw, supplied):
         answer = Answer.model_validate(strict_json(raw))
     except (ToolError, ValidationError):
         raise ToolError("invalid_answer", "The model did not return the structured citation response.") from None
-    claims, used = [], set()
+    # Drop each claim that fails its check and keep the rest; fail only when none survive.
+    claims, used, rejected = [], set(), None
     for claim in answer.claims:
         if claim.source_id not in supplied:
-            raise ToolError("unknown_source", "The model cited a source outside the supplied page evidence.")
+            rejected = rejected or ToolError("unknown_source",
+                                             "The model cited a source outside the supplied page evidence.")
+            continue
         source = supplied[claim.source_id]
         quote = normalize_space(claim.quote)
         if not quote_supported(quote, source.passage):
-            raise ToolError("unsupported_quote", "The model supplied a claim absent from the cited passage.")
+            rejected = rejected or ToolError("unsupported_quote",
+                                             "The model supplied a claim absent from the cited passage.")
+            continue
         if (claim.source_id, quote) not in used:
             claims.append((source, quote))
             used.add((claim.source_id, quote))
+    if rejected is not None and not claims:
+        raise rejected
     if answer.assessment == "conflict" and len({source.url for source, _ in claims}) < 2:
         raise ToolError("incomplete_conflict", "A conflicting answer must cite both accounts.")
-    return answer.assessment, claims
+    # A dropped claim leaves the answer incomplete.
+    assessment = "partial" if rejected is not None and answer.assessment == "answer" else answer.assessment
+    return assessment, claims
 
 
 def source_packet(pages, byte_limit):
@@ -567,7 +576,7 @@ class Turns:
             )
             # UTF-8 bytes conservatively bound Qwen BPE tokens. Reserve output, chat framing, and delimiters.
             token_byte_limit = max(0, (buckets["knowledge"] - 32) * 3)
-            raw_byte_limit = min(self.config.max_prompt_bytes, self.config.context - mode_cfg.max_tokens)
+            raw_byte_limit = min(self.config.max_prompt_bytes, (self.config.context - mode_cfg.max_tokens) * 3)
             raw_budget = raw_byte_limit - len((system["content"] + text + heading).encode("utf-8")) - 384
             budget = min(raw_budget, token_byte_limit) if raw_budget > 0 else raw_budget
             packet = source_packet(pages, budget)
@@ -598,7 +607,8 @@ class Turns:
                     if on_status is not None:
                         on_status("Thinking")
                     with request_scope("web_answer", plan):
-                        generated = self.runtime.generate(messages, resolved_mode, mode_cfg, cancel=cancel)
+                        generated = self.runtime.generate(messages, resolved_mode, mode_cfg,
+                                                           envelope=Answer.model_json_schema(), cancel=cancel)
                     if generated.canceled:
                         return generated
                     if not generated.usable:
