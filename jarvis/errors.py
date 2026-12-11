@@ -163,9 +163,14 @@ _VRAM_OOM_RE = re.compile(
     r"|ggml_backend_cuda.*(?:out of memory|failed to allocate)"
     r"|failed to allocate.*(?:vram|gpu|cuda|buffer on device)"
     r"|kv cache.*(?:out of memory|insufficient|failed to allocate)"
-    r"|exceeds the available context size"
     r")"
 )
+
+# llama-server rejects a prompt longer than its context window with HTTP 400. That is not a memory failure:
+# the preset is fine, only the prompt needs to be shorter.
+_CONTEXT_OVERFLOW_RE = re.compile(r"(?i)exceeds the available context size|exceed_context_size_error")
+_N_PROMPT_TOKENS_RE = re.compile(r"""n_prompt_tokens['"]?\s*[:=]\s*(\d+)""")
+_N_CTX_RE = re.compile(r"""\bn_ctx['"]?\s*[:=]\s*(\d+)""")
 
 _RAM_OOM_RE = re.compile(
     r"(?i)(?:"
@@ -197,6 +202,10 @@ _BACKEND_CRASH_RE = re.compile(
 )
 
 _RUNTIME_FAILURE_MESSAGES: dict[str, tuple[str, str]] = {
+    "context_overflow": (
+        "The request is longer than the model's context window. Start a new chat or shorten the request.",
+        "model",
+    ),
     "vram_oom": (
         "GPU memory (VRAM) was exhausted during inference. Jarvis stepped down to a lighter safe profile.",
         "resource",
@@ -246,6 +255,8 @@ def classify_runtime_failure(exc: BaseException) -> str | None:
             return "backend_crash"
         text = str(current)
         if text:
+            if _CONTEXT_OVERFLOW_RE.search(text):
+                return "context_overflow"
             if _GPU_UNAVAILABLE_RE.search(text):
                 return "gpu_unavailable"
             if _VRAM_OOM_RE.search(text):
@@ -256,6 +267,22 @@ def classify_runtime_failure(exc: BaseException) -> str | None:
                 return "backend_crash"
         current = current.__cause__ or current.__context__
     return None
+
+
+def context_overflow_sizes(exc: BaseException) -> tuple[int | None, int | None]:
+    """Return (n_prompt_tokens, n_ctx) from a llama-server context overflow error, or None for each one missing."""
+    n_prompt = n_ctx = None
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) < 5:
+        seen.add(id(current))
+        for text in (str(current), getattr(current, "detail", "") or ""):
+            if n_prompt is None and (match := _N_PROMPT_TOKENS_RE.search(text)):
+                n_prompt = int(match.group(1))
+            if n_ctx is None and (match := _N_CTX_RE.search(text)):
+                n_ctx = int(match.group(1))
+        current = current.__cause__ or current.__context__
+    return n_prompt, n_ctx
 
 
 def make_runtime_failure_error(

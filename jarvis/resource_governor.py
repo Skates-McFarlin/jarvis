@@ -179,7 +179,14 @@ class RuntimeProfile:
         return cmd
 
     def apply_to_config(self, config: Config, *, hardware: HardwareProfile | None = None,
-                        workload: WorkloadState | None = None) -> Config:
+                        workload: WorkloadState | None = None, server_context: int | None = None,
+                        lower: bool = False) -> Config:
+        """Apply this preset onto config.
+
+        server_context is the context the running model server was started with. When it is given, the
+        prompt budget follows the server, not this preset: lower=True lets a smaller preset shrink the
+        budget (recovery after a failure), and the budget never grows past the server's context.
+        """
         hw = dict(config.hardware)
         hw["gpu_layers"] = self.gpu_layers
         hw["active_profile"] = self.id
@@ -198,16 +205,24 @@ class RuntimeProfile:
             voice_cfg["cpu_threads"] = self.voice_cpu_threads
         voice_cfg["residency"] = self.voice_residency
 
+        if server_context is None:
+            context_size, prompt_bytes = self.context_size, self.max_prompt_bytes
+        elif lower and self.context_size < server_context:
+            context_size, prompt_bytes = self.context_size, min(self.max_prompt_bytes,
+                                                                dynamic_prompt_bytes(self.context_size))
+        else:
+            context_size, prompt_bytes = int(server_context), dynamic_prompt_bytes(server_context)
+
         # Ensure every mode's max_tokens remains strictly smaller than context_size.
         modes = {}
         for name, mode_cfg in config.modes.items():
-            capped = min(mode_cfg.max_tokens, max(128, self.context_size // 4))
+            capped = min(mode_cfg.max_tokens, max(128, context_size // 4))
             modes[name] = replace(mode_cfg, max_tokens=capped)
 
         return replace(
             config,
-            context=self.context_size,
-            max_prompt_bytes=self.max_prompt_bytes,
+            context=context_size,
+            max_prompt_bytes=prompt_bytes,
             modes=modes,
             hardware=hw,
             voice=voice_cfg,
@@ -569,6 +584,8 @@ class ResourceGovernor:
         self._history: list[GovernorDecision] = []
         self._turn_idle_listeners: list[Callable[[], None]] = []
         self._auxiliary_models: dict[str, Any] = {}
+        # Context of the model server the model switcher started; None while no switcher manages one.
+        self._server_context: int | None = None
         self._active_profile: RuntimeProfile = self.select_profile(self._hardware, self._workload)
 
     def register_auxiliary_model(self, slot: str, model: Any | None) -> None:
@@ -1175,13 +1192,36 @@ class ResourceGovernor:
         finally:
             self.end_turn(tid)
 
+    @property
+    def server_context(self) -> int | None:
+        with self._lock:
+            return self._server_context
+
+    def set_server_context(self, context_size: int | None) -> None:
+        """Record the context the loaded model server runs with. While set, presets never override it."""
+        with self._lock:
+            self._server_context = int(context_size) if context_size else None
+
+    def config_for(self, config: Config, profile: RuntimeProfile | None = None, *,
+                   lower: bool = False) -> Config:
+        """Apply a preset (the active one by default) to config without overriding the server's context."""
+        with self._lock:
+            target = profile if profile is not None else self._active_profile
+            return target.apply_to_config(
+                config, hardware=self._hardware, workload=self._workload,
+                server_context=self._server_context, lower=lower,
+            )
+
     def apply_to_runtime(self, runtime: Any) -> bool:
-        """Safely sync active profile context to Runtime only when between turns."""
+        """Safely sync the context to Runtime only when between turns."""
         with self._lock:
             if self._active_turns:
                 return False
             if runtime is not None and hasattr(runtime, "context"):
-                runtime.context = self._active_profile.context_size
+                runtime.context = (
+                    self._server_context if self._server_context is not None
+                    else self._active_profile.context_size
+                )
             return True
 
     def apply_to_voice(self, voice: Any) -> bool:

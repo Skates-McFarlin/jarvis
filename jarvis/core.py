@@ -3,7 +3,12 @@ import json
 
 from .cancellation import check_turn
 from .config import Config, JarvisError, ROLES
-from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
+from .errors import (
+    RuntimeFailureError,
+    classify_runtime_failure,
+    context_overflow_sizes,
+    make_runtime_failure_error,
+)
 from .context_budget import (
     ContextBudgetAllocator,
     ContextBudgetPlan,
@@ -177,10 +182,7 @@ class Core:
         if self.governor is None or self.governor.is_turn_active:
             return
         self.governor.apply_pending_if_idle()
-        profile = self.governor.active_profile
-        self.config = profile.apply_to_config(
-            self.config, hardware=self.governor.hardware, workload=self.governor.workload
-        )
+        self.config = self.governor.config_for(self.config)
         self.governor.apply_to_runtime(self.runtime)
 
     def _resolve_runtime_mode(self, mode):
@@ -195,7 +197,8 @@ class Core:
 
     def request_context(self, task_id, text, evidence_query=None, *, offline=False, on_evidence=None,
                         parent_turn_id=_UNSET, mode="fast", budget_profile="standard",
-                        attachments=(), tool_outputs=(), on_budget=None):
+                        attachments=(), tool_outputs=(), on_budget=None, context_limit=None):
+        """Build the messages for one request. context_limit, when given, fits the prompt to a smaller window."""
         if not text.strip():
             raise JarvisError("Provide a nonempty message.")
         _, mode_cfg = self._resolve_runtime_mode(mode)
@@ -259,8 +262,12 @@ class Core:
             if self.config.context > 4096
             else self.config.max_prompt_bytes,
         )
+        window = self.config.context
+        if context_limit is not None and context_limit < window:
+            effective_max_prompt_bytes = max(1024, effective_max_prompt_bytes * context_limit // window)
+            window = context_limit
         allocator = ContextBudgetAllocator(
-            context_limit=self.config.context,
+            context_limit=window,
             reserved_output_tokens=mode_cfg.max_tokens,
             max_prompt_bytes=effective_max_prompt_bytes,
             profile=budget_profile,
@@ -522,10 +529,56 @@ class Core:
             self.runtime.context = next_ctx
         return True
 
+    def _refit_after_overflow(self, exc, messages, max_tokens, fit_limit, attempt, streamed_chunks, task_id,
+                              on_event):
+        """Return a smaller context limit to rebuild the prompt with, or raise when it cannot fit.
+
+        The server reports the real prompt length (n_prompt_tokens) and its window (n_ctx). Jarvis's token
+        estimate can run low, so the new limit scales the prompt share by estimate / real tokens. The preset,
+        the governor and the server are left alone: nothing ran out of memory.
+        """
+        n_prompt, n_ctx = context_overflow_sizes(exc)
+        current = min(fit_limit or self.config.context, n_ctx or self.config.context)
+        estimated = estimate_messages_tokens(messages)
+        if n_prompt and estimated:
+            ratio = max(1.0, n_prompt / estimated)
+            target = n_ctx or current
+            new_limit = max_tokens + int((target - max_tokens) * 0.95 / ratio)
+        else:
+            new_limit = int(current * 0.75)
+        if new_limit >= (fit_limit or self.config.context):
+            new_limit = int((fit_limit or self.config.context) * 0.75)
+        can_retry = (
+            attempt < self.max_recovery_attempts
+            and streamed_chunks == 0
+            and new_limit - max_tokens >= 512
+        )
+        sizes = f" ({n_prompt} tokens for a {n_ctx}-token window)" if n_prompt and n_ctx else ""
+        if can_retry:
+            user_msg = f"The request was longer than the model's context window{sizes}. Jarvis shortened it and retried."
+        else:
+            user_msg = make_runtime_failure_error("context_overflow").user_message
+        self._record_recovery(RuntimeRecoveryEvent(
+            failure_code="context_overflow",
+            action="prompt_refit" if can_retry else "recovery_failed",
+            previous_profile_id=None,
+            fallback_profile_id=None,
+            user_message=user_msg,
+            detail=str(exc),
+            recovered=can_retry,
+            attempt=attempt + 1,
+        ), task_id=task_id, on_event=on_event)
+        if not can_retry:
+            raise make_runtime_failure_error(
+                "context_overflow", detail=str(exc), recoverable=False, user_message=user_msg,
+            ) from exc
+        return new_limit
+
     def _ask_body(self, task_id, text, mode, on_text=None, cancel_after_first=False, *, evidence_query=None, cancel=None,
                   offline=False, on_evidence=None, parent_turn_id=_UNSET, budget_profile="standard",
                   attachments=(), tool_outputs=(), on_budget=None, on_event=None):
         attempt = 0
+        fit_limit = None  # Set after the server rejects a prompt as longer than its context window.
         while True:
             streamed_chunks = 0
 
@@ -543,7 +596,7 @@ class Core:
             task, generation, messages = self.request_context(
                 task_id, text, evidence_query, offline=offline, on_evidence=on_evidence,
                 parent_turn_id=parent_turn_id, mode=resolved_mode, budget_profile=budget_profile,
-                attachments=attachments, tool_outputs=tool_outputs, on_budget=on_budget,
+                attachments=attachments, tool_outputs=tool_outputs, on_budget=on_budget, context_limit=fit_limit,
             )
             options = {"cancel": cancel} if cancel is not None else {}
             try:
@@ -564,6 +617,12 @@ class Core:
                 failure_code = classify_runtime_failure(exc)
                 if failure_code is None:
                     raise
+                if failure_code == "context_overflow":
+                    fit_limit = self._refit_after_overflow(
+                        exc, messages, mode_cfg.max_tokens, fit_limit, attempt, streamed_chunks, task_id, on_event,
+                    )
+                    attempt += 1
+                    continue
 
                 prev_profile_id = self.governor.active_profile.id if self.governor is not None else None
                 fallback_profile = None
@@ -575,13 +634,9 @@ class Core:
                         failure_code, reason=str(exc)
                     )
                     if fallback_profile is not None:
-                        self.config = fallback_profile.apply_to_config(
-                            self.config,
-                            hardware=self.governor.hardware,
-                            workload=self.governor.workload,
-                        )
+                        self.config = self.governor.config_for(self.config, fallback_profile, lower=True)
                         if hasattr(self.runtime, "context"):
-                            self.runtime.context = fallback_profile.context_size
+                            self.runtime.context = self.config.context
                         action = "cpu_fallback" if fallback_profile.gpu_layers == 0 else "fallback_profile"
                         backend_ok = True
                         if self.backend_recover is not None:
@@ -589,6 +644,9 @@ class Core:
                                 backend_ok = bool(self.backend_recover(fallback_profile, failure_code))
                             except Exception:
                                 backend_ok = False
+                            if backend_ok and self.governor.server_context is not None:
+                                # The server restarted with the fallback preset's context.
+                                self.governor.set_server_context(fallback_profile.context_size)
                         can_retry = (
                             backend_ok
                             and attempt < self.max_recovery_attempts

@@ -27,8 +27,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QLabel
 
 from jarvis.config import Config, Endpoint, JarvisError, Mode
+from jarvis.context_budget import estimate_messages_tokens
 from jarvis.core import Core
-from jarvis.errors import RuntimeFailureError, classify_error, classify_runtime_failure
+from jarvis.errors import RuntimeFailureError, classify_error, classify_runtime_failure, context_overflow_sizes
 from jarvis.hardware_probe import simulate_hardware
 from jarvis.resource_governor import (
     CANDIDATE_OPTIMIZATION_PROFILES,
@@ -155,6 +156,85 @@ class RuntimeFailureRecoveryTests(unittest.TestCase):
         # EventEmitter notified of recovery phase.
         self.assertTrue(any(isinstance(e, PhaseChangedEvent) and e.phase == "Recovering" for e in emitted))
 
+    @staticmethod
+    def _overflow(n_prompt: int, n_ctx: int) -> JarvisError:
+        return JarvisError(
+            'HTTP 400 Bad Request. {"error":{"code":400,"message":"the request exceeds the available context size, '
+            f'try increasing it","type":"exceed_context_size_error","n_prompt_tokens":{n_prompt},"n_ctx":{n_ctx}}}}}'
+        )
+
+    def _overflowing_runtime(self, overflows: int, n_ctx: int = 4096):
+        """A runtime whose real token count is 1.3x Jarvis's estimate, rejecting the first `overflows` prompts."""
+        runtime = _ScriptedRuntime([])
+        remaining = [overflows]
+        estimates: list[int] = []
+        plain = runtime.generate
+
+        def generate(messages, *args, **kwargs):
+            estimated = estimate_messages_tokens(messages)
+            estimates.append(estimated)
+            if remaining[0] > 0:
+                remaining[0] -= 1
+                runtime.calls.append({})
+                raise RuntimeFailureRecoveryTests._overflow(int(estimated * 1.3), n_ctx)
+            runtime.script.append("Answer after refit.")
+            return plain(messages, *args, **kwargs)
+
+        runtime.generate = generate
+        return runtime, estimates
+
+    def _fill_history(self):
+        long_reply = "Status detail line with several words in it. " * 80
+        core = Core(self.config, self.state, _ScriptedRuntime([long_reply] * 4))
+        for i in range(4):
+            core.ask(self.task, f"Question {i} " + "about the project status " * 40, "fast")
+
+    def test_context_overflow_refits_prompt_without_touching_governor(self):
+        runtime, estimates = self._overflowing_runtime(overflows=1)
+        self._fill_history()
+        hw_8g = simulate_hardware(vram_total_mib=8188, vram_free_mib=6529)
+        gov = ResourceGovernor(profiles=DEFAULT_VALIDATED_PROFILES, hardware=hw_8g, workload=WorkloadState())
+        profile_before = gov.active_profile.id
+        runtime_context = runtime.context
+        recovery_events: list[RuntimeRecoveryEvent] = []
+        backend_restarts: list = []
+        plans: list = []
+        core = Core(
+            self.config, self.state, runtime, governor=gov, on_recovery=recovery_events.append,
+            backend_recover=lambda profile, code: backend_restarts.append(code) or True,
+        )
+
+        reply = core.ask(self.task, "Summarize status", "fast", on_budget=plans.append)
+
+        self.assertEqual(reply.text, "Answer after refit.")
+        self.assertEqual(gov.active_profile.id, profile_before)
+        self.assertEqual(backend_restarts, [])
+        self.assertEqual(runtime.context, runtime_context)
+        self.assertEqual([e.failure_code for e in recovery_events], ["context_overflow"])
+        self.assertEqual(recovery_events[0].action, "prompt_refit")
+        self.assertIsNone(recovery_events[0].fallback_profile_id)
+        self.assertNotIn("fallback", recovery_events[0].user_message.lower())
+        self.assertEqual(len(plans), 2)
+        self.assertLess(plans[1].context_limit, plans[0].context_limit)
+        self.assertGreater(estimates[0] * 1.3, 4096)
+        # The retried prompt, at its real size, fits the server's window with the reply reserved.
+        self.assertLess(estimates[1] * 1.3, 4096 - self.config.modes["fast"].max_tokens)
+
+    def test_context_overflow_that_keeps_failing_raises_without_fallback(self):
+        runtime, _ = self._overflowing_runtime(overflows=10)
+        hw_8g = simulate_hardware(vram_total_mib=8188, vram_free_mib=6529)
+        gov = ResourceGovernor(profiles=DEFAULT_VALIDATED_PROFILES, hardware=hw_8g, workload=WorkloadState())
+        profile_before = gov.active_profile.id
+        core = Core(self.config, self.state, runtime, governor=gov)
+
+        with self.assertRaises(RuntimeFailureError) as ctx:
+            core.ask(self.task, "Summarize status", "fast")
+
+        self.assertEqual(ctx.exception.code, "context_overflow")
+        self.assertIsNone(ctx.exception.fallback_profile_id)
+        self.assertEqual(gov.active_profile.id, profile_before)
+        self.assertLessEqual(len(runtime.calls), core.max_recovery_attempts + 1)
+
     def test_unavailable_gpu_acceleration_falls_back_directly_to_cpu(self):
         hw_8g = simulate_hardware(vram_total_mib=8188, vram_free_mib=6529)
         gov = ResourceGovernor(profiles=DEFAULT_VALIDATED_PROFILES, hardware=hw_8g, workload=WorkloadState())
@@ -247,6 +327,10 @@ class RuntimeFailureRecoveryTests(unittest.TestCase):
         self.assertEqual(classify_runtime_failure(JarvisError("no CUDA-capable device")), "gpu_unavailable")
         self.assertEqual(classify_runtime_failure(ConnectionRefusedError("refused")), "backend_crash")
         self.assertEqual(classify_error(JarvisError("VK_ERROR_OUT_OF_DEVICE_MEMORY")).code, "vram_oom")
+        overflow = RuntimeFailureRecoveryTests._overflow(5000, 4096)
+        self.assertEqual(classify_runtime_failure(overflow), "context_overflow")
+        self.assertEqual(context_overflow_sizes(overflow), (5000, 4096))
+        self.assertEqual(context_overflow_sizes(JarvisError("exceeds the available context size")), (None, None))
 
 
 class DiagnosticsTuningViewTests(unittest.TestCase):

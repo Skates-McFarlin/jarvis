@@ -164,6 +164,7 @@ class Runtime:
             except RuntimeFailureError as err:
                 if (
                     self.on_recover is None
+                    or err.code == "context_overflow"  # A restart cannot make the prompt fit.
                     or attempt >= self.max_recovery_attempts
                     or (cancel is not None and cancel.is_set())
                 ):

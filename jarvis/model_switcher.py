@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+import http.client
+import json
 from pathlib import Path
 import subprocess
 import threading
@@ -63,6 +65,22 @@ class NoOpBackendLifecycle:
     ) -> None:
         return None
 
+    def loaded_context(self) -> int | None:
+        return None
+
+
+def _server_context_from_props(props: Any) -> int | None:
+    """Return the per-slot context llama-server reports in /props, or None."""
+    if not isinstance(props, dict):
+        return None
+    settings = props.get("default_generation_settings")
+    value = settings.get("n_ctx") if isinstance(settings, dict) else None
+    try:
+        n_ctx = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n_ctx if n_ctx > 0 else None
+
 
 class SubprocessLlamaLifecycle:
     """Manages a local llama-server subprocess with clean process termination before relaunch."""
@@ -88,6 +106,23 @@ class SubprocessLlamaLifecycle:
         self._process: subprocess.Popen | None = None
         self._recent_output: deque[str] = deque(maxlen=120)
         self.last_command: list[str] = []
+
+    def loaded_context(self) -> int | None:
+        """Read the context the running server was started with from its /props endpoint."""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
+            conn.request("GET", "/props")
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                return None
+            return _server_context_from_props(json.loads(body.decode("utf-8")))
+        except (OSError, ValueError):
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
 
     def unload_current(self, profile: ModelProfile | None) -> None:
         proc = self._process
@@ -544,7 +579,9 @@ class ModelSwitcher:
                 self._emit_error(rb_err, rollback_profile.id)
 
             self.registry.set_active_model(rollback_profile.id, mark_known_good=False)
-            budget = self._sync_services_locked(rollback_profile)
+            budget = self._sync_services_locked(
+                rollback_profile, server_context=self._read_loaded_context() if rollback_ok else None
+            )
             decision = SwitchDecision(
                 status="rolled_back" if rollback_ok else "failed",
                 previous_model_id=previous_profile.id,
@@ -568,7 +605,7 @@ class ModelSwitcher:
 
         # Load succeeded: persist active + last known good and synchronize services.
         self.registry.set_active_model(target_profile.id, mark_known_good=True)
-        budget = self._sync_services_locked(target_profile)
+        budget = self._sync_services_locked(target_profile, server_context=self._read_loaded_context())
         status = "reloaded" if (force_reload and target_profile.id == previous_profile.id) else "switched"
         decision = SwitchDecision(
             status=status,
@@ -590,8 +627,37 @@ class ModelSwitcher:
                 pass
         return decision
 
-    def _sync_services_locked(self, profile: ModelProfile) -> ContextBudgetPlan:
-        """Apply active model profile to Config, Runtime, Core, Turns, and recalculate Phase 10A context budget."""
+    def _read_loaded_context(self) -> int | None:
+        reader = getattr(self._lifecycle, "loaded_context", None)
+        if not callable(reader):
+            return None
+        try:
+            value = reader()
+        except Exception:
+            return None
+        return int(value) if isinstance(value, int) and value > 0 else None
+
+    def refresh_server_context(self) -> int | None:
+        """Adopt the context of a server that is already running, such as one found at startup."""
+        if self.is_turn_active:
+            return None
+        n_ctx = self._read_loaded_context()
+        if n_ctx is None:
+            return None
+        with self._lock:
+            self._sync_services_locked(self.registry.active_profile, server_context=n_ctx)
+        return n_ctx
+
+    def _sync_services_locked(self, profile: ModelProfile, *, server_context: int | None = None) -> ContextBudgetPlan:
+        """Apply active model profile to Config, Runtime, Core, Turns, and recalculate Phase 10A context budget.
+
+        The model profile is the single source of truth for the context window. server_context, the n_ctx
+        the loaded server reports, overrides the profile's value when it differs (the server is what runs).
+        """
+        if server_context and server_context != profile.tuning.context_length:
+            profile = replace(profile, tuning=replace(profile.tuning, context_length=int(server_context)))
+        if self._governor is not None and hasattr(self._governor, "set_server_context"):
+            self._governor.set_server_context(profile.tuning.context_length)
         # The reloaded model has an empty prompt cache, so memory accepted since the last load can join prompts.
         new_prompt_session()
         if self._config is not None:

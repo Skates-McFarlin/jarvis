@@ -183,15 +183,16 @@ class ShellContext:
         """Apply an active ResourceGovernor profile to config, Core, Turns, and Runtime between turns."""
         if self.governor is not None and self.governor.is_turn_active:
             return
-        hw = self.governor.hardware if self.governor is not None else None
-        wl = self.governor.workload if self.governor is not None else None
-        self.config = profile.apply_to_config(self.config, hardware=hw, workload=wl)
+        if self.governor is not None:
+            self.config = self.governor.config_for(self.config, profile)
+        else:
+            self.config = profile.apply_to_config(self.config)
         if self.core is not None:
             self.core.config = self.config
         if self.turns is not None:
             self.turns.config = self.config
         if self.runtime is not None and hasattr(self.runtime, "context"):
-            self.runtime.context = profile.context_size
+            self.runtime.context = self.config.context
 
     @classmethod
     def create(

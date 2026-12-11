@@ -288,10 +288,7 @@ class Turns:
         if self.governor is None or self.governor.is_turn_active:
             return
         self.governor.apply_pending_if_idle()
-        profile = self.governor.active_profile
-        self.config = profile.apply_to_config(
-            self.config, hardware=self.governor.hardware, workload=self.governor.workload
-        )
+        self.config = self.governor.config_for(self.config)
         self.governor.apply_to_runtime(self.runtime)
 
     def _resolve_mode_cfg(self, resolved_mode):

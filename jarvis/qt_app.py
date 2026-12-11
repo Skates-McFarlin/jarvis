@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     if lifecycle is not None and context.model_registry is not None and context.model_switcher is not None:
         def _autoload_active_model() -> None:
             if _probe_llama_health(lifecycle.host, lifecycle.port):
+                context.model_switcher.refresh_server_context()
                 return
             active_id = context.model_registry.active_model_id
             if context.model_registry.is_model_downloaded(active_id):
