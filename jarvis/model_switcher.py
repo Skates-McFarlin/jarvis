@@ -12,6 +12,7 @@ import http.client
 import json
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Protocol
@@ -34,6 +35,95 @@ from .model_registry import (
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _KillOnCloseJob:
+    """A Windows Job Object that kills its processes when its last handle closes.
+
+    Jarvis keeps the handle open for its whole run, so Windows closes it when Jarvis exits,
+    crashes or is killed, and the llama-server inside goes with it. Elsewhere it does nothing.
+    """
+
+    _KILL_ON_JOB_CLOSE = 0x2000
+    _EXTENDED_LIMIT_INFORMATION = 9
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        self._kernel32: Any = None
+        if sys.platform != "win32":
+            return
+        try:
+            self._create()
+        except (OSError, AttributeError):
+            self._handle = None
+
+    def _create(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = self._KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            handle, self._EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            kernel32.CloseHandle(handle)
+            raise error
+        self._kernel32 = kernel32
+        self._handle = handle
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        """Put proc in the job. Returns False when there is no job or Windows refuses."""
+        if self._handle is None or self._kernel32 is None:
+            return False
+        process_handle = getattr(proc, "_handle", None)
+        if process_handle is None:
+            return False
+        return bool(self._kernel32.AssignProcessToJobObject(self._handle, int(process_handle)))
 
 
 class BackendLifecycleAdapter(Protocol):
@@ -106,9 +196,10 @@ class SubprocessLlamaLifecycle:
         self._process: subprocess.Popen | None = None
         self._recent_output: deque[str] = deque(maxlen=120)
         self.last_command: list[str] = []
+        self._job: _KillOnCloseJob | None = None
+        self.job_assigned = False
 
-    def loaded_context(self) -> int | None:
-        """Read the context the running server was started with from its /props endpoint."""
+    def _read_props(self) -> dict[str, Any] | None:
         conn: http.client.HTTPConnection | None = None
         try:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
@@ -117,12 +208,48 @@ class SubprocessLlamaLifecycle:
             body = resp.read()
             if resp.status != 200:
                 return None
-            return _server_context_from_props(json.loads(body.decode("utf-8")))
+            props = json.loads(body.decode("utf-8"))
+            return props if isinstance(props, dict) else None
         except (OSError, ValueError):
             return None
         finally:
             if conn is not None:
                 conn.close()
+
+    def _server_answers(self) -> bool:
+        """True while any HTTP server answers on the port, including one still loading (503)."""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=1.0)
+            conn.request("GET", "/health")
+            conn.getresponse().read()
+            return True
+        except OSError:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _wait_until_port_free(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while self._server_answers():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
+
+    def served_model_alias(self) -> str | None:
+        """The model alias the server on the port reports in /props, or None."""
+        props = self._read_props()
+        alias = props.get("model_alias") if props is not None else None
+        return alias if isinstance(alias, str) and alias else None
+
+    def loaded_context(self) -> int | None:
+        """Read the context the running server was started with from its /props endpoint."""
+        return _server_context_from_props(self._read_props())
 
     def unload_current(self, profile: ModelProfile | None) -> None:
         proc = self._process
@@ -136,6 +263,9 @@ class SubprocessLlamaLifecycle:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5.0)
+        # The process can be gone before the socket is released. Wait so the next load starts on a
+        # free port; load_model refuses to start while anything still answers there.
+        self._wait_until_port_free(self.shutdown_timeout_s)
 
     def load_model(
         self,
@@ -164,6 +294,12 @@ class SubprocessLlamaLifecycle:
             model_dir=self.model_dir,
         )
         self.last_command = list(cmd)
+        if not self._wait_until_port_free(self.shutdown_timeout_s):
+            raise JarvisError(
+                f"Another server is already running on {self.host}:{self.port}, so Jarvis cannot "
+                f"start {profile.name}. Close the other server (or the Jarvis copy that started it) "
+                "and try again."
+            )
         proc = subprocess.Popen(
             cmd,
             cwd=self.server_path.parent if self.server_path.parent.is_dir() else None,
@@ -171,6 +307,9 @@ class SubprocessLlamaLifecycle:
             stderr=subprocess.STDOUT,
             creationflags=NO_WINDOW,
         )
+        if self._job is None:
+            self._job = _KillOnCloseJob()
+        self.job_assigned = self._job.assign(proc)
         self._process = proc
         recent_output: deque[str] = deque(maxlen=120)
         self._recent_output = recent_output
@@ -204,10 +343,24 @@ class SubprocessLlamaLifecycle:
                     out = "\n".join(recent_output)[-1000:]
                     raise JarvisError(f"llama-server exited during model load (code {proc.returncode}): {out}")
                 if self.health_check():
+                    self._verify_serving(profile)
                     return
                 time.sleep(0.2)
             self.unload_current(profile)
             raise JarvisError(f"llama-server timed out loading {profile.name}.")
+
+    def _verify_serving(self, profile: ModelProfile) -> None:
+        """Check that the server answering on the port is the one serving profile, not another."""
+        props = self._read_props()
+        alias = props.get("model_alias") if props is not None else None
+        if alias == profile.id:
+            return
+        self.unload_current(profile)
+        found = f"'{alias}'" if isinstance(alias, str) and alias else "an unknown model"
+        raise JarvisError(
+            f"The server on {self.host}:{self.port} is serving {found}, not {profile.name}. "
+            "Another server may be using the port."
+        )
 
 
 @dataclass(frozen=True)
