@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,6 +13,22 @@ from pathlib import Path
 
 from tests.baseline import ROOT, fixture_config
 from tests.tool_fixture_server import tool_server
+
+
+def process_running(pid):
+    """Whether a Windows process is still running, without signalling it."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 @unittest.skipUnless(os.name == "nt", "The scoped tool filesystem uses Windows handle semantics.")
@@ -326,6 +343,12 @@ class ToolCLITests(unittest.TestCase):
         self.assertEqual(sum(row["stage"] == "outcome" for row in events), len(cases) + 1)
         self.assertEqual({row["stage"] for row in events}, {"route", "proposal", "outcome"})
 
+    def test_native_clarification_reaches_the_user(self):
+        failure = self.ask("Create a draft named draft.md", "clarify", error="clarification")
+        self.assertIn("Which name should the draft use?", failure)
+        self.assertIn("No action ran.", failure)
+        self.assert_no_effects()
+
     def test_pending_write_does_not_replay(self):
         # Emulate an interruption after the durable claim, before its receipt was committed.
         self.explicit("clipboard_write", {"text": "first"}, intent="uncertain")
@@ -389,6 +412,22 @@ class ToolCLITests(unittest.TestCase):
                 self.assertEqual(trace.read_text().splitlines(),
                                  ["initialize", "notifications/initialized", "resources/read"])
                 self.assert_no_effects()
+
+    def test_mcp_deadline_starts_after_the_server_has_started(self):
+        trace = self.mcp_config("slow_start")
+        self.assertIn("MCP-SOURCE-PRIVATE", self.explicit("mcp_read", {"source": "manual"}))
+        self.assertEqual(trace.read_text().splitlines(), ["initialize", "notifications/initialized", "resources/read"])
+
+    def test_mcp_read_stops_processes_the_server_started(self):
+        if sys.platform != "win32":
+            self.skipTest("Job objects are Windows only.")
+        trace = self.mcp_config("child")
+        self.assertIn("MCP-SOURCE-PRIVATE", self.explicit("mcp_read", {"source": "manual"}))
+        pid = int(Path(str(trace) + ".pid").read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        while process_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(process_running(pid))
 
 
 if __name__ == "__main__":

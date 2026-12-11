@@ -725,6 +725,7 @@ class WorkspaceVM(QObject):
                     "quote": row["quote"],
                     "replacesKey": row["replaces_key"] or "",
                     "replacesValue": row["replaces_value"] or "",
+                    "conflictsText": "; ".join(f"{item['key']}: {item['value']}" for item in row["conflicts"]),
                     "provenance": row["provenance"],
                 }
                 for row in Memory(self._context.state).pending()

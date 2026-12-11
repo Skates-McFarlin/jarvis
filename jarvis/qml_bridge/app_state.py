@@ -944,6 +944,8 @@ class AppState(QObject):
                         if decision.error is not None and getattr(decision.error, "user_message", "")
                         else f"Failed to load {target_name}; kept {active_name}"
                     )
+                    if not getattr(decision, "model_loaded", True) and "No model is loaded" not in err_msg:
+                        err_msg += f" No model is loaded. Choose {active_name} again to retry."
                     self.showBanner(err_msg, "danger")
 
             if self._start_model_switch(lambda: switcher.request_switch(cleaned, reason="qml_ui"), report):

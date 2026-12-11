@@ -72,6 +72,10 @@ def tool_server():
                     raw_args = '{"name":"draft.md","name":"wrong.md","content":"test"}'
                 else:
                     raw_args = json.dumps(args)
+                if "tools" in data and case == "clarify":
+                    emit({"content": "Which name should the draft use?"})
+                    finish("stop")
+                    return
                 if "tools" in data:
                     tool(id="fixture_call", type="function", function={"name": name[:5], "arguments": raw_args[:9]})
                     if case == "multiple":

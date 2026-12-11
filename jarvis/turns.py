@@ -4,6 +4,7 @@ import json
 import re
 import time
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -25,7 +26,7 @@ from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, 
 from .public_http import check_cancel
 from .request_dump import request_scope
 from .routing import RoutingDecision, capability_question, classify_request, list_tool
-from .runtime import Result
+from .runtime import Result, turn_time_limit
 from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
 from .state import _UNSET
@@ -334,15 +335,9 @@ class Turns:
                     orig_speech(chunk)
                     tts_pipeline.feed(chunk)
                 effective_speech = _combined_speech
-        if self.governor is None:
-            return self._ask_body(
-                task_id, text, mode, on_text, tool_mode=tool_mode, evidence_query=evidence_query,
-                online=online, public_queries=public_queries, local_input=local_input, cancel=cancel,
-                on_speech=effective_speech, on_route=on_route, on_status=on_status, on_evidence=on_evidence,
-                on_event=on_event, parent_turn_id=parent_turn_id, attachments=attachments,
-                workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget,
-            )
-        with self.governor.turn_scope():
+        # timeout_seconds bounds the whole turn, so a proposal, an answer and a retry share it.
+        with turn_time_limit(self.config.timeout_seconds), (
+                self.governor.turn_scope() if self.governor is not None else nullcontext()):
             return self._ask_body(
                 task_id, text, mode, on_text, tool_mode=tool_mode, evidence_query=evidence_query,
                 online=online, public_queries=public_queries, local_input=local_input, cancel=cancel,

@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import JarvisError, ROLES
 from .context_budget import block_start, history_block
 from .knowledge_vec import load_sqlite_vec
-from .memory import SCHEMA as MEMORY_SCHEMA, SUGGESTIONS_SCHEMA, validate_staged
+from .memory import SCHEMA as MEMORY_SCHEMA, SUGGESTIONS_SCHEMA, ensure_suggestion_columns, validate_staged
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
     PHASE1_CORE_SCHEMA as SCHEMA,
@@ -107,6 +107,7 @@ class State:
             db.executescript(_MODEL_REGISTRY_SCHEMA)
             db.executescript(_SYSTEM_ONE_AUDIT_SCHEMA)
             db.executescript(SUGGESTIONS_SCHEMA)
+            ensure_suggestion_columns(db)
             db.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (project,))
             db.execute(
                 "INSERT OR IGNORE INTO project_metadata(project, schema_version, metadata) VALUES (?, ?, '{}')",

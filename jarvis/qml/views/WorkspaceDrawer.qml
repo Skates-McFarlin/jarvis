@@ -792,6 +792,17 @@ Rectangle {
 
                         Text {
                             textFormat: Text.PlainText
+                            visible: (modelData.conflictsText || "").length > 0
+                            text: "May contradict " + (modelData.conflictsText || "")
+                            color: Theme.warning
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
                             visible: !suggestionCard.editing
                             text: (modelData.replacesValue.length > 0 ? "+ " : "") + modelData.memValue
                             color: modelData.replacesValue.length > 0 ? Theme.success : Theme.textSecondary

@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import http.client
 import io
@@ -7,10 +8,12 @@ import queue
 import select
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .config import Config, Endpoint, JarvisError, Mode
+from .context_budget import estimate_json_tokens, estimate_messages_tokens
 from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
 from .request_dump import RequestDumper, build_record, dump_dir, dump_enabled
 
@@ -150,6 +153,26 @@ def read_json_response(response):
     return json.load(response)
 
 
+# Monotonic time by which every model request of the current turn must finish, with the limit in seconds.
+_TURN_DEADLINE: contextvars.ContextVar[tuple[float, float] | None] = contextvars.ContextVar(
+    "jarvis_turn_deadline", default=None)
+
+
+@contextmanager
+def turn_time_limit(seconds):
+    """Bound the total model time of one turn: proposal, answer and retries share *seconds*.
+
+    A nested limit never extends the one already running.
+    """
+    deadline = (time.perf_counter() + float(seconds), float(seconds))
+    outer = _TURN_DEADLINE.get()
+    token = _TURN_DEADLINE.set(outer if outer is not None and outer[0] <= deadline[0] else deadline)
+    try:
+        yield
+    finally:
+        _TURN_DEADLINE.reset(token)
+
+
 class Runtime:
     def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
         parsed = urlsplit(endpoint.url)
@@ -170,6 +193,23 @@ class Runtime:
         self.last_recovery: RuntimeRecoveryEvent | None = None
         self.active_model_profile = None
         self.request_dump: RequestDumper | None = None
+
+    def output_limit(self, messages, mode_name, mode, tools=None):
+        """Thinking replies may use the context the prompt leaves free, up to the profile's own limit.
+
+        mode.max_tokens, at most a quarter of the context, is the reserve every prompt is fitted to, so it
+        is always available. Reasoning often needs more, so a thinking request asks for what the prompt
+        leaves, less a margin for token-estimate error.
+        """
+        profile = self.active_model_profile
+        if mode_name != "thinking" or profile is None:
+            return mode.max_tokens
+        ceiling = int(getattr(profile.sampling, "thinking_max_tokens", 0) or 0)
+        if ceiling <= mode.max_tokens:
+            return mode.max_tokens
+        used = estimate_messages_tokens(messages) + (estimate_json_tokens(tools) if tools else 0)
+        room = int(self.context) - used - max(64, int(self.context) // 16)
+        return max(mode.max_tokens, min(ceiling, room))
 
     def get(self, path):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
@@ -229,7 +269,14 @@ class Runtime:
 
     def _generate_once(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
                        *, tools=None, envelope=None, cancel=None, private_image=False):
-        path, body = self.request(merge_consecutive_user(messages), mode_name, mode)
+        merged = merge_consecutive_user(messages)
+        path, body = self.request(merged, mode_name, mode)
+        output_limit = self.output_limit(merged, mode_name, mode, tools)
+        if output_limit != mode.max_tokens:
+            if path == "/v1/chat/completions":
+                body["max_tokens"] = output_limit
+            else:
+                body["options"]["num_predict"] = output_limit
         if private_image:
             if path != "/v1/chat/completions":
                 raise JarvisError("Screenshot inference requires local llama.cpp.")
@@ -305,13 +352,18 @@ class Runtime:
         reasoning_chunks = []
         proposal_size = 0
         deadline = started + self.timeout
+        expired = f"Model request exceeded the {self.timeout:g}s deadline."
+        turn = _TURN_DEADLINE.get()
+        if turn is not None and turn[0] < deadline:
+            deadline = turn[0]
+            expired = f"The turn exceeded its {turn[1]:g}s deadline."
         try:
             while True:
                 if cancel is not None and cancel.is_set():
                     raise KeyboardInterrupt
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0:
-                    raise JarvisError(f"Model request exceeded the {self.timeout:g}s deadline.")
+                    raise JarvisError(expired)
                 try:
                     received, kind, data = events.get(timeout=min(0.1, remaining))
                 except queue.Empty:

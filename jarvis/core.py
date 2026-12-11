@@ -212,7 +212,7 @@ class Core:
             task, linked, history, generation = self.state.request_snapshot(
                 db, task_id, self.config.max_history_pairs,
                 parent_turn_id=parent_turn_id)
-            durable = memory.prompt_records(db, frozen=True)
+            durable = memory.prompt_facts(db, frozen=True)
             evidence = section_evidence(knowledge.search(db, evidence_query)) if knowledge else {}
             evidence_roots = knowledge.evidence_roots(db) if knowledge and on_evidence else None
         if knowledge and evidence:

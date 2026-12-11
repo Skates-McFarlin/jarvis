@@ -43,10 +43,18 @@ CREATE TABLE IF NOT EXISTS memory_suggestions (
     value TEXT NOT NULL, quote TEXT NOT NULL, replaces_key TEXT, replaces_value TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','dismissed','expired')),
     task_id INTEGER, provenance TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    decided_at TEXT, prompt_session TEXT, assertion_ids TEXT NOT NULL DEFAULT '[]'
+    decided_at TEXT, prompt_session TEXT, assertion_ids TEXT NOT NULL DEFAULT '[]',
+    conflicts TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS memory_suggestion_status ON memory_suggestions(project,status,id);
 """
+
+
+def ensure_suggestion_columns(db):
+    """Add columns that databases made before them lack."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(memory_suggestions)")}
+    if "conflicts" not in columns:
+        db.execute("ALTER TABLE memory_suggestions ADD COLUMN conflicts TEXT NOT NULL DEFAULT '[]'")
 
 
 def prompt_session():
@@ -62,6 +70,22 @@ def new_prompt_session():
 
 def same_fact(left, right):
     return " ".join(str(left or "").casefold().split()) == " ".join(str(right or "").casefold().split())
+
+
+def possible_conflicts(key, value, active, flagged=(), *, exclude=None):
+    """Saved facts a suggestion may contradict, for the user to see when they review it.
+
+    *flagged* holds keys the System One conflict check named. Without it, a saved fact under another key
+    with the same last part (user.name and profile.name) and a different value is still shown.
+    """
+    leaf = key.rsplit(".", 1)[-1]
+    found = []
+    for name, known in sorted(active.items()):
+        if name in (key, exclude) or same_fact(known, value):
+            continue
+        if name in flagged or name.rsplit(".", 1)[-1] == leaf:
+            found.append({"key": name, "value": known})
+    return found
 
 
 def clip_source(text):
@@ -154,15 +178,19 @@ class Memory:
             # same key or the extractor's explicit choice may name it.
             replaces_key = key if key in active else replaces if replaces in active else None
             replaces_value = active.get(replaces_key)
+            # Facts under other keys that this one may contradict are shown at review, not replaced.
+            conflicts = possible_conflicts(key, value, active, conflict.conflicting_keys, exclude=replaces_key)
+            result["possible_conflicts"] = conflicts
             same_key = next((row["id"] for row in pending if row["key"] == key), None)
-            fields = (value, quote, replaces_key, replaces_value, task_id, provenance)
+            fields = (value, quote, replaces_key, replaces_value, task_id, provenance, json.dumps(conflicts))
             if same_key is not None:
                 db.execute("""UPDATE memory_suggestions SET value=?,quote=?,replaces_key=?,replaces_value=?,task_id=?,
-                              provenance=?,created_at=CURRENT_TIMESTAMP WHERE id=?""", (*fields, same_key))
+                              provenance=?,conflicts=?,created_at=CURRENT_TIMESTAMP WHERE id=?""",
+                           (*fields, same_key))
                 return result | {"status": "updated", "id": same_key, "replaces_key": replaces_key,
                                  "replaces_value": replaces_value}
             row_id = db.execute("""INSERT INTO memory_suggestions(value,quote,replaces_key,replaces_value,task_id,
-                                   provenance,project,key) VALUES(?,?,?,?,?,?,?,?)""",
+                                   provenance,conflicts,project,key) VALUES(?,?,?,?,?,?,?,?,?)""",
                                 (*fields, project, key)).lastrowid
             db.execute("""UPDATE memory_suggestions SET status='expired',decided_at=CURRENT_TIMESTAMP
                           WHERE id IN (SELECT id FROM memory_suggestions WHERE project=? AND status='pending'
@@ -179,10 +207,13 @@ class Memory:
         """Suggestions waiting for review, newest first. Suggestions older than PENDING_DAYS expire."""
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             self._expire(db)
-            return [dict(row) for row in db.execute(
-                """SELECT id,key,value,quote,replaces_key,replaces_value,task_id,provenance,created_at
+            rows = [dict(row) for row in db.execute(
+                """SELECT id,key,value,quote,replaces_key,replaces_value,task_id,provenance,created_at,conflicts
                    FROM memory_suggestions WHERE project=? AND status='pending' ORDER BY created_at DESC,id DESC""",
                 (self.state.project,))]
+        for row in rows:
+            row["conflicts"] = json.loads(row["conflicts"] or "[]")
+        return rows
 
     def accept(self, suggestion_id, value=None):
         """Save a pending suggestion, edited if *value* is given. It enters prompts from the next session."""
@@ -255,6 +286,15 @@ class Memory:
                 current["history"] = entries
             result[key] = current
         return result
+
+    def prompt_facts(self, db, *, frozen=False):
+        """prompt_records for the system prompt: each fact's value only, or its conflict status.
+
+        A source carries a date and time and a revision is a row id. Neither helps the model answer, and
+        both cost prompt tokens on every turn.
+        """
+        return {key: {"value": record["value"]} if "value" in record else record
+                for key, record in self.prompt_records(db, frozen=frozen).items()}
 
     def prompt_records(self, db, *, frozen=False):
         """Active facts by key. *frozen* leaves out facts accepted in this prompt session."""

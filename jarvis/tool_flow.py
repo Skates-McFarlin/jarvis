@@ -97,6 +97,9 @@ class Attempt:
     id: str
 
 
+MAX_CLARIFICATION = 600
+
+
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -361,7 +364,8 @@ class ToolFlow:
         call_id = None
         if attempt.channel == "native":
             if not reply.tool_calls and reply.finish_reason in {"stop", "eos"}:
-                raise self.no_action(route, done)
+                # The native contract asks for a short clarification instead of a call: pass it on.
+                raise self.no_action(route, done, reply.text)
             call_id, name, raw = completed_native(reply)
         else:
             if not reply.usable:
@@ -375,10 +379,14 @@ class ToolFlow:
         return receipt, call_id, raw
 
     @staticmethod
-    def no_action(route, done):
-        """Explain a declined proposal. Name an earlier completed run of a requested tool, from Jarvis's records."""
+    def no_action(route, done, clarification=""):
+        """Explain a declined proposal. Name an earlier completed run of a requested tool, from Jarvis's records,
+        or else give the model's own clarification when it wrote one."""
         prior = next((item for item in done if item["tool"] in route.names), None)
         if prior is None:
+            question = " ".join(str(clarification or "").split())[:MAX_CLARIFICATION]
+            if question:
+                return ToolError("clarification", f"{question} No action ran.")
             return ToolError("clarification", "The model proposed no action. Specify one operation and target.")
         target = short_target(prior["target"])
         return ToolError("clarification", f"{prior['tool']} already completed in this chat"

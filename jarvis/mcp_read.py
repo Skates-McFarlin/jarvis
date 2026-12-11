@@ -13,10 +13,15 @@ from pydantic import ValidationError
 from .config import JarvisError
 from .tool_io import utf8_bytes
 from .tool_schema import McpRead, ToolError, strict_json
+from .win_job import KillOnCloseJob
 
 
 VERSION = "2025-11-25"
 MAX_FRAME = 65536
+# Starting a server, such as a Python one, can take longer than the read deadline. The deadline starts
+# once the server has answered initialize; until then this longer allowance applies.
+STARTUP_SECONDS = 15.0
+_STARTED = object()
 
 
 class McpResource:
@@ -44,19 +49,23 @@ class McpResource:
     def read(self, alias):
         if alias != self.alias:
             raise ToolError("permission_denied", "That MCP source alias is outside the configured scope.")
-        output = queue.Queue(maxsize=1)
+        output = queue.Queue()
+        # Processes the server starts join its job, so closing the job stops all of them.
+        job = KillOnCloseJob()
         try:
             process = subprocess.Popen(
                 self.command, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except OSError:
+            job.close()
             raise ToolError("mcp_unavailable", "The configured MCP process could not be started.") from None
+        job.assign(process)
 
         def exchange():
             with process.stdin, process.stdout:
                 try:
-                    result = self.exchange(process.stdin, process.stdout)
+                    result = self.exchange(process.stdin, process.stdout, started=lambda: output.put(_STARTED))
                 except ToolError as exc:
                     output.put(exc)
                 except (OSError, ValueError):
@@ -68,20 +77,26 @@ class McpResource:
         worker.start()
         try:
             try:
-                result = output.get(timeout=self.timeout)
+                result = output.get(timeout=max(self.timeout, STARTUP_SECONDS))
             except queue.Empty:
-                raise ToolError("timeout", "MCP resource read exceeded its deadline.") from None
+                raise ToolError("timeout", "The MCP server did not start before its deadline.") from None
+            if result is _STARTED:
+                try:
+                    result = output.get(timeout=self.timeout)
+                except queue.Empty:
+                    raise ToolError("timeout", "MCP resource read exceeded its deadline.") from None
             if isinstance(result, ToolError):
                 raise result
             return result
         finally:
-            # Stop only the child started for this request; no process is chosen by a proposal.
+            # Stop only the processes started for this request; no process is chosen by a proposal.
+            job.close()
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=2)
             worker.join(timeout=0.25)
 
-    def exchange(self, stdin, stdout):
+    def exchange(self, stdin, stdout, started=None):
         def send(method, params, request_id=None):
             message = {"jsonrpc": "2.0", "method": method, "params": params}
             if request_id is not None:
@@ -121,6 +136,8 @@ class McpResource:
         if (init.get("protocolVersion") != VERSION or not isinstance(capabilities, dict)
                 or not isinstance(capabilities.get("resources"), dict)):
             raise ToolError("mcp_protocol", "The MCP server must support the configured protocol and resources.")
+        if started is not None:
+            started()
         send("notifications/initialized", {})
         send("resources/read", {"uri": self.uri}, 2)
         contents = response(2).get("contents")

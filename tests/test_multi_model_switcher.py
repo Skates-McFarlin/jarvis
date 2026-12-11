@@ -572,6 +572,35 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertEqual(decision.status, "failed")
         self.assertIn("rollback_skipped", decision.lifecycle_steps)
         self.assertEqual([kind for kind, _ in lifecycle.events], ["unload"])
+        self.assertFalse(decision.model_loaded)
+
+    def test_failed_rollback_leaves_no_model_loaded_and_a_retry_reloads(self):
+        lifecycle = _RecordingLifecycle(fail_on_model_id=MODEL_ID_ORNITH_9B)
+        registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
+        switcher = self._switcher(registry, lifecycle)
+        load = lifecycle.load_model
+
+        def fail_both(profile, **kwargs):
+            if profile.id == DEFAULT_MODEL_ID and not getattr(lifecycle, "rollback_failed", False):
+                lifecycle.rollback_failed = True
+                raise RuntimeFailureError("vram_oom", "CUDA out of memory during rollback")
+            return load(profile, **kwargs)
+
+        lifecycle.load_model = fail_both
+        decision = switcher.request_switch(MODEL_ID_ORNITH_9B, reason="test")
+
+        self.assertEqual(decision.status, "failed")
+        self.assertIn("rollback_failed", decision.lifecycle_steps)
+        self.assertFalse(decision.model_loaded)
+        self.assertFalse(decision.to_dict()["model_loaded"])
+        self.assertFalse(switcher.model_loaded)
+        # Choosing the model the registry names loads it instead of answering "unchanged".
+        retry = switcher.request_switch(DEFAULT_MODEL_ID, reason="retry")
+        self.assertEqual(retry.status, "switched")
+        self.assertTrue(retry.model_loaded)
+        self.assertTrue(switcher.model_loaded)
+        self.assertEqual(lifecycle.events[-1], ("loaded", DEFAULT_MODEL_ID))
+        self.assertEqual(switcher.request_switch(DEFAULT_MODEL_ID, reason="again").status, "unchanged")
 
     def test_per_model_profile_persistence_across_restarts(self):
         registry1 = ModelRegistry(state=self.state, hardware=self.hw_8g)

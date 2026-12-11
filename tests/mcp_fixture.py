@@ -8,6 +8,12 @@ from pathlib import Path
 
 case, trace = sys.argv[1:]
 uri = "jarvis-fixture://manual/start"
+if case == "slow_start":
+    time.sleep(3)  # Longer than the read deadline, as a slow-starting server can be.
+if case == "child":
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path(trace + ".pid").write_text(str(child.pid), encoding="utf-8")
 for line in sys.stdin:
     request = json.loads(line)
     method = request["method"]

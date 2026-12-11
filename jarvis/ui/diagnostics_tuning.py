@@ -961,6 +961,8 @@ class DiagnosticsTuningView(QFrame):
             )
         elif decision.status in {"refused", "rolled_back", "failed"}:
             msg = decision.error.user_message if decision.error else f"Failed to reload {profile.name}; rolled back."
+            if not getattr(decision, "model_loaded", True) and "No model is loaded" not in msg:
+                msg += " No model is loaded."
             self._show_banner(msg, tone="danger")
         elif decision.status in {"switched", "reloaded"}:
             self._show_banner(f"Applied tuning and reloaded {profile.name}.", tone="success")

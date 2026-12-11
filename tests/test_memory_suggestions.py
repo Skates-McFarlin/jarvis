@@ -122,6 +122,36 @@ class MemorySuggestionStoreTest(unittest.TestCase):
             db.execute("UPDATE memory_suggestions SET created_at=datetime('now','-15 days') WHERE key='note.item_5'")
         self.assertNotIn("note.item_5", {row["key"] for row in self.memory.pending()})
 
+    def test_possible_contradiction_under_another_key_is_shown_for_review(self):
+        self.memory.edit("user.name", "Robin", "user edit")
+        self.memory.edit("preference.tone", "Prefers a formal tone.", "user edit")
+        staged = self.memory.propose_fact("profile.name", "Robin Vale", "chat 1")
+        self.assertEqual(staged["status"], "pending")
+        self.assertEqual(staged["possible_conflicts"], [{"key": "user.name", "value": "Robin"}])
+        self.assertEqual(self.memory.pending()[0]["conflicts"], [{"key": "user.name", "value": "Robin"}])
+        # A key the System One check names is shown too; a replaced key is shown as replaced instead.
+        flagged = SimpleNamespace(as_dict=lambda: {}, conflicting_keys=("preference.tone",))
+        self.memory.check_conflicts = lambda *args, **kwargs: flagged
+        style = self.memory.propose_fact("preference.style", "Prefers casual replies.", "chat 2")
+        self.assertEqual(style["possible_conflicts"], [{"key": "preference.tone", "value": "Prefers a formal tone."}])
+        replaced = self.memory.propose_fact("preference.voice", "Prefers casual replies, always.", "chat 3",
+                                            replaces="preference.tone")
+        self.assertEqual(replaced["possible_conflicts"], [])
+
+    def test_suggestion_table_from_before_conflicts_gains_the_column(self):
+        path = Path(self.temp.name) / "old.db"
+        State(path, "demo")
+        with State(path, "demo").transaction("BEGIN IMMEDIATE") as db:
+            db.execute("ALTER TABLE memory_suggestions DROP COLUMN conflicts")
+        memory = Memory(State(path, "demo"))
+        memory.propose_fact("project.name", "Quillmoor", "chat 1")
+        self.assertEqual(memory.pending()[0]["conflicts"], [])
+
+    def test_prompt_facts_leave_out_source_and_revision(self):
+        self.memory.edit("project.name", "Quillmoor", "chat 4, 2026-12-11 09:30")
+        with self.state.transaction("BEGIN") as db:
+            self.assertEqual(self.memory.prompt_facts(db), {"project.name": {"value": "Quillmoor"}})
+
     def test_suggestions_are_kept_per_project(self):
         self.memory.propose_fact("project.name", "Quillmoor", "chat 1")
         self.assertEqual(Memory(State(self.state.path, "other")).pending(), [])

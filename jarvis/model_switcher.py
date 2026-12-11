@@ -32,6 +32,7 @@ from .model_registry import (
     estimate_memory_fit,
     resolve_model_paths,
 )
+from .win_job import KillOnCloseJob
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -41,93 +42,8 @@ class MemoryFitExceeded(JarvisError):
     """The load was not started because its estimated memory use exceeds what is free."""
 
 
-class _KillOnCloseJob:
-    """A Windows Job Object that kills its processes when its last handle closes.
-
-    Jarvis keeps the handle open for its whole run, so Windows closes it when Jarvis exits,
-    crashes or is killed, and the llama-server inside goes with it. Elsewhere it does nothing.
-    """
-
-    _KILL_ON_JOB_CLOSE = 0x2000
-    _EXTENDED_LIMIT_INFORMATION = 9
-
-    def __init__(self) -> None:
-        self._handle: int | None = None
-        self._kernel32: Any = None
-        if sys.platform != "win32":
-            return
-        try:
-            self._create()
-        except (OSError, AttributeError):
-            self._handle = None
-
-    def _create(self) -> None:
-        import ctypes
-        from ctypes import wintypes
-
-        class _Basic(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _IoCounters(ctypes.Structure):
-            _fields_ = [(name, ctypes.c_uint64) for name in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-            )]
-
-        class _Extended(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _Basic),
-                ("IoInfo", _IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.SetInformationJobObject.argtypes = [
-            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-        ]
-        kernel32.SetInformationJobObject.restype = wintypes.BOOL
-        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        handle = kernel32.CreateJobObjectW(None, None)
-        if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        info = _Extended()
-        info.BasicLimitInformation.LimitFlags = self._KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(
-            handle, self._EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            error = ctypes.WinError(ctypes.get_last_error())
-            kernel32.CloseHandle(handle)
-            raise error
-        self._kernel32 = kernel32
-        self._handle = handle
-
-    def assign(self, proc: subprocess.Popen) -> bool:
-        """Put proc in the job. Returns False when there is no job or Windows refuses."""
-        if self._handle is None or self._kernel32 is None:
-            return False
-        process_handle = getattr(proc, "_handle", None)
-        if process_handle is None:
-            return False
-        return bool(self._kernel32.AssignProcessToJobObject(self._handle, int(process_handle)))
+# Kept under its old name for callers and tests that import it from here.
+_KillOnCloseJob = KillOnCloseJob
 
 
 class BackendLifecycleAdapter(Protocol):
@@ -383,6 +299,8 @@ class SwitchDecision:
     capabilities: ModelCapabilities | None = None
     error: StructuredError | None = None
     timestamp_utc: str = ""
+    # False when the switch ended with no model server running: the load and its rollback both failed.
+    model_loaded: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -397,6 +315,7 @@ class SwitchDecision:
             "capabilities": self.capabilities.to_dict() if self.capabilities else None,
             "error": self.error.as_dict() if self.error else None,
             "timestamp_utc": self.timestamp_utc,
+            "model_loaded": self.model_loaded,
         }
 
 
@@ -454,6 +373,9 @@ class ModelSwitcher:
         self._pending: _PendingSwitch | None = None
         self._history: list[SwitchDecision] = []
         self._last_budget_plan: ContextBudgetPlan | None = None
+        # Set when a load and its rollback both failed. The registry still names the rollback model,
+        # which startup should load, but no server runs it, so asking for it must load it again.
+        self._model_unloaded = False
 
         # Register post-turn callback on ResourceGovernor if supported.
         if self._governor is not None and hasattr(self._governor, "add_turn_idle_listener"):
@@ -475,6 +397,11 @@ class ModelSwitcher:
 
     # These two read without the lock: a switch holds it for the whole model load, and the window
     # reads them while it runs. Reading one attribute is atomic, so the snapshot is safe.
+    @property
+    def model_loaded(self) -> bool:
+        """False after a failed load whose rollback also failed: no model server is running."""
+        return not self._model_unloaded
+
     @property
     def pending_model_id(self) -> str | None:
         pending = self._pending
@@ -569,7 +496,7 @@ class ModelSwitcher:
             target = self.registry.require(target_model_id)
             current = self.registry.active_profile
 
-            if not force_reload and target.id == current.id:
+            if not force_reload and target.id == current.id and not self._model_unloaded:
                 self._pending = None
                 return SwitchDecision(
                     status="unchanged",
@@ -762,7 +689,10 @@ class ModelSwitcher:
                     rb_err = self._classify_switch_error(rollback_exc, rollback_profile)
                     self._emit_error(rb_err, rollback_profile.id)
 
+            # The registry names the rollback model either way, since that is the model to load next.
+            # When its load failed, no server runs it: the decision says so and a request for it reloads.
             self.registry.set_active_model(rollback_profile.id, mark_known_good=False)
+            self._model_unloaded = not rollback_ok
             budget = self._sync_services_locked(
                 rollback_profile, server_context=self._read_loaded_context() if rollback_ok else None
             )
@@ -778,6 +708,7 @@ class ModelSwitcher:
                 capabilities=rollback_profile.effective_capabilities(),
                 error=structured,
                 timestamp_utc=self._now_utc(),
+                model_loaded=rollback_ok,
             )
             self._history.append(decision)
             if self._on_model_switched is not None:
@@ -789,6 +720,7 @@ class ModelSwitcher:
 
         # Load succeeded: persist active + last known good and synchronize services.
         self.registry.set_active_model(target_profile.id, mark_known_good=True)
+        self._model_unloaded = False
         budget = self._sync_services_locked(target_profile, server_context=self._read_loaded_context())
         status = "reloaded" if (force_reload and target_profile.id == previous_profile.id) else "switched"
         decision = SwitchDecision(
@@ -922,7 +854,8 @@ class ModelSwitcher:
             self.registry.upsert_profile(previous_profile_backup)
         structured = StructuredError(
             code="memory_fit_exceeded",
-            user_message=f"{fit.over_limit_message(target_profile.name)} Kept the current model.",
+            user_message=fit.over_limit_message(target_profile.name)
+            + (" No model is loaded." if self._model_unloaded else " Kept the current model."),
             detail=fit.summary_text(),
             recoverable=True,
             category="resource",
@@ -939,6 +872,7 @@ class ModelSwitcher:
             capabilities=previous_profile.effective_capabilities(),
             error=structured,
             timestamp_utc=self._now_utc(),
+            model_loaded=not self._model_unloaded,
         )
         self._history.append(decision)
         return decision
