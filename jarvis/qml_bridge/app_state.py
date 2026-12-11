@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
@@ -80,9 +81,12 @@ class AppState(QObject):
     bannerChanged = Signal()
     micaEnabledChanged = Signal()
     panelWidthsChanged = Signal()
+    modelSwitchingChanged = Signal()
 
     # Internal thread-safe bridge for background model downloads
     _downloadStateUpdated = Signal(object)
+    # Carries (report, result, error) from the model switch worker back to the GUI thread
+    _modelSwitchFinished = Signal(object)
 
     def __init__(self, context: ShellContext | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -109,6 +113,7 @@ class AppState(QObject):
         # Model & Hardware telemetry
         self._active_model_id: str = ""
         self._pending_model_id: str = ""
+        self._model_switch_run_id: str = ""
         self._available_models: list[dict[str, Any]] = []
         self._active_model_tuning: dict[str, Any] = {}
         self._model_name: str = ""
@@ -144,6 +149,7 @@ class AppState(QObject):
         self._banner_timer.timeout.connect(self.clearBanner)
 
         self._downloadStateUpdated.connect(self._on_download_state_updated)
+        self._modelSwitchFinished.connect(self._on_model_switch_finished)
 
         if context is not None:
             self._wire_context(context)
@@ -332,17 +338,78 @@ class AppState(QObject):
         if self._context is None:
             return
         switcher = getattr(self._context, "model_switcher", None)
-        if switcher is None or switcher.is_turn_active or not switcher.pending_model_id:
+        if (
+            switcher is None
+            or self._model_switch_run_id
+            or switcher.is_turn_active
+            or not switcher.pending_model_id
+        ):
             return
+
+        def report(decision: Any, error: Exception | None) -> None:
+            if error is not None:
+                self.showBanner(f"Model switch failed: {error}", "danger")
+            elif decision is not None and decision.status in ("switched", "reloaded"):
+                self.showBanner(f"Switched model to {self._model_display_name(decision.active_model_id)}", "info")
+
+        self._start_model_switch(switcher.apply_pending_if_idle, report, quiet_if_busy=True)
+
+    def _model_display_name(self, model_id: str) -> str:
+        reg = getattr(self._context, "model_registry", None) if self._context is not None else None
+        prof = reg.get(model_id) if reg is not None else None
+        return prof.name if prof is not None else model_id
+
+    def _start_model_switch(
+        self,
+        call: Callable[[], Any],
+        report: Callable[[Any, Exception | None], None],
+        *,
+        quiet_if_busy: bool = False,
+    ) -> bool:
+        """Run a model switch on a runtime worker so the window stays responsive while the model loads.
+
+        The worker hands its result back through _modelSwitchFinished, which Qt queues to the GUI thread,
+        where report() shows the outcome.
+        """
+        if self._context is None:
+            return False
+        if self._model_switch_run_id:
+            if not quiet_if_busy:
+                self.showBanner("Wait for the current model to finish loading.", "warning")
+            return False
+
+        def work(_handle: Any, _emitter: Any, _permissions: Any) -> None:
+            try:
+                result, error = call(), None
+            except Exception as exc:
+                result, error = None, exc
+            self._modelSwitchFinished.emit((report, result, error))
+
         try:
-            decision = switcher.apply_pending_if_idle()
-            if decision is not None and decision.status in ("switched", "reloaded"):
-                reg = getattr(self._context, "model_registry", None)
-                prof = reg.get(decision.active_model_id) if reg is not None else None
-                name = prof.name if prof is not None else decision.active_model_id
-                self.showBanner(f"Switched model to {name}", "info")
+            handle = self._context.adapter.submit_custom(work, kind="model_switch")
         except Exception as exc:
-            self.showBanner(f"Model switch failed: {exc}", "danger")
+            self.showBanner(f"Could not switch model: {exc}", "danger")
+            return False
+        # The worker's signal is queued, so it cannot be handled before this line runs.
+        self._model_switch_run_id = str(handle.run_id)
+        self.modelSwitchingChanged.emit()
+        if not self._is_streaming:
+            self._set_runtime_status("running", "Loading model…", "")
+        return True
+
+    @Slot(object)
+    def _on_model_switch_finished(self, payload: Any) -> None:
+        report, result, error = payload
+        self._model_switch_run_id = ""
+        self.modelSwitchingChanged.emit()
+        if not self._is_streaming:
+            self._set_runtime_status("ready", "Ready", "")
+        try:
+            report(result, error)
+        finally:
+            self._refresh_hardware_telemetry()
+            # A switch asked for during this one, or during a turn that has since ended, runs now.
+            self._drain_pending_model_switch()
 
     # -- Runtime adapter event handlers ------------------------------------
 
@@ -502,6 +569,10 @@ class AppState(QObject):
     @Property(bool, notify=runtimeStatusChanged)
     def isStreaming(self) -> bool:
         return self._is_streaming
+
+    @Property(bool, notify=modelSwitchingChanged)
+    def modelSwitching(self) -> bool:
+        return bool(self._model_switch_run_id)
 
     @Property(str, notify=telemetryChanged)
     def activeModelId(self) -> str:
@@ -855,27 +926,26 @@ class AppState(QObject):
                 self.showBanner(f"{prof.name} is not downloaded locally yet.", "warning")
                 return
         if switcher is not None:
-            try:
-                decision = switcher.request_switch(cleaned, reason="qml_ui")
-            except Exception as exc:
-                self.showBanner(f"Could not switch model: {exc}", "danger")
-                return
-            target_prof = registry.get(decision.target_model_id) if registry is not None else None
-            active_prof = registry.get(decision.active_model_id) if registry is not None else None
-            target_name = target_prof.name if target_prof is not None else decision.target_model_id
-            active_name = active_prof.name if active_prof is not None else decision.active_model_id
-            if decision.status in ("switched", "reloaded"):
-                self.showBanner(f"Switched model to {active_name}", "info")
-            elif decision.status == "queued":
-                self.showBanner(f"Queued switch to {target_name} after current turn", "warning")
-            elif decision.status in ("rolled_back", "failed"):
-                err_msg = (
-                    decision.error.user_message
-                    if decision.error is not None and getattr(decision.error, "user_message", "")
-                    else f"Failed to load {target_name}; kept {active_name}"
-                )
-                self.showBanner(err_msg, "danger")
-            self._refresh_hardware_telemetry()
+            def report(decision: Any, error: Exception | None) -> None:
+                if error is not None:
+                    self.showBanner(f"Could not switch model: {error}", "danger")
+                    return
+                target_name = self._model_display_name(decision.target_model_id)
+                active_name = self._model_display_name(decision.active_model_id)
+                if decision.status in ("switched", "reloaded"):
+                    self.showBanner(f"Switched model to {active_name}", "info")
+                elif decision.status == "queued":
+                    self.showBanner(f"Queued switch to {target_name} after current turn", "warning")
+                elif decision.status in ("rolled_back", "failed"):
+                    err_msg = (
+                        decision.error.user_message
+                        if decision.error is not None and getattr(decision.error, "user_message", "")
+                        else f"Failed to load {target_name}; kept {active_name}"
+                    )
+                    self.showBanner(err_msg, "danger")
+
+            if self._start_model_switch(lambda: switcher.request_switch(cleaned, reason="qml_ui"), report):
+                self.showBanner(f"Loading {self._model_display_name(cleaned)}…", "info")
             return
         if registry is not None:
             try:
@@ -927,22 +997,34 @@ class AppState(QObject):
             prof = registry.require(model_id)
             new_tuning = self._tuning_from_map(prof.tuning, dict(tuning_map))
             if switcher is not None:
-                decision = switcher.apply_tuning_and_reload(
-                    model_id,
-                    new_tuning,
-                    reason="qml_tuning_apply",
+                hw = getattr(registry, "hardware", None)
+                new_tuning.validate(
+                    max_context_limit=prof.max_context_limit,
+                    max_moe_layers=max(prof.moe_layers, prof.total_layers),
+                    max_cpu_threads=max(1, int(hw.cpu_count)) if hw is not None else None,
                 )
-                if decision.status in ("switched", "reloaded"):
-                    self.showBanner(f"Applied tuning & reloaded {prof.name}", "info")
-                elif decision.status == "queued":
-                    self.showBanner(f"Saved tuning; reload of {prof.name} queued after current turn", "warning")
-                else:
-                    err_msg = (
-                        decision.error.user_message
-                        if decision.error is not None and getattr(decision.error, "user_message", "")
-                        else f"Failed to reload {prof.name} with new tuning; rolled back"
-                    )
-                    self.showBanner(err_msg, "danger")
+
+                def report(decision: Any, error: Exception | None) -> None:
+                    if error is not None:
+                        self.showBanner(f"Invalid tuning: {error}", "danger")
+                    elif decision.status in ("switched", "reloaded"):
+                        self.showBanner(f"Applied tuning & reloaded {prof.name}", "info")
+                    elif decision.status == "queued":
+                        self.showBanner(f"Saved tuning; reload of {prof.name} queued after current turn", "warning")
+                    else:
+                        err_msg = (
+                            decision.error.user_message
+                            if decision.error is not None and getattr(decision.error, "user_message", "")
+                            else f"Failed to reload {prof.name} with new tuning; rolled back"
+                        )
+                        self.showBanner(err_msg, "danger")
+
+                if self._start_model_switch(
+                    lambda: switcher.apply_tuning_and_reload(model_id, new_tuning, reason="qml_tuning_apply"),
+                    report,
+                ):
+                    self.showBanner(f"Reloading {prof.name} with new tuning…", "info")
+                return
             else:
                 registry.update_tuning(model_id, new_tuning)
                 self.showBanner(f"Saved tuning for {prof.name}", "info")
@@ -990,21 +1072,30 @@ class AppState(QObject):
         switcher = getattr(self._context, "model_switcher", None)
         if registry is None:
             return
+        if self._model_switch_run_id:
+            # Defaults written now would be overwritten or half-applied by the load in progress.
+            self.showBanner("Wait for the current model to finish loading.", "warning")
+            return
         try:
             target_id = model_id.strip() or self._active_model_id or registry.active_model_id
             reset_prof = registry.reset_profile_to_defaults(target_id)
             if switcher is not None and target_id == registry.active_model_id:
-                decision = switcher.request_switch(
-                    target_id,
-                    force_reload=True,
-                    reason="qml_tuning_reset",
-                )
-                if decision.status in ("switched", "reloaded"):
-                    self.showBanner(f"Restored defaults & reloaded {reset_prof.name}", "info")
-                elif decision.status == "queued":
-                    self.showBanner(f"Restored defaults; reload queued after current turn", "warning")
-                else:
-                    self.showBanner(f"Restored defaults for {reset_prof.name}", "warning")
+                def report(decision: Any, error: Exception | None) -> None:
+                    if error is not None:
+                        self.showBanner(f"Could not reset defaults: {error}", "danger")
+                    elif decision.status in ("switched", "reloaded"):
+                        self.showBanner(f"Restored defaults & reloaded {reset_prof.name}", "info")
+                    elif decision.status == "queued":
+                        self.showBanner("Restored defaults; reload queued after current turn", "warning")
+                    else:
+                        self.showBanner(f"Restored defaults for {reset_prof.name}", "warning")
+
+                if self._start_model_switch(
+                    lambda: switcher.request_switch(target_id, force_reload=True, reason="qml_tuning_reset"),
+                    report,
+                ):
+                    self.showBanner(f"Restored defaults; reloading {reset_prof.name}…", "info")
+                return
             else:
                 self.showBanner(f"Restored defaults for {reset_prof.name}", "info")
         except Exception as exc:

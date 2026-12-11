@@ -186,6 +186,10 @@ class ComposerVM(QObject):
         prompt = self._text.strip()
         if not prompt and not self._attachments:
             return
+        if self._app_state is not None and getattr(self._app_state, "modelSwitching", False):
+            # The model server is down while it loads; keep the draft so the user can send it after.
+            self._app_state.showBanner("Wait for the model to finish loading, then send.", "warning")
+            return
         if self._attachments:
             attached_names = ", ".join(a["name"] for a in self._attachments)
             prompt = f"{prompt}\n\n[Attached: {attached_names}]".strip()

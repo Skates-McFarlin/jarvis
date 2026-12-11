@@ -457,7 +457,7 @@ class ChatVM(QObject):
             return False
         # Run handles carry no task, and a finishing turn writes to its conversation.
         voice_busy = getattr(self._context.voice, "active", None) is not None
-        if voice_busy or any(run.kind != "knowledge_sync" for run in self._context.adapter.active_runs()):
+        if voice_busy or any(run.kind not in ("knowledge_sync", "model_switch") for run in self._context.adapter.active_runs()):
             self._show_banner("Wait for the current reply to finish, or stop it, before deleting a chat.", "warning")
             return False
         try:

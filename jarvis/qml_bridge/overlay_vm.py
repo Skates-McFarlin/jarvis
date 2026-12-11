@@ -310,8 +310,17 @@ class OverlayVM(QObject):
             self._voice_hud_visible = val
             self.voiceHudVisibleChanged.emit()
 
+    def _refuse_while_model_loads(self) -> bool:
+        """The model server is down while a model loads, so a turn started now would only fail."""
+        if self._app_state is None or not getattr(self._app_state, "modelSwitching", False):
+            return False
+        self._app_state.showBanner("Wait for the model to finish loading, then try again.", "warning")
+        return True
+
     @Slot()
     def triggerVoiceHud(self) -> None:
+        if self._refuse_while_model_loads():
+            return
         self._voice_level = 0.0
         self._voice_state = "listening"
         self._voice_transcript = ""
@@ -338,6 +347,8 @@ class OverlayVM(QObject):
 
     @Slot()
     def triggerScreenCapture(self) -> None:
+        if self._refuse_while_model_loads():
+            return
         self._voice_state = "capturing"
         self._voice_level = 0.0
         self._voice_transcript = ""

@@ -70,6 +70,17 @@ def qml_session(qapp: QApplication, tmp_path: Path):
     qapp.processEvents()
 
 
+def _process_until(qapp: QApplication, predicate, timeout_s: float = 5.0) -> bool:
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(predicate())
+
+
 def test_qml_engine_loads_zero_warnings(qml_session) -> None:
     assert qml_session.root_window is not None
     assert qml_session.warnings == []
@@ -386,7 +397,7 @@ def test_model_switching_updates_app_state_diagnostics_and_palette(qml_session, 
     target = next(m for m in models if m["id"] != initial_id)
 
     app_state.selectModel(target["id"])
-    qapp.processEvents()
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
 
     assert app_state.activeModelId == target["id"]
     assert app_state.modelName == target["name"]
@@ -400,7 +411,7 @@ def test_model_switching_updates_app_state_diagnostics_and_palette(qml_session, 
     ov.setPaletteQuery(initial_id)
     assert ov.paletteModel.rowCount() >= 1
     ov.executePaletteIndex(0)
-    qapp.processEvents()
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
     assert app_state.activeModelId == initial_id
     assert qml_session.warnings == []
 
@@ -410,7 +421,7 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
 
     # Switch to a MoE model and verify tuning metadata is exposed to QML
     app_state.selectModel("gemma-4-26b-a4b")
-    qapp.processEvents()
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
 
     tuning = app_state.activeModelTuning
     assert tuning["modelId"] == "gemma-4-26b-a4b"
@@ -451,7 +462,7 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
             "flashAttn": "on",
         }
     )
-    qapp.processEvents()
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
 
     updated = app_state.activeModelTuning
     assert updated["contextLength"] == 16384
@@ -462,10 +473,71 @@ def test_qml_model_tuning_and_moe_split(qml_session, qapp: QApplication) -> None
 
     # Reset restores hardware-tuned defaults (>= 8192 context)
     app_state.resetModelTuning("gemma-4-26b-a4b")
-    qapp.processEvents()
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
     restored = app_state.activeModelTuning
     assert restored["contextLength"] >= 8192
     assert qml_session.warnings == []
+
+
+def test_model_switch_loads_off_the_gui_thread(qml_session, qapp: QApplication) -> None:
+    """A model load can take two minutes. The window must keep painting and answering while it runs."""
+    import threading
+
+    from jarvis.model_switcher import NoOpBackendLifecycle
+
+    class SlowLifecycle(NoOpBackendLifecycle):
+        def __init__(self) -> None:
+            self.loading = threading.Event()
+            self.release = threading.Event()
+            self.load_thread = ""
+
+        def load_model(self, profile, *, hardware, vision_active=False) -> None:
+            self.load_thread = threading.current_thread().name
+            self.loading.set()
+            assert self.release.wait(10)
+
+    app_state = qml_session.app_state
+    composer = qml_session.composer_vm
+    switcher = qml_session.context.model_switcher
+    lifecycle = SlowLifecycle()
+    switcher._lifecycle = lifecycle
+    target = next(m for m in app_state.availableModels if m["id"] != app_state.activeModelId)
+
+    started = time.perf_counter()
+    app_state.selectModel(target["id"])
+    assert time.perf_counter() - started < 1.0
+    assert lifecycle.loading.wait(5)
+    try:
+        assert app_state.modelSwitching
+        assert lifecycle.load_thread != threading.main_thread().name
+        # The window can still read switcher state while the load holds the switcher's lock.
+        app_state.refreshTelemetry()
+        # A second switch and a message are both refused until the load ends; the draft is kept.
+        app_state.selectModel(app_state.activeModelId)
+        assert "finish loading" in app_state.bannerText
+        composer.setText("hello")
+        composer.send()
+        assert composer.text == "hello"
+        assert "finish loading" in app_state.bannerText
+        # Voice and screen review would also hit the stopped server, so neither starts a run.
+        overlay = qml_session.overlay_vm
+        adapter = qml_session.context.adapter
+        app_state.clearBanner()
+        overlay.triggerVoiceHud()
+        assert "finish loading" in app_state.bannerText
+        app_state.clearBanner()
+        overlay.triggerScreenCapture()
+        assert "finish loading" in app_state.bannerText
+        assert not overlay.voiceHudVisible
+        assert [run.kind for run in adapter.active_runs()] == ["model_switch"]
+    finally:
+        lifecycle.release.set()
+
+    assert _process_until(qapp, lambda: not app_state.modelSwitching)
+    assert app_state.activeModelId == target["id"]
+    assert app_state.bannerText == f"Switched model to {target['name']}"
+    assert app_state.runtimeStatus == "ready"
+    composer.setText("")
 
 
 def test_knowledge_top_level_folder_tree_and_skip_empty_sync(

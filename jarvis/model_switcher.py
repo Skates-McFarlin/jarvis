@@ -315,16 +315,17 @@ class ModelSwitcher:
     def active_model_id(self) -> str:
         return self.registry.active_model_id
 
+    # These two read without the lock: a switch holds it for the whole model load, and the window
+    # reads them while it runs. Reading one attribute is atomic, so the snapshot is safe.
     @property
     def pending_model_id(self) -> str | None:
-        with self._lock:
-            return self._pending.target_model_id if self._pending is not None else None
+        pending = self._pending
+        return pending.target_model_id if pending is not None else None
 
     @property
     def is_turn_active(self) -> bool:
-        with self._lock:
-            if self._active_turns:
-                return True
+        if self._active_turns:
+            return True
         if self._governor is not None and getattr(self._governor, "is_turn_active", False):
             return True
         return False
