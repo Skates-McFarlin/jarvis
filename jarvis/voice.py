@@ -1,5 +1,6 @@
 """Bounded, cancellable push-to-talk pipeline shared by the tray and timing harness."""
 
+import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -26,6 +27,9 @@ TERMINAL = {"Ready", "Canceled", "Error", "Unavailable"}
 VOICE_STATES = ("Ready", "Listening", "Processing", "Speaking", "Interrupted", "Unavailable")
 _POLL_INTERVAL = 0.005
 WAKE_DETECTED = "wake_detected"  # Reason on the state event sent as soon as "Hey Jarvis" is heard.
+# Turns the open microphone started. What it hears may not be the user, so they search nothing and run no tools.
+HANDS_FREE = {"wake", "barge_in"}
+OWN_WORDS = 4  # A spoken answer repeated back for this many words is an echo of it.
 
 
 def map_voice_phase(phase: str, *, available: bool = True, suspended: bool = False) -> str:
@@ -65,6 +69,13 @@ spoken = sanitize_for_speech
 Clauses = SentenceStreamChunker
 
 
+def repeats(text, spoken):
+    """True when *text* is a run of words from the answer being spoken."""
+    words = [re.findall(r"[^\W_]+", value.casefold()) for value in (text, spoken)]
+    heard, said = (f" {' '.join(value)} " for value in words)
+    return bool(words[0]) and heard in said
+
+
 @dataclass
 class VoiceTurn:
     task_id: int
@@ -83,6 +94,7 @@ class VoiceTurn:
     detail: str = ""
     phase: str = "Opening microphone"
     online: bool | None = None
+    over: str = ""  # The answer this turn interrupted.
     context: Callable[[], tuple] | None = None  # Supplies text captured for this turn, once it is transcribed.
 
     def mark(self, name, instant=None):
@@ -98,10 +110,13 @@ class VoiceTurn:
 
 
 class Voice:
-    def __init__(self, turns, microphone, recognizer, synthesizer, output, *, wake=None, governor=None):
+    def __init__(self, turns, microphone, recognizer, synthesizer, output, *, wake=None, governor=None,
+                 barge_in=None, commands=None):
         self.turns = turns
         self.microphone, self.recognizer, self.synthesizer, self.output = microphone, recognizer, synthesizer, output
         self.governor = governor
+        self.barge_in = barge_in  # Hears the user over playback. None leaves the microphone closed then.
+        self.commands = commands  # Answers simple requests without the model.
         self.lock = Lock()
         self.closed = Event()
         self.capture_requested = Event()
@@ -205,9 +220,14 @@ class Voice:
                 suspended = False
                 self.capture_requested.set()
         self._emit_state(turn, reason="start")
-        if suspended:
-            return turn
+        if not suspended:
+            self._prepare()
         return turn
+
+    def _prepare(self):
+        """Use the time the user spends talking to load what the request needs."""
+        if self.commands is not None:
+            self.commands.prepare()
 
     def release(self, turn):
         if turn is not None:
@@ -235,11 +255,14 @@ class Voice:
                 except Empty:
                     break
 
-    def stop(self, *, background=False, reason: str = "interrupt"):
+    def stop(self, *, background=False, reason: str = "interrupt", only=None):
+        """Stop the active turn. With *only*, do nothing if another turn has replaced that one."""
         self._replay_cancel.set()
         with self.lock:
             turn = self.active
             if turn is None or turn.phase in TERMINAL or turn.cancel.is_set():
+                return None
+            if only is not None and turn is not only:
                 return None
             turn.mark("interrupt")
             turn.cancel.set()
@@ -357,6 +380,8 @@ class Voice:
         """Switch microphone input device live without recreating Voice or Runtime."""
         if hasattr(self.microphone, "device"):
             self.microphone.device = device
+        if self.barge_in is not None:
+            self.barge_in.forget()
         with self.lock:
             recording = self.active is not None and self.active.phase in {"Opening microphone", "Recording"}
         if recording:
@@ -376,6 +401,8 @@ class Voice:
         """Switch audio output device live without recreating Voice or Runtime."""
         if hasattr(self.output, "device"):
             self.output.device = device
+        if self.barge_in is not None:
+            self.barge_in.forget()
         ok, detail = True, "Output device updated."
         checker = getattr(self.output, "check_available", None)
         if callable(checker):
@@ -523,6 +550,8 @@ class Voice:
                 elif turn.cancel.is_set() and "queued" not in turn.marks:
                     turn.finished.set()
                     turn.mark("finished")
+            if self.barge_in is not None and turn is not None and self._interruptible(turn):
+                self._listen_over(turn)
             if task_id is not None and self._wake_ready(task_id):
                 self._listen(task_id)
 
@@ -556,6 +585,76 @@ class Voice:
             self._update(turn, phase="Ready", detail="Hold the talk control while speaking.")
         except Exception as exc:
             self._error(turn, exc)
+        turn.mark("finished")
+        turn.finished.set()
+
+    def _interruptible(self, turn):
+        with self.lock:
+            return (self.active is turn and turn.phase == "Speaking" and not turn.cancel.is_set() and not self.muted
+                    and "barge_in_failed" not in turn.marks and not self.closed.is_set())
+
+    def _listen_over(self, turn):
+        """Listen while an answer plays. When the user talks over it, stop it and record what they say."""
+        from .barge_in import INTERRUPT, PAUSE, RESUME
+        from .wake import Endpoint
+
+        detector, follow = self.barge_in, None
+        try:
+            detector.reset()
+            with self._microphone() as mic:
+                while follow is None:
+                    if not self._interruptible(turn):
+                        return
+                    action = detector.feed(mic.read(), self.output.level())
+                    if action == PAUSE:
+                        self.output.pause()
+                    elif action == RESUME:
+                        self.output.resume()
+                    elif action == INTERRUPT and (follow := self._interrupt(turn)) is None:
+                        return
+                endpoint = Endpoint(detector.probability, detector.lead())
+                self._record(follow, mic, endpoint)
+            self._submit_recording(follow, endpoint, "I didn’t catch any speech.")
+        except Exception as exc:
+            if follow is None:
+                turn.mark("barge_in_failed")  # The answer carries on without it.
+                detail = str(exc) if isinstance(exc, JarvisError) else type(exc).__name__
+                self._update(turn, detail=f"Jarvis cannot be interrupted by voice. {detail}")
+            else:
+                self._error(follow, exc)
+                follow.mark("finished")
+                follow.finished.set()
+        finally:
+            self.output.resume()
+
+    def _interrupt(self, turn):
+        """Stop *turn* and make a new one for what the user is saying. None when something else took over."""
+        if self.stop(reason="barge_in", only=turn) is None:
+            return None
+        source = "wake" if turn.source == "wake" else "barge_in"
+        follow = VoiceTurn(turn.task_id, offline=True, source=source, phase="Recording", over=turn.text)
+        follow.mark("start")
+        follow.mark("mic_open")
+        with self.lock:
+            if self.active is not turn or self.suspended or self.closed.is_set():
+                return None
+            self.active = follow
+        # A request that came from "Hey Jarvis" stays in the quick overlay.
+        self._emit_state(follow, reason=WAKE_DETECTED if source == "wake" else "barge_in_listening")
+        self._prepare()
+        return follow
+
+    def _record(self, turn, mic, endpoint):
+        while not turn.cancel.is_set() and not endpoint.feed(mic.read()):
+            continue
+        turn.mark("endpoint", time.perf_counter() - endpoint.delay)
+
+    def _submit_recording(self, turn, endpoint, empty):
+        frames = endpoint.audio()
+        if frames and not turn.cancel.is_set():
+            self._queue_turn(turn, frames)
+            return
+        self._update(turn, phase="Ready", detail=empty)
         turn.mark("finished")
         turn.finished.set()
 
@@ -594,15 +693,11 @@ class Voice:
                     self.active = turn
                     self.wake_status = "Wake word on"
                 self._emit_state(turn, reason=WAKE_DETECTED)
+                self._prepare()
                 endpoint = Endpoint(self.wake.probability)
-                while not turn.cancel.is_set() and not endpoint.feed(mic.read()):
-                    continue
-                turn.mark("endpoint", time.perf_counter() - endpoint.delay)
-            frames = endpoint.audio()
-            if frames and not turn.cancel.is_set():
-                self._queue_turn(turn, frames)
-                return
-            self._update(turn, phase="Ready", detail="Wake phrase heard. No command followed.")
+                self._record(turn, mic, endpoint)
+            self._submit_recording(turn, endpoint, "Wake phrase heard. No command followed.")
+            return
         except Exception as exc:
             with self.lock:
                 if self.wake_task == task_id:
@@ -682,14 +777,22 @@ class Voice:
         else:
             text = self.recognizer.transcribe(frames, turn.cancel).strip()
         turn.mark("stt_end")
-        if turn.source == "wake":
+        hands_free = turn.source in HANDS_FREE
+        if hands_free:
             from .wake import WAKE_PREFIX
 
             text = WAKE_PREFIX.sub("", text).strip()
         if turn.cancel.is_set():
             return
+        echoed = repeats(text, turn.over)
+        if turn.over and (not text or (echoed and len(text.split()) >= OWN_WORDS)):
+            self.barge_in.mistaken()
+            text = ""
         if not text:
             self._update(turn, phase="Ready", detail="I didn’t catch any speech.")
+            return
+        if self.commands is not None and self.commands.is_stop(text):
+            self._update(turn, phase="Ready", detail="Stopped.")
             return
         self._notify({
             "kind": "transcript",
@@ -699,6 +802,10 @@ class Voice:
             "is_final": True,
         })
         self._update(turn, phase="Thinking", transcript=text)
+        # Jarvis reading out "open the calculator" must not open it.
+        quick = None if self.commands is None or echoed else self.commands.run(turn.task_id, text)
+        if turn.cancel.is_set():
+            return
         clauses, text_done, audio_done, failed = Clauses(), Event(), Event(), Event()
         synth = Thread(target=self._synthesize, args=(turn, text_done, audio_done, failed), daemon=True)
         speaker = Thread(target=self._play, args=(turn, audio_done, failed), daemon=True)
@@ -731,35 +838,43 @@ class Voice:
 
         try:
             turn.mark("ask_start")
-            # Real desktop turns report search and inference transitions. Fixture
-            # voice adapters can keep using the original ask protocol.
-            from .turns import Turns
-            activity = ({"on_status": lambda phase: self._update(turn, phase=phase)}
-                        if isinstance(self.turns, Turns) else {})
-            if turn.context is not None and (attachments := turn.context()):
-                activity["attachments"] = attachments
-            if turn.cancel.is_set():
-                return
-            result = self.turns.ask(turn.task_id, text, on_text=show, on_speech=narrate, cancel=turn.cancel,
-                                    on_route=lambda: turn.mark("routed"),
-                                    online=False if turn.offline else turn.online,
-                                    tool_mode="off" if turn.source == "wake" else None,
-                                    local_input=turn.source == "wake", **activity)
-            turn.mark("ask_end")
-            if isinstance(result, Receipt):
-                detail = f"{result.tool.replace('_', ' ').capitalize()} {result.status}."
-                final_text = detail + (f" {result.target}" if result.target else "")
-                self._update(turn, text=final_text)
+            if quick is not None:
+                turn.mark("routed")
+                turn.mark("ask_end")
                 with self.lock:
-                    self._last_spoken_text = detail
-                narrate(detail)
+                    self._last_spoken_text = quick
+                show(quick)
+                narrate(quick)
             else:
-                turn.model_first_token_ms = result.first_token_ms
-                if result.canceled:
+                # Real desktop turns report search and inference transitions. Fixture
+                # voice adapters can keep using the original ask protocol.
+                from .turns import Turns
+                activity = ({"on_status": lambda phase: self._update(turn, phase=phase)}
+                            if isinstance(self.turns, Turns) else {})
+                if turn.context is not None and (attachments := turn.context()):
+                    activity["attachments"] = attachments
+                if turn.cancel.is_set():
                     return
-                self._update(turn, text=result.text)
-                with self.lock:
-                    self._last_spoken_text = result.text or ""
+                result = self.turns.ask(turn.task_id, text, on_text=show, on_speech=narrate, cancel=turn.cancel,
+                                        on_route=lambda: turn.mark("routed"),
+                                        online=False if turn.offline else turn.online,
+                                        tool_mode="off" if hands_free else None,
+                                        local_input=hands_free, **activity)
+                turn.mark("ask_end")
+                if isinstance(result, Receipt):
+                    detail = f"{result.tool.replace('_', ' ').capitalize()} {result.status}."
+                    final_text = detail + (f" {result.target}" if result.target else "")
+                    self._update(turn, text=final_text)
+                    with self.lock:
+                        self._last_spoken_text = detail
+                    narrate(detail)
+                else:
+                    turn.model_first_token_ms = result.first_token_ms
+                    if result.canceled:
+                        return
+                    self._update(turn, text=result.text)
+                    with self.lock:
+                        self._last_spoken_text = result.text or ""
             narrate("", final=True)
         finally:
             text_done.set()

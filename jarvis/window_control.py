@@ -1,0 +1,168 @@
+"""Open apps from the Start menu, and switch, minimize, maximize or restore windows. Nothing here closes anything."""
+
+import ctypes as ct
+import json
+import os
+import re
+import subprocess
+import time
+from ctypes import wintypes as w
+from pathlib import Path
+from threading import Lock
+
+from .quick_context import SHELL_WINDOWS, active_window
+from .screen_capture import DesktopCapture
+
+
+SHOW = {"minimize": 6, "maximize": 3, "restore": 9}  # ShowWindow commands
+DONE_SECONDS = 0.6
+STALE_SECONDS = 600
+# Makers people leave out when they say an app's name.
+VENDORS = {"google", "microsoft", "mozilla", "adobe", "windows"}
+# The Start menu also lists uninstallers, web links and documents.
+NOT_APPS = re.compile(r"\buninstall|\bremove\b|\breset\b", re.I)
+NOT_APP_IDS = re.compile(r"^https?:|\.(?:url|html?|chm|txt|pdf|rtf|md)$", re.I)
+LIST_APPS = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+             "ConvertTo-Json -Compress @(Get-StartApps | Select-Object Name,AppID)")
+
+
+def words(text):
+    return tuple(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def short(name):
+    """A name as people say it: lower case, without the maker."""
+    found = words(name)
+    return found[1:] if len(found) > 1 and found[0] in VENDORS else found
+
+
+def start_apps():
+    """Installed apps as {name: id}. Takes most of a second."""
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", LIST_APPS],
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return {row["Name"]: row["AppID"] for row in json.loads(result.stdout)
+            if not NOT_APPS.search(row["Name"]) and not NOT_APP_IDS.search(row["AppID"])}
+
+
+class WindowControl:
+    def __init__(self, list_apps=start_apps):
+        self.list_apps = list_apps
+        self.apps, self.read_at = {}, None
+        self.lock = Lock()
+        self.desktop = None
+
+    def refresh(self):
+        """Read the app list unless it was read lately."""
+        with self.lock:
+            if self.read_at is None or time.monotonic() - self.read_at > STALE_SECONDS:
+                try:
+                    self.apps = self.list_apps()
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                    pass  # Keep the list there was.
+                self.read_at = time.monotonic()
+
+    def find_app(self, spoken):
+        """Return the (name, id) of the one app called *spoken*, or None."""
+        self.refresh()
+        return self._match(spoken)
+
+    def _match(self, spoken):
+        for form in (words, short):
+            found = [item for item in self.apps.items() if form(item[0]) == form(spoken)]
+            if found:
+                return found[0] if len(found) == 1 else None
+        return None
+
+    @staticmethod
+    def open_app(app_id):
+        os.startfile(f"shell:AppsFolder\\{app_id}")
+
+    # -- Windows -----------------------------------------------------------
+
+    def _desktop(self):
+        if self.desktop is None:
+            desktop = DesktopCapture()
+            user = desktop.user
+            user.ShowWindowAsync.argtypes = (w.HWND, ct.c_int)
+            user.IsZoomed.argtypes = user.SetForegroundWindow.argtypes = (w.HWND,)
+            user.GetWindowLongW.argtypes, user.GetWindowLongW.restype = (w.HWND, ct.c_int), w.LONG
+            user.FindWindowW.argtypes, user.FindWindowW.restype = (w.LPCWSTR, w.LPCWSTR), w.HWND
+            user.PostMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+            self.desktop = desktop
+        return self.desktop
+
+    def active(self):
+        """The window in front, or None when that is Jarvis or the desktop."""
+        return active_window(self._desktop())
+
+    @staticmethod
+    def _program(process):
+        kernel = ct.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = (w.DWORD, w.BOOL, w.DWORD), w.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes = (w.HANDLE, w.DWORD, w.LPWSTR, ct.POINTER(w.DWORD))
+        kernel.CloseHandle.argtypes = (w.HANDLE,)
+        handle = kernel.OpenProcess(0x1000, False, process)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            path, size = ct.create_unicode_buffer(1024), w.DWORD(1024)
+            return Path(path.value).stem if kernel.QueryFullProcessImageNameW(
+                handle, 0, path, ct.byref(size)) else ""
+        finally:
+            kernel.CloseHandle(handle)
+
+    def find_window(self, spoken):
+        """The frontmost window of the app called *spoken*, minimized ones included, or None."""
+        desktop, wanted = self._desktop(), short(spoken)
+        for handle in desktop.windows():
+            cloaked, process, kind = w.DWORD(), w.DWORD(), ct.create_unicode_buffer(64)
+            desktop.dwm(handle, 14, ct.byref(cloaked), ct.sizeof(cloaked))  # DWMWA_CLOAKED
+            if cloaked.value or not desktop.user.IsWindowVisible(handle):
+                continue
+            title = desktop.title(handle)
+            desktop.user.GetClassNameW(handle, kind, len(kind))
+            if (not title or kind.value in SHELL_WINDOWS
+                    or desktop.user.GetWindowLongW(handle, -20) & 0x80):  # WS_EX_TOOLWINDOW
+                continue
+            desktop.user.GetWindowThreadProcessId(handle, ct.byref(process))
+            # Apps put their own name last in the title. Only that part counts: a page or document names the rest.
+            if wanted in (short(re.split(r"\s[-–—]\s", title)[-1]), short(self._program(process.value))):
+                return handle
+        return None
+
+    @staticmethod
+    def _until(check):
+        deadline = time.monotonic() + DONE_SECONDS
+        while not check():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
+    def show(self, handle, action):
+        """Minimize, maximize or restore a window. Returns whether Windows did it."""
+        user = self._desktop().user
+        user.ShowWindowAsync(handle, SHOW[action])
+        return self._until({"minimize": lambda: user.IsIconic(handle), "maximize": lambda: user.IsZoomed(handle),
+                            "restore": lambda: not (user.IsIconic(handle) or user.IsZoomed(handle))}[action])
+
+    def switch(self, handle):
+        """Bring a window to the front. Returns whether Windows allowed it."""
+        user = self._desktop().user
+        if user.IsIconic(handle):
+            user.ShowWindowAsync(handle, SHOW["restore"])
+            self._until(lambda: not user.IsIconic(handle))
+        user.SetForegroundWindow(handle)
+        if user.GetForegroundWindow() == handle:
+            return True
+        # Windows refuses a program in the background. A press of an unused key makes this one the last to have input.
+        user.keybd_event(0xE8, 0, 0, 0)
+        user.keybd_event(0xE8, 0, 2, 0)
+        user.SetForegroundWindow(handle)
+        return self._until(lambda: user.GetForegroundWindow() == handle)
+
+    def show_desktop(self):
+        """Minimize every window, as the taskbar's own command does."""
+        user = self._desktop().user
+        return bool(user.PostMessageW(user.FindWindowW("Shell_TrayWnd", None), 0x0111, 419, 0))

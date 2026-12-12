@@ -55,15 +55,18 @@ class WakeDetector:
 
 
 class Endpoint:
-    """Keep a short lead-in and end after 640 ms of quiet following real speech."""
+    """Keep a short lead-in and end after 640 ms of quiet following real speech.
 
-    def __init__(self, probability):
+    started holds frames of speech that is already under way.
+    """
+
+    def __init__(self, probability, started=()):
         self.probability = probability
         self.lead = deque(maxlen=3)
         self.count = 0
         self.voiced = 0
         self.quiet = 0
-        self.frames = []
+        self.frames = list(started)
 
     def feed(self, frame):
         self.count += 1

@@ -101,6 +101,7 @@ class SystemOneGateFlags:
     tool_narrowing: bool = True
     retrieval_verification: bool = False
     memory_conflict_check: bool = False
+    command_check: bool = True
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> SystemOneGateFlags:
@@ -112,6 +113,7 @@ class SystemOneGateFlags:
             tool_narrowing=bool(data.get("tool_narrowing", True)),
             retrieval_verification=bool(data.get("retrieval_verification", False)),
             memory_conflict_check=bool(data.get("memory_conflict_check", False)),
+            command_check=bool(data.get("command_check", True)),
         )
 
     def to_dict(self) -> dict[str, bool]:
@@ -1124,6 +1126,18 @@ class SystemOneClassifier:
             "gates": self.config.gates.to_dict(),
             "thresholds": self.config.thresholds.to_dict(),
         }
+
+    def warm(self) -> bool:
+        """Load the weights ahead of a check, so the check itself does not wait for them."""
+        if not self.active:
+            return False
+        with self._lock:
+            try:
+                loaded = bool(self._driver is not None and self._driver.load())
+            except Exception:
+                return False  # The check reports its own fallback.
+            self._last_used_monotonic = time.monotonic()
+            return loaded
 
     def unload(self) -> bool:
         with self._lock:

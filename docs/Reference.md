@@ -296,6 +296,8 @@ cpu_threads = 4
 kokoro_voice = "af_heart"
 ptt_vad = false
 wake_threshold = 0.65
+barge_in = true
+quick_commands = true
 # input_device = 12
 # output_device = 10
 # whisper_model = "D:/models/whisper/small.en"
@@ -304,14 +306,37 @@ wake_threshold = 0.65
 ~~~
 
 Set `ptt_vad = true` to filter recordings with Silero.
-Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by saying the phrase. The microphone stays open while it is on, and it is off each time Jarvis starts. Detection runs on your computer. When Jarvis hears it, the [quick overlay](#quick-overlay) opens without taking the keyboard focus and sends your selected text, recent clipboard text or active window with the request. Click an item while you speak to leave it out. These requests go to the open chat and can answer questions. For a web search or a tool action, use push to talk. It needs two more downloads:
+
+#### Talk over an answer
+
+Start talking while Jarvis speaks and it stops, then treats what you say as the next request. Say "stop" or "never mind" to end the answer and ask nothing. The microphone is open while an answer plays, and closes when it ends. Set `barge_in = false` to keep it closed. Detection uses the Silero model that comes with faster-whisper, so it needs no extra download.
+
+A request that interrupts an answer follows the same limits as "Hey Jarvis": it searches nothing and runs no tools, because the microphone may have heard the speakers rather than you. Text that repeats what Jarvis was saying is ignored.
+
+A headset works best. Jarvis has no echo cancellation. On open speakers it compares the microphone with its own volume, and pauses for about a second the first time it hears itself. With loud speakers, speak up or use the **✕**, since a short "stop" may go unheard. An answer played with **say the last one again** is stopped with the buttons only.
+
+#### Quick commands
+
+Simple spoken requests are answered directly, without the language model, so they also work while it is not running:
+
+- **Lookups:** the time and the date.
+- **Status:** battery, memory, processor, graphics memory, the whole computer, and whether the language model is running.
+- **Apps and windows:** "open calculator", "switch to calendar", "minimize this window", "maximize calendar", "restore this window" and "show me the desktop".
+
+These work with push to talk, "Hey Jarvis" and when you interrupt an answer. Apps are found by their full Start menu name, with or without a well-known maker in front. Jarvis does not close windows by voice. Typed messages are not affected.
+
+Known phrases run at once. For other wording, System One checks that the request means the command, and anything it does not confirm goes to the language model. Set `quick_commands = false` to send every request to the model, or `command_check = false` under `[system_one.gates]` to accept known phrases only.
+
+#### Hey Jarvis
+
+Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by saying the phrase. The microphone stays open while it is on, and it is off each time Jarvis starts. Detection runs on your computer. When Jarvis hears it, the [quick overlay](#quick-overlay) opens without taking the keyboard focus and sends your selected text, recent clipboard text or active window with the request. Click an item while you speak to leave it out. These requests go to the open chat. They can answer questions and run [quick commands](#quick-commands). For a web search or a tool action, use push to talk. It needs two more downloads:
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-wake.txt
 .\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models()"
 ~~~
 
-Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen during an answer and waits about a second after it. Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
+Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen for the phrase during an answer or for about a second after it. To speak during an answer, just [talk over it](#talk-over-an-answer). Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
 
 ### Antigravity handoff
 

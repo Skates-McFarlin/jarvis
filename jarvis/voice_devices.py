@@ -1,5 +1,6 @@
 """Local Windows audio, faster-whisper CPU INT8, and Kokoro ONNX CPU adapters."""
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import gcd
@@ -231,6 +232,8 @@ class Output:
     def __init__(self, device=None):
         self.device, self.stream, self.owner = device, None, None
         self.lock = Lock()
+        self.paused = Event()
+        self.levels = deque(maxlen=256)  # (time, RMS) of recent audible blocks.
 
     def check_available(self) -> tuple[bool, str]:
         try:
@@ -247,6 +250,18 @@ class Output:
             return True, f"Output ready: {info.get('name', device)}"
         except (sd.PortAudioError, ValueError, KeyError) as exc:
             return False, f"Audio output unavailable: {exc}"
+
+    def pause(self):
+        """Play silence, keeping the place, until resume."""
+        self.paused.set()
+
+    def resume(self):
+        self.paused.clear()
+
+    def level(self, seconds=0.6):
+        """The loudest recent playback RMS. The window covers the delay before a microphone hears it."""
+        since = perf_counter() - seconds
+        return max((level for stamp, level in list(self.levels) if stamp >= since), default=0.0)
 
     def abort(self, turn_id):
         with self.lock:
@@ -282,6 +297,8 @@ class Output:
                 out.fill(0)
                 if cancel.is_set():
                     raise sd.CallbackAbort
+                if self.paused.is_set():
+                    return
                 length = min(count, len(samples) - offset)
                 out[:length, 0] = samples[offset:offset + length]
                 if not began:
@@ -290,6 +307,8 @@ class Output:
                         began = True
                         dac_delay = max(0, stamp.outputBufferDacTime - stamp.currentTime)
                         first_audio(perf_counter() + dac_delay + int(audible[0]) / device_rate)
+                if length:
+                    self.levels.append((perf_counter(), float(np.sqrt(np.mean(out[:length, 0] ** 2)))))
                 offset += length
                 if offset >= len(samples):
                     raise sd.CallbackStop
@@ -313,6 +332,8 @@ class Output:
             while not completed.wait(0.015):
                 if cancel.is_set():
                     break
+                if self.paused.is_set():
+                    deadline = perf_counter() + len(samples) / device_rate + 2
                 if perf_counter() > deadline:
                     raise JarvisError("Audio output stalled. Check the Windows playback device.")
             return True
@@ -327,7 +348,9 @@ class Output:
 
 
 def local_voice(config, turns):
+    from .barge_in import BargeIn
     from .voice import Voice
+    from .voice_commands import VoiceCommands
     from .wake import WakeDetector
 
     opts = config.voice
@@ -341,6 +364,9 @@ def local_voice(config, turns):
     vad = opts.get("ptt_vad", False)
     if type(vad) is not bool:
         raise JarvisError("Set voice.ptt_vad to a TOML boolean.")
+    for name in ("barge_in", "quick_commands"):
+        if type(opts.get(name, True)) is not bool:
+            raise JarvisError(f"Set voice.{name} to a TOML boolean.")
     threshold = opts.get("wake_threshold", 0.65)
     if type(threshold) not in {float, int} or not 0.3 <= threshold <= 1:
         raise JarvisError("Set voice.wake_threshold from 0.3 to 1.")
@@ -348,4 +374,6 @@ def local_voice(config, turns):
                  Whisper(asset("whisper_model", "small.en"), threads, vad),
                  Kokoro(asset("kokoro_model", "kokoro-v1.0.onnx"), asset("kokoro_voices", "voices-v1.0.bin"),
                         opts.get("kokoro_voice", "af_heart"), threads),
-                 Output(opts.get("output_device")), wake=WakeDetector(threshold))
+                 Output(opts.get("output_device")), wake=WakeDetector(threshold),
+                 barge_in=BargeIn() if opts.get("barge_in", True) else None,
+                 commands=VoiceCommands(turns) if opts.get("quick_commands", True) else None)

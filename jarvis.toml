@@ -89,6 +89,7 @@ routing_tiebreaker = true
 tool_narrowing = true
 retrieval_verification = false  # Dropped most of the correct passages when measured on real folders.
 memory_conflict_check = true
+command_check = true  # Confirms spoken commands phrased in unusual ways. See [voice] quick_commands.
 
 [system_one.thresholds]
 noul_default = 0.50
