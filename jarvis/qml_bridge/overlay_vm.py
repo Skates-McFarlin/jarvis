@@ -12,6 +12,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..tool_schema import ToolError
 from ..ui.command_palette_model import PaletteItem, PaletteListModel, filter_palette_items
+from ..voice import WAKE_DETECTED
 
 # Windows fades a hidden window out, so the picture waits for the fade to finish.
 HIDE_DELAY_MS = 300
@@ -39,6 +40,7 @@ class OverlayVM(QObject):
     voiceSettingsChanged = Signal()
     voiceSettingsRequested = Signal()
     captureChoicesChanged = Signal()
+    wakeDetected = Signal(str, int)  # voice turn, conversation
 
     def __init__(
         self,
@@ -67,6 +69,7 @@ class OverlayVM(QObject):
         self._voice_level: float = 0.0
         self._voice_transcript: str = ""
         self._voice_muted: bool = False
+        self._hud_skips_turn: str = ""  # a voice turn shown in the quick overlay instead
         self._wake_enabled: bool = False
         self._wake_status: str = ""
         self._input_devices: list[dict[str, Any]] = []
@@ -108,8 +111,16 @@ class OverlayVM(QObject):
                 self._show_banner(wake_status, "warning")  # it stopped by itself and says why
             self._voice_muted, self._wake_enabled, self._wake_status = settings
             self.voiceSettingsChanged.emit()
-        if state in ("listening", "thinking", "speaking"):
+        turn_id = str(getattr(event, "turn_id", "") or "")
+        if getattr(event, "reason", "") == WAKE_DETECTED and event.task_id is not None:
+            self.wakeDetected.emit(turn_id, event.task_id)
+        if state in ("listening", "thinking", "speaking") and turn_id != self._hud_skips_turn:
             self._set_voice_hud_visible(True)
+
+    def show_voice_elsewhere(self, turn_id: str) -> None:
+        """Keep the voice bar away from a turn that the quick overlay shows."""
+        self._hud_skips_turn = turn_id
+        self._set_voice_hud_visible(False)
 
     @Slot(object)
     def _on_voice_level(self, event: Any) -> None:

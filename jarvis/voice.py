@@ -1,6 +1,7 @@
 """Bounded, cancellable push-to-talk pipeline shared by the tray and timing harness."""
 
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
@@ -24,6 +25,7 @@ AUDIO_QUEUE = 2
 TERMINAL = {"Ready", "Canceled", "Error", "Unavailable"}
 VOICE_STATES = ("Ready", "Listening", "Processing", "Speaking", "Interrupted", "Unavailable")
 _POLL_INTERVAL = 0.005
+WAKE_DETECTED = "wake_detected"  # Reason on the state event sent as soon as "Hey Jarvis" is heard.
 
 
 def map_voice_phase(phase: str, *, available: bool = True, suspended: bool = False) -> str:
@@ -81,6 +83,7 @@ class VoiceTurn:
     detail: str = ""
     phase: str = "Opening microphone"
     online: bool | None = None
+    context: Callable[[], tuple] | None = None  # Supplies text captured for this turn, once it is transcribed.
 
     def mark(self, name, instant=None):
         self.marks.setdefault(name, time.perf_counter() if instant is None else instant)
@@ -590,6 +593,7 @@ class Voice:
                     turn.mark("mic_open")
                     self.active = turn
                     self.wake_status = "Wake word on"
+                self._emit_state(turn, reason=WAKE_DETECTED)
                 endpoint = Endpoint(self.wake.probability)
                 while not turn.cancel.is_set() and not endpoint.feed(mic.read()):
                     continue
@@ -732,6 +736,10 @@ class Voice:
             from .turns import Turns
             activity = ({"on_status": lambda phase: self._update(turn, phase=phase)}
                         if isinstance(self.turns, Turns) else {})
+            if turn.context is not None and (attachments := turn.context()):
+                activity["attachments"] = attachments
+            if turn.cancel.is_set():
+                return
             result = self.turns.ask(turn.task_id, text, on_text=show, on_speech=narrate, cancel=turn.cancel,
                                     on_route=lambda: turn.mark("routed"),
                                     online=False if turn.offline else turn.online,

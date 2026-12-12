@@ -95,6 +95,8 @@ def windows_api():
         "IsIconic": (w.BOOL, (w.HWND,)),
         "SetThreadDpiAwarenessContext": (ct.c_void_p, (ct.c_void_p,)),
         "GetWindowTextW": (ct.c_int, (w.HWND, w.LPWSTR, ct.c_int)),
+        "GetClassNameW": (ct.c_int, (w.HWND, w.LPWSTR, ct.c_int)),
+        "GetWindowThreadProcessId": (w.DWORD, (w.HWND, ct.POINTER(w.DWORD))),
         "GetTopWindow": (w.HWND, (w.HWND,)),
         "RegisterHotKey": (w.BOOL, (w.HWND, ct.c_int, w.UINT, w.UINT)),
         "UnregisterHotKey": (w.BOOL, (w.HWND, ct.c_int)),

@@ -511,6 +511,7 @@ class RuntimeController:
         turn_id: str | None = None,
         run_id: str | None = None,
         parent_turn_id: Any = _UNSET,
+        attachments: Any = (),
     ) -> RunHandle:
         """Run a conversational/search/knowledge/tool turn via DesktopTurn off the GUI thread."""
         with self._lock:
@@ -564,6 +565,7 @@ class RuntimeController:
                     emitter=emitter,
                     parent_turn_id=parent_turn_id,
                     confirm=self._untrusted_write_approval(emitter, task_id),
+                    attachments=attachments,
                 )
                 turn_holder.append(turn)
                 cancel_holder.append(turn.cancel)

@@ -20,7 +20,9 @@ READ_SECONDS = 3.0
 MAX_ELEMENTS = 1500
 MAX_NODES = 20_000
 MAX_TEXT = 4000  # Characters kept from one document, editor or terminal.
+MAX_SELECTION = 8000
 MAX_TEXT_READS = 12
+MAX_PARENTS = 12  # How far out from the focused control to look for selected text.
 MIN_CONTROLS = 3
 GRACE_SECONDS = 0.2
 # Chromium builds its tree only after the first client asks, so an empty first read is worth repeating.
@@ -82,6 +84,7 @@ class WindowTree:
     controls: list[Control] = field(default_factory=list)
     truncated: bool = False
     elapsed_ms: float = 0
+    selection: str = ""  # Text selected in the window's document, such as a web page.
 
     def within(self, region):
         """Keep the controls that lie mostly inside a crop."""
@@ -221,8 +224,9 @@ class Automation:
         finally:
             self.oleaut.SysFreeString(value)
 
-    def value(self, element, number):
-        result = fetch(element, 12, number, types=(ct.c_int,), out=Variant)
+    def value(self, element, number, *, live=False):
+        """A property from the cached tree, or asked of the app now with live."""
+        result = fetch(element, 10 if live else 12, number, types=(ct.c_int,), out=Variant)
         try:
             if result.kind == 8:  # VT_BSTR
                 return ct.wstring_at(result.data, self.oleaut.SysStringLen(result.data)) if result.data else ""
@@ -246,11 +250,29 @@ class Automation:
 
     def visible_text(self, element):
         """The text scrolled into view. A document's full text can be far larger than the screen."""
+        return self.text(element, 6, MAX_TEXT)  # GetVisibleRanges
+
+    def selection(self, element):
+        return clean_lines(self.text(element, 5, MAX_SELECTION + 1), MAX_SELECTION).strip()  # GetSelection
+
+    def focused(self):
+        """The control with keyboard focus, then each control around it. Release none of them."""
+        with held(fetch(self.client, 16)) as walker:  # get_RawViewWalker
+            element = fetch(self.client, 8)  # GetFocusedElement
+            for _ in range(MAX_PARENTS):
+                if not element:
+                    break
+                with held(element):
+                    yield element
+                    element = fetch(walker, 3, element, types=(ct.c_void_p,))  # GetParentElement
+            release(element)
+
+    def text(self, element, slot, limit):
         with held(fetch(element, 16, TEXT_PATTERN, types=(ct.c_int,))) as pattern:
             if not pattern:
                 return ""
-            with held(fetch(pattern, 6)) as ranges:
-                parts, room = [], MAX_TEXT
+            with held(fetch(pattern, slot)) as ranges:
+                parts, room = [], limit
                 for index in range(fetch(ranges, 3, out=ct.c_int).value if ranges else 0):
                     with held(fetch(ranges, 4, index, types=(ct.c_int,))) as part:
                         parts.append(self.string(fetch(part, 12, room, types=(ct.c_int,))))
@@ -264,6 +286,7 @@ class TreeReader:
     def __init__(self, automation, bounds, deadline, stop):
         self.automation, self.bounds, self.deadline, self.stop = automation, bounds, deadline, stop
         self.controls, self.nodes, self.text_reads, self.truncated = [], 0, 0, False
+        self.selection = ""
 
     def full(self):
         if (self.nodes >= MAX_NODES or len(self.controls) >= MAX_ELEMENTS or self.stop.is_set()
@@ -283,6 +306,11 @@ class TreeReader:
         rect = self.automation.rect(element)
         shown = rect.intersection(self.bounds).area > 0 and not get(element, IS_OFFSCREEN)
         name = clean(get(element, NAME) or "", 200)
+        if role == "document" and shown and not self.selection and get(element, TEXT_AVAILABLE):
+            try:
+                self.selection = self.automation.selection(element)
+            except OSError:
+                pass  # The document has no selection to report.
         start, index = len(self.controls), None
         if shown and level:
             # A label inside a button or link usually repeats its parent's name.
@@ -354,7 +382,7 @@ def read_tree(handle, bounds, title, deadline, stop):
                 reader = TreeReader(automation, bounds, deadline, stop)
                 with held(automation.root(handle)) as root:
                     reader.walk(root)
-                tree = WindowTree(title, bounds, reader.controls, reader.truncated)
+                tree = WindowTree(title, bounds, reader.controls, reader.truncated, selection=reader.selection)
                 if tree.usable() or stop.is_set() or time.monotonic() + 0.2 >= settle:
                     break
                 time.sleep(0.2)

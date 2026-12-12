@@ -473,4 +473,7 @@ ApplicationWindow {
 
     // Floating always-on-top translucent Voice / Vision HUD Window
     VoiceHudWindow {}
+
+    // Ask about the app in front, from anywhere
+    QuickOverlayWindow {}
 }

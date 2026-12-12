@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # Lists in the drafts folder are built from web pages or mail, and a renamed copy looks the same, so all count.
-LABELS = {"web": "web pages", "email": "email", "list": "a saved list"}
+LABELS = {"web": "web pages", "email": "email", "list": "a saved list",
+          "attachment": "text captured from another app"}
 # Gate note on approval requests that carry untrusted content, so the card opens with its preview visible.
 UNTRUSTED_NOTE = "untrusted_content"
 

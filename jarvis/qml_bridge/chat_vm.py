@@ -559,6 +559,16 @@ class ChatVM(QObject):
         if latest and latest[-1]["user_text"] == prompt and latest[-1]["id"] not in shown:
             self._transcript_model.attach_saved_turn(turn_id, latest[-1])
 
+    def show_elsewhere(self, turn_id: str) -> None:
+        """Leave a turn out of the open chat while the quick overlay shows it."""
+        self._background_run_turn_ids.add(turn_id)
+
+    def refresh_after(self, task_id: int) -> None:
+        """Pick up a turn that was saved without being shown here."""
+        if self._active_task_id == task_id and not any(m.is_streaming for m in self._transcript_model.messages()):
+            self.openConversation(task_id)
+        self.refreshHistory()
+
     def append_user_message(self, text: str, turn_id: str | None = None) -> None:
         msg = TranscriptMessage.create("user", text, turn_id=turn_id)
         self._transcript_model.append_message(msg)
@@ -661,6 +671,7 @@ class ChatVM(QObject):
         if kind in ("knowledge_sync", "workspace"):  # shown in the Knowledge and Diffs panels
             if turn_id:
                 self._background_run_turn_ids.add(turn_id)
+        if turn_id in self._background_run_turn_ids:
             return
         if not turn_id:
             return

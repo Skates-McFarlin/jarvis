@@ -69,6 +69,9 @@ sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"
 [memory]
 suggestions = true  # Suggest facts after chat turns. Nothing is saved until you approve it in the Memory panel.
 
+[overlay]
+hotkey = "Ctrl+Alt+J"  # Opens the quick overlay from any app. "off" turns the shortcut off.
+
 [system_one]
 enabled = true
 driver = "onnx"

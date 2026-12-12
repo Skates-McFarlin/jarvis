@@ -127,7 +127,7 @@ Tool source text appears in the explicit result or in a separate, tool-disabled 
 
 Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis cannot write a file, save a draft or change the clipboard until you approve that action. The check is in code, so nothing in the content or the model's reply can skip it. In the window, an approval card shows what would be saved. In a terminal, type `approve`. Any other answer, or input that is not available, saves nothing.
 
-- The mark follows email and list text through the chat. If Jarvis read an email earlier in a chat, saving a later reply from that chat to Fastmail asks first. Web answers never enter later prompts, so they do not mark a chat.
+- The mark follows email, list text and text captured by the quick overlay through the chat. If Jarvis read an email earlier in a chat, saving a later reply from that chat to Fastmail asks first. Web answers never enter later prompts, so they do not mark a chat.
 - All CSV lists count, including ones you made, because Jarvis cannot tell where a file's contents came from.
 - Each list step that saves something asks once. `list_email_drafts` asks once for the whole batch.
 - Voice requests cannot show a card, so these actions are refused with a message to type the request instead.
@@ -211,6 +211,27 @@ Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jar
 
 For a no-network run, copy the config to a temporary file in the project folder and set `[search].provider = "fixture"`. The fixture question `What is the current Cedar Ferry fare?` uses synthetic evidence. Run `py -3.11 -X utf8 -m unittest tests.test_web_search -v` to test the CLI against the deterministic provider and model-response fixtures without credentials or model weights.
 
+## Quick overlay
+
+Press **Ctrl+Alt+J** in any app while Jarvis is running, including from the notification area. A small window opens on top with what you were looking at, ready for a question. Press **Enter** to ask, and **Esc** or the shortcut again to close it. Closing stops an answer that is still being written.
+
+The overlay can send three things with your question. It picks the first one it finds, and you can click any of them to add it or leave it out:
+
+1. **Selected text** in the active window.
+2. **Clipboard** text, if you copied it in the last minute. Older text is offered but not picked. Text that an app marks as private, as password managers do, is never offered.
+3. **Window**: the active window's controls and text, read the same way as in [Windows screen review](#windows-screen-review).
+
+Selected text and the clipboard are limited to 8,000 characters each. Jarvis only reads the other app. It sends it no keys and does not change the clipboard. Some apps do not report a selection to Windows, so copy the text first in those. No picture is taken, so an app that draws its own content may offer nothing.
+
+Questions with captured text are answered by the local model and never searched on the web. Leave every item out to let a question use web search. The overlay runs no tools. Each time it opens it starts a new chat, saved with your questions and the answers but not the captured text. The arrow button opens that chat in the main window, where actions that use it [ask for approval](#approval-after-reading-web-or-email-content).
+
+To change the shortcut, edit the configuration file and restart Jarvis. Use Ctrl, Alt, Shift or Win with a letter, digit, F key or Space, or `"off"`. Jarvis shows a message at startup if another app already uses the shortcut.
+
+~~~toml
+[overlay]
+hotkey = "Ctrl+Alt+J"
+~~~
+
 ## Windows screen review
 
 Jarvis reads a window's controls from the Windows UI Automation tree first: control types, names, text values, states and which control has focus. The loaded chat model answers from that list, so it needs no image support, and no picture is sent to a model. Answers cite controls as `U1`, `U2` and so on. Password fields are listed without their contents. Jarvis does not read windows that are protected from capture. If the model does not answer, the visible controls are listed instead.
@@ -283,7 +304,7 @@ wake_threshold = 0.65
 ~~~
 
 Set `ptt_vad = true` to filter recordings with Silero.
-Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by saying the phrase. The microphone stays open while it is on, and it is off each time Jarvis starts. Detection runs on your computer. These requests go to the open chat and can answer questions. For a web search or a tool action, use push to talk. It needs two more downloads:
+Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by saying the phrase. The microphone stays open while it is on, and it is off each time Jarvis starts. Detection runs on your computer. When Jarvis hears it, the [quick overlay](#quick-overlay) opens without taking the keyboard focus and sends your selected text, recent clipboard text or active window with the request. Click an item while you speak to leave it out. These requests go to the open chat and can answer questions. For a web search or a tool action, use push to talk. It needs two more downloads:
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-wake.txt

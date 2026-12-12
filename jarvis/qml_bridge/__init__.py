@@ -10,6 +10,7 @@ from .app_state import AppState
 from .chat_vm import ChatVM, QmlTranscriptModel, parse_structured_blocks
 from .composer_vm import ComposerVM
 from .overlay_vm import OverlayVM
+from .quick_vm import QuickVM
 from .workspace_vm import WorkspaceVM
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "ComposerVM",
     "OverlayVM",
     "QmlTranscriptModel",
+    "QuickVM",
     "WorkspaceVM",
     "parse_structured_blocks",
 ]

@@ -269,6 +269,7 @@ class QtRuntimeAdapter(QObject):
         turn_id: str | None = None,
         run_id: str | None = None,
         parent_turn_id: Any = _UNSET,
+        attachments: Any = (),
     ) -> RunHandle:
         return self.controller.submit_turn(
             turns,
@@ -281,6 +282,7 @@ class QtRuntimeAdapter(QObject):
             turn_id=turn_id,
             run_id=run_id,
             parent_turn_id=parent_turn_id,
+            attachments=attachments,
         )
 
     def submit_workspace_flow(

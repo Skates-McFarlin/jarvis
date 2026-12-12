@@ -27,13 +27,16 @@ from .qml_bridge.chat_vm import ChatVM
 from .qml_bridge.composer_vm import ComposerVM
 from .qml_bridge.knowledge_auto_sync import KnowledgeAutoSync
 from .qml_bridge.overlay_vm import OverlayVM
+from .qml_bridge.quick_vm import QuickVM
 from .qml_bridge.workspace_vm import WorkspaceVM
 from .ui.frameless_snap import enable_native_snap
+from .ui.global_hotkey import GlobalHotkey
 from .ui.power_events import PowerEventFilter
 from .ui.system_tray import JarvisSystemTray, app_icon
 from .ui.theme import apply_theme
 from .ui.tokens import DARK_THEME, LIGHT_THEME
 
+DEFAULT_HOTKEY = "Ctrl+Alt+J"
 QML_DIR = Path(__file__).resolve().parent / "qml"
 MAIN_QML = QML_DIR / "Main.qml"
 
@@ -116,23 +119,47 @@ class QmlShellSession:
     composer_vm: ComposerVM
     workspace_vm: WorkspaceVM
     overlay_vm: OverlayVM
+    quick_vm: QuickVM
     tray: JarvisSystemTray | None = None
     root_window: QWindow | None = None
     warnings: list[str] | None = None
     knowledge_auto_sync: Any = None
     native_snap: Any = None
     power_events: Any = None
+    hotkey: Any = None
     layout_saver: Any = None
 
     def show(self) -> None:
         if self.root_window is not None:
+            if self.root_window.windowState() & Qt.WindowState.WindowMinimized:
+                self.root_window.setWindowState(Qt.WindowState.WindowNoState)
             self.root_window.show()
             self.root_window.raise_()
             self.root_window.requestActivate()
+            if self.tray is not None:
+                self.tray.set_window_visible(True)
 
     def hide(self) -> None:
         if self.root_window is not None:
             self.root_window.hide()
+
+    def start_hotkey(self) -> None:
+        """Open the quick overlay from any app with the configured shortcut."""
+        app, keys = QApplication.instance(), self.context.config.overlay.get("hotkey", DEFAULT_HOTKEY).strip()
+        if self.hotkey is not None or app is None or keys.lower() in ("", "off"):
+            return
+        self.hotkey = GlobalHotkey(self.quick_vm.summon)
+        app.installNativeEventFilter(self.hotkey)
+        if problem := self.hotkey.register(keys):
+            self.app_state.showBanner(problem, "warning")
+
+    def stop_hotkey(self) -> None:
+        if self.hotkey is not None:
+            self.hotkey.unregister()
+            app = QApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self.hotkey)
+            self.hotkey = None
 
     def start_knowledge_auto_sync(self, **options: Any) -> None:
         """Index changes in knowledge folders as they happen."""
@@ -148,6 +175,8 @@ class QmlShellSession:
 
     def close(self) -> None:
         self.stop_knowledge_auto_sync()
+        self.stop_hotkey()
+        self.quick_vm.close()
         save_window_layout(self.root_window, self.app_state)
         if self.native_snap is not None:
             app = QApplication.instance()
@@ -202,6 +231,7 @@ def create_qml_shell(
 
     workspace_vm = WorkspaceVM(context=context, app_state=app_state, chat_vm=chat_vm)
     overlay_vm = OverlayVM(context=context, app_state=app_state, chat_vm=chat_vm, composer_vm=composer_vm)
+    quick_vm = QuickVM(context=context, app_state=app_state, chat_vm=chat_vm, overlay_vm=overlay_vm)
 
     # Guardrail 6: Register singleton instances cleanly on the engine.
     engine.setExternalSingletonInstance("Jarvis.Bridge", "AppState", app_state)
@@ -209,6 +239,7 @@ def create_qml_shell(
     engine.setExternalSingletonInstance("Jarvis.Bridge", "ComposerVM", composer_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "WorkspaceVM", workspace_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "OverlayVM", overlay_vm)
+    engine.setExternalSingletonInstance("Jarvis.Bridge", "QuickVM", quick_vm)
 
     # Wire native file/folder pickers for QML composer and knowledge actions
     def _on_attach_file_requested() -> None:
@@ -345,6 +376,7 @@ def create_qml_shell(
         composer_vm=composer_vm,
         workspace_vm=workspace_vm,
         overlay_vm=overlay_vm,
+        quick_vm=quick_vm,
         tray=tray,
         root_window=root_window,
         warnings=warnings,
@@ -352,6 +384,8 @@ def create_qml_shell(
         power_events=power_events,
         layout_saver=layout_saver,
     )
+
+    quick_vm.mainWindowRequested.connect(session.show)
 
     # Keep session alive on the engine so Python GC never collects VMs prematurely
     engine.setProperty("_jarvis_session", session)  # type: ignore[arg-type]
@@ -378,6 +412,8 @@ def run_qml_app(
     if session.root_window is None:
         return 1
     if sys.platform == "win32":
+        session.start_hotkey()
+        qt_app.aboutToQuit.connect(session.stop_hotkey)
         session.start_knowledge_auto_sync()
         qt_app.aboutToQuit.connect(session.stop_knowledge_auto_sync)
     return int(qt_app.exec())

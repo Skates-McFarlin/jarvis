@@ -58,6 +58,7 @@ class Config:
     system_one: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    overlay: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path):
@@ -80,6 +81,7 @@ class Config:
             local.get("system_one", {}),
             local.get("diagnostics", {}),
             local.get("memory", {}),
+            local.get("overlay", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
@@ -89,6 +91,8 @@ class Config:
             raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
         if not isinstance(config.memory.get("suggestions", True), bool):
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
+        if not isinstance(config.overlay.get("hotkey", ""), str):
+            raise JarvisError('Set [overlay] hotkey to a key combination such as "Ctrl+Alt+J", or "off", in TOML.')
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")
         return config

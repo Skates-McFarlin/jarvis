@@ -32,7 +32,7 @@ from .screen_text import TextModel
 from .state import _UNSET
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
-from .web_route import route_web
+from .web_route import EXPLICIT, WebRoute, route_web
 from .web_search import Lookup, resolve_provider
 
 
@@ -363,7 +363,7 @@ class Turns:
 
         callback = stream if on_speech is not None else on_text
         self.last_turn_untrusted = True
-        screenshot = INTENT.match(text) if not local_input else None
+        screenshot = INTENT.match(text) if not local_input and not attachments else None
         if not screenshot and not text.strip():
             raise JarvisError("Provide a nonempty message.")
         if screenshot and (online is True or public_queries or evidence_query is not None):
@@ -421,11 +421,15 @@ class Turns:
             return self.review_screen(task_id, text[screenshot.end():], Capture(), on_text=callback,
                                       cancel=cancel, mode=resolved_mode)
 
-        route = decision.web_route or route_web(
-            text, online=False if evidence_query is not None else online, supplied=public_queries,
-            local_input=local_input, automatic=self.config.search.get("automatic", True),
-            system_one=active_sys1, on_event=on_event, task_id=task_id,
-        )
+        if attachments:
+            # Attached text never leaves the computer. A request to look it up gets the offline notice.
+            route = WebRoute("offline" if EXPLICIT.match(text.strip()) else "local")
+        else:
+            route = decision.web_route or route_web(
+                text, online=False if evidence_query is not None else online, supplied=public_queries,
+                local_input=local_input, automatic=self.config.search.get("automatic", True),
+                system_one=active_sys1, on_event=on_event, task_id=task_id,
+            )
         if on_route is not None:
             on_route()
         if route.queries:
@@ -446,7 +450,7 @@ class Turns:
             on_text(OFFLINE_NOTICE)
 
         effective_evidence_query = evidence_query
-        if effective_evidence_query is None and decision.use_knowledge and knowledge_matches:
+        if effective_evidence_query is None and decision.use_knowledge and knowledge_matches and not attachments:
             effective_evidence_query = text
 
         reply = None
