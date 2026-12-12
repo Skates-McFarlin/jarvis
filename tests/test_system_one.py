@@ -22,7 +22,7 @@ from jarvis.knowledge import Knowledge
 from jarvis.memory import Memory
 from jarvis.qt_adapter import QtRuntimeAdapter
 from jarvis.resource_governor import ResourceGovernor
-from jarvis.routing import classify_request, narrow_candidate_tools
+from jarvis.routing import classify_request
 from jarvis.runtime import Result
 from jarvis.runtime_events import GateAuditEvent, PermissionRequestedEvent
 from jarvis.state import State
@@ -345,13 +345,6 @@ class SystemOneRoutingAndContextTests(unittest.TestCase):
         self.assertEqual(d2.category, "knowledge_grounded_qa")
         self.assertGreater(driver.call_count, 0)
 
-    def test_tool_narrowing_caps_at_2_to_4_tools(self) -> None:
-        clf, _ = _make_stub_classifier()
-        all_tools = ("file_read", "draft_create", "clipboard_read", "clipboard_write", "mcp_read", "workspace_read")
-        narrowed = narrow_candidate_tools("Read the markdown file notes.md", all_tools, system_one=clf)
-        self.assertGreaterEqual(len(narrowed), 2)
-        self.assertLessEqual(len(narrowed), 4)
-
     def test_opt_in_retrieval_filter_and_memory_conflict_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -407,7 +400,7 @@ class SystemOneRoutingAndContextTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "private_query")
 
     def test_permission_card_and_shell_context_wiring(self) -> None:
-        from jarvis.ui.shell import ShellContext
+        from jarvis.app_context import ShellContext
         from jarvis.ui.turn_elements import PermissionCard
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

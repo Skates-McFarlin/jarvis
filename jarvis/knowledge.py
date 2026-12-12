@@ -372,17 +372,6 @@ class Knowledge:
             }]
         return []
 
-    def list_roots(self) -> list[dict]:
-        with self.state.transaction("BEGIN") as db:
-            return [
-                {
-                    "path": row["root"],
-                    "label": row["label"],
-                    "indexed": bool(row["indexed"]),
-                }
-                for row in self._configured_roots(db)
-            ]
-
     def status(self, fallback=None):
         with self.state.transaction("BEGIN") as db:
             info = self._source(db)
@@ -575,15 +564,15 @@ class Knowledge:
             self._reclaim_space(db)
             return result | {"deleted": result["deleted"] + removed}
 
-    def sync(self, root=None, *, select=False, add=False, stop=None, begin_watch=None, on_progress=None):
+    def sync(self, root=None, *, select=False, add=False, stop=None, on_progress=None):
         """Reconcile configured root folder(s), or the TOML fallback when none was picked."""
         _emit_progress(on_progress, "scanning", 0.02, "Preparing sync…")
         with self._sync_session(stop) as db:
-            result = self._sync(db, root, select, add, stop, begin_watch, on_progress)
+            result = self._sync(db, root, select, add, stop, on_progress)
             self._reclaim_space(db)
             return result
 
-    def _sync(self, db, root, select, add, stop, begin_watch, on_progress):
+    def _sync(self, db, root, select, add, stop, on_progress):
         info = self._source(db)
         configured = [absolute_root(r["root"]) for r in self._configured_roots(db) if r.get("root")]
         adding = add and root is not None
@@ -594,7 +583,7 @@ class Knowledge:
         if target is None:
             raise JarvisError("Choose a Knowledge folder or set knowledge.source_root in the project TOML.")
         changing = adding or select and normalize_root_key(target) != normalize_root_key(info["selected_root"])
-        if changing and begin_watch is None and target.is_dir() and not self.has_syncable_files(target, stop=stop):
+        if changing and target.is_dir() and not self.has_syncable_files(target, stop=stop):
             _emit_progress(on_progress, "done", 1.0, "Nothing to sync")
             return {
                 "added": 0, "updated": 0, "deleted": 0, "unchanged": 0,
@@ -624,17 +613,14 @@ class Knowledge:
             db.commit()
         switching = normalize_root_key(target) != normalize_root_key(info["indexed_root"])
         return self._reconcile_one(db, target, switching, info["indexed_root"] is not None, stop,
-                                   begin_watch=begin_watch, on_progress=on_progress)
+                                   on_progress=on_progress)
 
-    def _reconcile_one(self, db, target, switching, has_snapshot, stop, *, begin_watch=None, allow_empty=False,
-                       on_progress=None):
+    def _reconcile_one(self, db, target, switching, has_snapshot, stop, *, allow_empty=False, on_progress=None):
         try:
             with pinned_directory(target):
-                if begin_watch is not None:
-                    begin_watch(target)
                 return self._reconcile(
                     db, target, switching, has_snapshot, stop,
-                    allow_empty_init=allow_empty or begin_watch is not None and not has_snapshot,
+                    allow_empty_init=allow_empty,
                     on_progress=on_progress,
                 )
         except (OSError, ToolError) as exc:

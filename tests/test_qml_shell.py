@@ -18,11 +18,11 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtQml import QQmlExpression, qmlContext
 from PySide6.QtWidgets import QApplication
 
+from jarvis.app_context import ShellContext
 from jarvis.config import Config
 from jarvis.qml_app import QML_DIR, create_qml_shell
 from jarvis.qml_bridge.app_state import format_relative_time
 from jarvis.qml_bridge.chat_vm import parse_structured_blocks
-from jarvis.qt_app import build_parser
 from jarvis.runtime_events import (
     EvidenceReadyEvent,
     PermissionRequestedEvent,
@@ -30,16 +30,14 @@ from jarvis.runtime_events import (
     RunCompletedEvent,
     RunStartedEvent,
     TokenDeltaEvent,
+    VoiceTurnCompletedEvent,
 )
 from jarvis.ui.command_palette_model import PaletteListModel
 from jarvis.ui.history_model import HistoryItem, HistoryListModel
 from jarvis.ui.knowledge_workspace_model import (
-    ActiveTurnContextModel,
-    IndexedDocumentsModel,
     MemoryRecordsModel,
     RetrievalResultsModel,
 )
-from jarvis.ui.shell import ShellContext
 from jarvis.ui.transcript_model import TranscriptListModel
 
 
@@ -170,10 +168,8 @@ def test_all_models_expose_valid_role_names() -> None:
     expected = [
         (HistoryListModel(), {b"title", b"roleTag", b"status", b"taskId", b"subtitle"}),
         (TranscriptListModel(), {b"uid", b"sender", b"text", b"status", b"isStreaming"}),
-        (IndexedDocumentsModel(), {b"docPath", b"sectionCount", b"flag", b"flagDetail"}),
         (RetrievalResultsModel(), {b"docPath", b"heading", b"location", b"snippet"}),
         (MemoryRecordsModel(), {b"memKey", b"memValue", b"status", b"flag"}),
-        (ActiveTurnContextModel(), {b"category", b"title", b"detail", b"provenance"}),
         (PaletteListModel(), {b"itemKey", b"title", b"subtitle", b"category", b"iconName"}),
     ]
     for model, required in expected:
@@ -307,13 +303,44 @@ def test_command_palette_and_voice_hud(qml_session, qapp: QApplication) -> None:
     assert qml_session.warnings == []
 
 
-def test_cli_ui_flag_and_relative_time() -> None:
-    args_default = build_parser().parse_args([])
-    assert args_default.ui == "qml"
-    args_qml = build_parser().parse_args(["--ui", "qml"])
-    assert args_qml.ui == "qml"
-    args_widgets = build_parser().parse_args(["--ui", "widgets"])
-    assert args_widgets.ui == "widgets"
+def test_push_to_talk_sends_on_the_second_press_and_shows_the_turn(qml_session, qapp: QApplication) -> None:
+    ctx, overlay, chat = qml_session.context, qml_session.overlay_vm, qml_session.chat_vm
+    task_id = chat.ensure_active_task("Voice conversation")
+
+    class FakeVoice:
+        active = None
+
+        def check_availability(self):
+            return True, ""
+
+        def start(self, task_id, **_kwargs):
+            self.active = SimpleNamespace(task_id=task_id, phase="Recording", released=False)
+            return self.active
+
+        def release(self, turn):
+            turn.released, turn.phase = True, "Transcribing"
+
+        def stop(self, **_kwargs):
+            pass
+
+    voice = ctx.attach_voice(FakeVoice())
+    overlay.triggerVoiceHud()
+    recording = voice.active
+    assert overlay.voiceState == "listening" and not recording.released
+    overlay.triggerVoiceHud()
+    assert voice.active is recording and recording.released
+
+    ctx.state.save_turn(ctx.state.status(task_id), 1, "What is next?", "The quarterly report.")
+    ctx.adapter.voice_turn_completed.emit(
+        VoiceTurnCompletedEvent(run_id="v", turn_id="v", task_id=task_id, transcript="What is next?",
+                                text="The quarterly report."))
+    qapp.processEvents()
+    assert [m.text for m in chat.transcriptModel.messages()] == ["What is next?", "The quarterly report."]
+    assert overlay.voiceState == "idle"
+    assert qml_session.warnings == []
+
+
+def test_relative_time() -> None:
     assert format_relative_time("") == "Never"
 
 

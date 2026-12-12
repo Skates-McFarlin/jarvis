@@ -6,13 +6,12 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
 import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable, Protocol
@@ -20,7 +19,7 @@ from uuid import uuid4
 
 from .config import Config, JarvisError
 from .context_budget import ContextBudgetAllocator, ContextBudgetPlan
-from .errors import RuntimeFailureError, StructuredError, classify_error, classify_runtime_failure
+from .errors import StructuredError, classify_error, classify_runtime_failure
 from .hardware_probe import HardwareProfile, probe_hardware
 from .memory import new_prompt_session
 from .model_registry import (
@@ -424,28 +423,6 @@ class ModelSwitcher:
     def last_budget_plan(self) -> ContextBudgetPlan | None:
         with self._lock:
             return self._last_budget_plan
-
-    def bind_services(
-        self,
-        *,
-        config: Config | None = None,
-        state: Any | None = None,
-        runtime: Any | None = None,
-        core: Any | None = None,
-        turns: Any | None = None,
-    ) -> None:
-        with self._lock:
-            if config is not None:
-                self._config = config
-            if state is not None:
-                self._state = state
-            if runtime is not None:
-                self._runtime = runtime
-            if core is not None:
-                self._core = core
-            if turns is not None:
-                self._turns = turns
-            self._sync_services_locked(self.registry.active_profile)
 
     # ------------------------------------------------------------------
     # Turn tracking (never unload or swap mid-turn)

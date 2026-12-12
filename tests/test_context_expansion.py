@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
@@ -105,16 +106,10 @@ class ContextExpansionProfileTests(unittest.TestCase):
         self.assertEqual(p4k.ollama_env(), {})
 
     def test_quantized_v_cache_always_enforces_flash_attn_on(self) -> None:
-        hw_8g = simulate_hardware(vram_total_mib=8188, vram_free_mib=6500)
-        gov = ResourceGovernor(hardware=hw_8g)
-        gov.apply_advanced_overrides(
-            context_size=12288,
-            kv_cache_k="q8_0",
-            kv_cache_v="q8_0",
-            flash_attn="off",  # Must be automatically promoted to "on"
-        )
-        self.assertEqual(gov.active_profile.flash_attn, "on")
-        args = gov.active_profile.llama_server_args(Path("llama-server.exe"), Path("model.gguf"))
+        base = ResourceGovernor(hardware=simulate_hardware(vram_total_mib=8188, vram_free_mib=6500)).active_profile
+        profile = replace(base, kv_cache_k="q8_0", kv_cache_v="q8_0", flash_attn="off")
+        self.assertEqual(profile.effective_flash_attn, "on")
+        args = profile.llama_server_args(Path("llama-server.exe"), Path("model.gguf"))
         self.assertEqual(args[args.index("--flash-attn") + 1], "on")
 
     def test_long_context_selection_and_oom_health_rollback_to_4k(self) -> None:

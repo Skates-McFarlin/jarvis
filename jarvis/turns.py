@@ -18,7 +18,6 @@ from .context_budget import (
     ContextBudgetPlan,
     estimate_message_tokens,
     estimate_messages_tokens,
-    estimate_tokens,
 )
 from .core import Core, make_system, message
 from .knowledge import Knowledge
@@ -487,20 +486,6 @@ class Turns:
         if offline and isinstance(reply, Result) and (reply.usable or reply.cut_off):
             reply = replace(reply, text=OFFLINE_NOTICE + reply.text)
         return reply
-
-    def select_branch(self, task_id, turn_id):
-        """Switch the active conversation branch to include turn_id without mutating sibling history."""
-        return self.state.select_branch(task_id, turn_id)
-
-    def edit_and_resubmit(self, task_id, turn_id, new_text, mode="fast", on_text=None, **kwargs):
-        """Create a new sibling branch from turn_id's parent with an edited prompt."""
-        lineage = self.state.turn_lineage(task_id, turn_id)
-        return self.ask(task_id, new_text, mode, on_text, parent_turn_id=lineage["parent_turn_id"], **kwargs)
-
-    def regenerate_turn(self, task_id, turn_id, mode="fast", on_text=None, **kwargs):
-        """Regenerate an assistant response as a new sibling branch preserving the prior reply."""
-        lineage = self.state.turn_lineage(task_id, turn_id)
-        return self.ask(task_id, lineage["user_text"], mode, on_text, parent_turn_id=lineage["parent_turn_id"], **kwargs)
 
     def review_screen(self, task_id, text, capture, *, on_text=None, audit=False, cancel=None, ocr_only=False,
                       mode="fast"):

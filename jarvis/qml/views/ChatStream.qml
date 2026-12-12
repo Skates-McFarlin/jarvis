@@ -246,7 +246,7 @@ Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 26
                     spacing: 4
-                    opacity: model.isHovered ? 1.0 : 0.0
+                    opacity: model.isHovered || (!msgDelegate.isUser && model.versionCount > 1) ? 1.0 : 0.0
 
                     Behavior on opacity {
                         NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic }
@@ -255,6 +255,36 @@ Item {
                     Item {
                         visible: msgDelegate.isUser
                         Layout.fillWidth: true
+                    }
+
+                    // Versions made by Edit or Regenerate
+                    RowLayout {
+                        visible: !msgDelegate.isUser && model.versionCount > 1
+                        spacing: 0
+
+                        IconButton {
+                            iconName: "chevron_left"
+                            iconSize: 13
+                            buttonSize: 26
+                            tooltipText: "Previous version"
+                            enabled: model.versionNumber > 1
+                            onClicked: ChatVM.switchVersion(model.uid, -1)
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: model.versionNumber + " / " + model.versionCount
+                            color: Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                        }
+                        IconButton {
+                            iconName: "chevron_right"
+                            iconSize: 13
+                            buttonSize: 26
+                            tooltipText: "Next version"
+                            enabled: model.versionNumber < model.versionCount
+                            onClicked: ChatVM.switchVersion(model.uid, 1)
+                        }
                     }
 
                     IconButton {
@@ -273,7 +303,7 @@ Item {
                         buttonSize: 26
                         tooltipText: "Edit"
                         enabled: model.isHovered
-                        onClicked: ChatVM.editMessage(model.text)
+                        onClicked: ChatVM.editMessage(model.uid)
                     }
 
                     IconButton {
@@ -283,7 +313,7 @@ Item {
                         buttonSize: 26
                         tooltipText: "Regenerate"
                         enabled: model.isHovered
-                        onClicked: ChatVM.regenerateLast()
+                        onClicked: ChatVM.regenerateMessage(model.uid)
                     }
 
                     Item {

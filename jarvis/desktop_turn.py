@@ -54,11 +54,6 @@ def serialize_links(links):
              "local": isinstance(link.target, Path)} for link in links]
 
 
-def restore_links(rows):
-    return [SourceLink(row["label"], Path(row["target"]) if row["local"] else row["target"], row["location"])
-            for row in rows]
-
-
 class DesktopTurn:
     def __init__(self, turns, task_id, prompt, *, online=None, evidence_query=None,
                  mode="fast", tool_mode=None, on_event=None, turn_id=None, run_id=None,

@@ -306,23 +306,6 @@ class QtRuntimeAdapter(QObject):
             idempotency_key=idempotency_key,
         )
 
-    def submit_app_interaction_flow(
-        self,
-        interaction: Any,
-        text: str,
-        *,
-        turn_id: str | None = None,
-        run_id: str | None = None,
-        idempotency_key: str | None = None,
-    ) -> RunHandle:
-        return self.controller.submit_app_interaction_flow(
-            interaction,
-            text,
-            turn_id=turn_id,
-            run_id=run_id,
-            idempotency_key=idempotency_key,
-        )
-
     def submit_screen_review(
         self,
         turns: Any,

@@ -1,30 +1,14 @@
-"""Verification tests for Step 11B: graceful runtime failure recovery and Diagnostics & Tuning view.
+"""Recovery from runtime failures, and preset changes between turns.
 
-Verifies:
-- Simulated VRAM OOM recovery (safe fallback profile + structured error event + completion).
-- Simulated RAM OOM recovery and unavailable GPU acceleration -> CPU fallback.
-- Simulated inference backend crash recovery (bounded retry/fallback, never silent hang).
-- Preset switching between turns (immediate when idle, strictly deferred mid-turn).
-- One-click Restore Known-Good Defaults behavior.
-- PySide6 Diagnostics & Tuning view:
-  - Live hardware polling ONLY when view is open/visible (zero background polling when closed).
-  - Default conversation UI completely free of hardware telemetry.
-  - Phase 2B scrubbed diagnostic bundle export trigger.
-  - Zero inline setStyleSheet() in diagnostics_tuning.py.
+Covers simulated VRAM and RAM exhaustion, missing GPU acceleration, context overflow and
+backend crashes. Each must fall back or fail with a structured error, never hang.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
-import zipfile
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from PySide6.QtWidgets import QApplication, QLabel
 
 from jarvis.config import Config, Endpoint, JarvisError, Mode
 from jarvis.context_budget import estimate_messages_tokens
@@ -40,11 +24,6 @@ from jarvis.resource_governor import (
 from jarvis.runtime import Result, RuntimeRecoveryEvent
 from jarvis.runtime_events import EventEmitter, PhaseChangedEvent, RunErrorEvent
 from jarvis.state import State
-from jarvis.ui.diagnostics_tuning import DiagnosticsTuningView
-from jarvis.ui.layout_state import LayoutMode
-from jarvis.ui.shell import JarvisShellWindow, ShellContext
-from jarvis.ui.theme import ThemeManager
-from jarvis.ui.tokens import ThemeMode
 
 
 def _make_test_config(root: Path) -> Config:
@@ -333,197 +312,24 @@ class RuntimeFailureRecoveryTests(unittest.TestCase):
         self.assertEqual(context_overflow_sizes(JarvisError("exceeds the available context size")), (None, None))
 
 
-class DiagnosticsTuningViewTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication(sys.argv[:1])
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.config = _make_test_config(self.root)
-        self.theme_manager = ThemeManager(self.app, initial_mode=ThemeMode.LIGHT)
-        self.probe_calls = 0
-        self.hw_8g = simulate_hardware(
-            vram_total_mib=8188,
-            vram_free_mib=6529,
-            ram_total_mib=16384,
-            ram_available_mib=10240,
-            cpu_count=16,
-            gpu_name="NVIDIA GeForce RTX 4060 Laptop GPU",
-        )
-
-        def fake_probe():
-            self.probe_calls += 1
-            return self.hw_8g
-
-        self.fake_probe = fake_probe
-        self.governor = ResourceGovernor(
+class PresetTests(unittest.TestCase):
+    def test_preset_change_waits_for_the_running_turn(self):
+        governor = ResourceGovernor(
             profiles=(*DEFAULT_VALIDATED_PROFILES, *CANDIDATE_OPTIMIZATION_PROFILES),
-            hardware=self.hw_8g,
+            hardware=simulate_hardware(vram_total_mib=8188, vram_free_mib=6529, ram_total_mib=16384,
+                                       ram_available_mib=10240, cpu_count=16),
             workload=WorkloadState(),
-            probe_fn=fake_probe,
         )
-        self.context = ShellContext.create(
-            self.config,
-            governor=self.governor,
-            create_runtime=False,
-            auto_connect_quit=False,
-        )
-        self.window = JarvisShellWindow(
-            self.context,
-            self.theme_manager,
-            restore_state=False,
-        )
-        # Configure deterministic synchronous probe & fast timer for view testing.
-        self.view: DiagnosticsTuningView = self.window.diagnostics_view
-        self.view._async_probe = False
-        self.view._probe_fn = fake_probe
-        self.view._poll_timer.setInterval(120)
-
-    def tearDown(self):
-        self.window.close()
-        self.window.deleteLater()
-        self.app.processEvents()
-        self._tmp.cleanup()
-
-    def test_default_conversation_ui_free_of_hardware_telemetry_and_no_background_polling(self):
-        self.window.show()
-        self.app.processEvents()
-
-        # Default mode is Standard Conversation: workspace drawer is hidden.
-        self.assertEqual(self.window.layout_mode, LayoutMode.STANDARD_CONVERSATION)
-        self.assertFalse(self.window.workspace_drawer.isVisible())
-        self.assertFalse(self.view.isVisible())
-        self.assertFalse(self.view.is_polling_active)
-        self.assertEqual(self.probe_calls, 0)
-
-        # Verify default conversation UI (header + center conversation pane + sidebar) has zero hardware telemetry labels.
-        telemetry_tokens = ("VRAM", "MiB", "GiB", "RTX 4060", "CUDA", "KV cache", "GPU layers")
-        for container in (self.window.header_bar, self.window.center_panel, self.window.sidebar_panel):
-            for label in container.findChildren(QLabel):
-                text = label.text() or ""
-                for token in telemetry_tokens:
-                    self.assertNotIn(
-                        token,
-                        text,
-                        f"Hardware telemetry token {token!r} leaked into default UI label: {text!r}",
-                    )
-
-        # Even if workspace drawer opens on another tab ("tasks"), Diagnostics polling MUST remain off.
-        self.window.workspace_drawer.set_active_tab("tasks")
-        self.window.set_workspace_visible(True, animate=False)
-        self.app.processEvents()
-        self.assertFalse(self.view.is_polling_active)
-        self.assertEqual(self.probe_calls, 0)
-
-        # Opening Diagnostics & Tuning view activates live polling and samples hardware immediately.
-        self.window.open_settings_panel()
-        self.app.processEvents()
-        self.assertEqual(self.window.workspace_drawer.active_tab(), "diagnostics")
-        self.assertTrue(self.view.isVisible())
-        self.assertTrue(self.view.is_polling_active)
-        self.assertGreaterEqual(self.probe_calls, 1)
-        self.assertIn("RTX 4060", self.view.hw_gpu_label.text())
-        self.assertIn("GiB", self.view.hw_vram_label.text())
-
-        # Switching away or closing workspace drawer stops polling immediately.
-        probes_when_open = self.probe_calls
-        self.window.set_workspace_visible(False, animate=False)
-        self.app.processEvents()
-        self.assertFalse(self.view.is_polling_active)
-        self.assertEqual(self.probe_calls, probes_when_open)
-
-    def test_preset_switching_between_turns_and_restore_known_good_defaults(self):
-        self.window.show()
-        self.window.open_settings_panel()
-        self.app.processEvents()
-
-        # Only validated presets appear in the preset dropdown (no unvalidated candidates).
-        combo_ids = [self.view.preset_combo.itemData(i) for i in range(self.view.preset_combo.count())]
-        self.assertIn("gpu_8gb_balanced_4k", combo_ids)
-        self.assertIn("cpu_only_portable_4k", combo_ids)
-        for cand in CANDIDATE_OPTIMIZATION_PROFILES:
-            self.assertNotIn(cand.id, combo_ids)
-
-        # 1. Preset switch while idle applies immediately.
-        idx_iq4 = self.view.preset_combo.findData("gpu_8gb_iq4xs_4k")
-        self.assertGreaterEqual(idx_iq4, 0)
-        self.view.preset_combo.setCurrentIndex(idx_iq4)
-        dec_idle = self.view.apply_selected_preset()
-        self.assertIsNotNone(dec_idle)
-        self.assertEqual(dec_idle.status, "applied")
-        self.assertEqual(self.governor.active_profile.id, "gpu_8gb_iq4xs_4k")
-
-        # 2. Preset switch mid-turn is strictly deferred until between turns.
-        turn_id = self.governor.begin_turn("active-turn-1")
-        idx_cpu = self.view.preset_combo.findData("cpu_only_portable_4k")
-        self.view.preset_combo.setCurrentIndex(idx_cpu)
-        dec_mid = self.view.apply_selected_preset()
-        self.assertIsNotNone(dec_mid)
-        self.assertEqual(dec_mid.status, "deferred")
-        self.assertEqual(self.governor.active_profile.id, "gpu_8gb_iq4xs_4k")
-        self.assertEqual(self.governor.pending_profile.id, "cpu_only_portable_4k")
-        self.assertTrue(self.view.pending_profile_label.isVisible())
-
-        # Ending the turn applies the deferred preset automatically between turns.
-        end_dec = self.governor.end_turn(turn_id)
-        self.assertIsNotNone(end_dec)
-        self.assertEqual(end_dec.status, "applied")
-        self.assertEqual(self.governor.active_profile.id, "cpu_only_portable_4k")
-        self.view.sync_from_governor()
-        self.assertFalse(self.view.pending_profile_label.isVisible())
-
-        # 3. Advanced engine overrides apply custom settings.
-        self.view.context_spin.setValue(2048)
-        self.view.gpu_layers_spin.setValue(12)
-        self.view.kv_k_combo.setCurrentText("q8_0")
-        adv_dec = self.view.apply_advanced_settings()
-        self.assertIsNotNone(adv_dec)
-        self.assertEqual(adv_dec.status, "applied")
-        self.assertTrue(self.governor.is_custom_override)
-        self.assertEqual(self.governor.active_profile.context_size, 2048)
-        self.assertEqual(self.governor.active_profile.gpu_layers, 12)
-        self.assertEqual(self.governor.active_profile.kv_cache_k, "q8_0")
-
-        # 4. One-click Restore Known-Good Defaults resets everything to validated 8GB balanced default.
-        restore_dec = self.view.restore_known_good_defaults()
-        self.assertIsNotNone(restore_dec)
-        self.assertEqual(restore_dec.status, "applied")
-        self.assertFalse(self.governor.is_custom_override)
-        self.assertEqual(self.governor.active_profile.id, "gpu_8gb_balanced_4k")
-        self.assertEqual(self.view.context_spin.value(), 4096)
-        self.assertEqual(self.view.gpu_layers_spin.value(), 99)
-        self.assertEqual(self.view.kv_k_combo.currentText(), "f16")
-
-    def test_diagnostic_bundle_export_trigger_produces_scrubbed_zip(self):
-        # Record a sensitive-looking error to confirm scrubbing works through the UI trigger.
-        self.context.state.log_error(
-            "vram_oom",
-            "CUDA out of memory with token sk-secret1234567890abcdef",
-            detail="C:\\Users\\Alice\\secret\\model.gguf failed",
-        )
-        export_target = self.root / "exported-diagnostics.zip"
-        self.view._export_path_provider = lambda _suggested: export_target
-
-        report = self.view.export_scrubbed_bundle()
-        self.assertIsNotNone(report)
-        self.assertEqual(report.output_path, export_target)
-        self.assertTrue(export_target.is_file())
-        self.assertIn("governor.json", report.files)
-        self.assertIn("errors.json", report.files)
-        self.assertIn("manifest.json", report.files)
-
-        with zipfile.ZipFile(export_target, "r") as zf:
-            errors_text = zf.read("errors.json").decode("utf-8")
-            governor_text = zf.read("governor.json").decode("utf-8")
-        self.assertNotIn("sk-secret1234567890abcdef", errors_text)
-        self.assertNotIn("C:\\Users\\Alice", errors_text)
-        self.assertIn("gpu_8gb_balanced_4k", governor_text)
-
-    def test_zero_inline_setstylesheet_in_diagnostics_view(self):
-        source = Path("jarvis/ui/diagnostics_tuning.py").read_text(encoding="utf-8")
-        self.assertNotIn("setStyleSheet(", source)
+        validated = {profile.id for profile in governor.validated_profiles()}
+        self.assertIn("gpu_8gb_balanced_4k", validated)
+        self.assertFalse(validated & {profile.id for profile in CANDIDATE_OPTIMIZATION_PROFILES})
+        self.assertEqual(governor.select_preset("gpu_8gb_iq4xs_4k").status, "applied")
+        turn_id = governor.begin_turn("active-turn-1")
+        self.assertEqual(governor.select_preset("cpu_only_portable_4k").status, "deferred")
+        self.assertEqual(governor.active_profile.id, "gpu_8gb_iq4xs_4k")
+        self.assertEqual(governor.pending_profile.id, "cpu_only_portable_4k")
+        self.assertEqual(governor.end_turn(turn_id).status, "applied")
+        self.assertEqual(governor.active_profile.id, "cpu_only_portable_4k")
 
 
 if __name__ == "__main__":

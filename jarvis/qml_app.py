@@ -15,21 +15,24 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl, Slot
+from PySide6.QtCore import QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QGuiApplication, QWindow
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterSingletonType
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog
 
+from .app_context import ShellContext
 from .qml_bridge.app_state import AppState
 from .qml_bridge.chat_vm import ChatVM
 from .qml_bridge.composer_vm import ComposerVM
-from .ui.shell import ShellContext
+from .qml_bridge.knowledge_auto_sync import KnowledgeAutoSync
+from .qml_bridge.overlay_vm import OverlayVM
+from .qml_bridge.workspace_vm import WorkspaceVM
 from .ui.frameless_snap import enable_native_snap
+from .ui.power_events import PowerEventFilter
 from .ui.system_tray import JarvisSystemTray, app_icon
-from .ui.theme import ThemeManager
-from .ui.tokens import ThemeMode
-from .ui.windows_native import Win32PowerDeviceMonitor
+from .ui.theme import apply_theme
+from .ui.tokens import DARK_THEME, LIGHT_THEME
 
 QML_DIR = Path(__file__).resolve().parent / "qml"
 MAIN_QML = QML_DIR / "Main.qml"
@@ -104,21 +107,21 @@ def restore_window_layout(window: QWindow, app_state: AppState) -> None:
 
 @dataclass
 class QmlShellSession:
-    """Owns the QQmlApplicationEngine, view-models, tray, and native monitors."""
+    """Owns the QQmlApplicationEngine, view-models and tray."""
 
     engine: QQmlApplicationEngine
     context: ShellContext
     app_state: AppState
     chat_vm: ChatVM
     composer_vm: ComposerVM
-    workspace_vm: Any = None
-    overlay_vm: Any = None
+    workspace_vm: WorkspaceVM
+    overlay_vm: OverlayVM
     tray: JarvisSystemTray | None = None
-    power_monitor: Win32PowerDeviceMonitor | None = None
     root_window: QWindow | None = None
     warnings: list[str] | None = None
     knowledge_auto_sync: Any = None
     native_snap: Any = None
+    power_events: Any = None
     layout_saver: Any = None
 
     def show(self) -> None:
@@ -133,10 +136,8 @@ class QmlShellSession:
 
     def start_knowledge_auto_sync(self, **options: Any) -> None:
         """Index changes in knowledge folders as they happen."""
-        if self.knowledge_auto_sync is not None or self.workspace_vm is None or self.context.state is None:
+        if self.knowledge_auto_sync is not None:
             return
-        from .qml_bridge.knowledge_auto_sync import KnowledgeAutoSync
-
         self.knowledge_auto_sync = KnowledgeAutoSync(self.workspace_vm, self.context.state, **options)
         self.knowledge_auto_sync.start()
 
@@ -153,10 +154,13 @@ class QmlShellSession:
             if app is not None:
                 app.removeNativeEventFilter(self.native_snap)
             self.native_snap = None
+        if self.power_events is not None:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self.power_events)
+            self.power_events = None
         if self.tray is not None:
             self.tray.cleanup()
-        if self.power_monitor is not None:
-            self.power_monitor.uninstall()
         self.engine.deleteLater()
 
 
@@ -196,34 +200,15 @@ def create_qml_shell(
     chat_vm = ChatVM(context=context, app_state=app_state)
     composer_vm = ComposerVM(context=context, app_state=app_state, chat_vm=chat_vm)
 
-    # Optional VMs (Phases 3 & 4) — imported lazily if present so Phase 1 stays self-contained
-    workspace_vm: Any = None
-    overlay_vm: Any = None
-    try:
-        from .qml_bridge.workspace_vm import WorkspaceVM
-        workspace_vm = WorkspaceVM(context=context, app_state=app_state, chat_vm=chat_vm)
-    except ImportError:
-        pass
-    try:
-        from .qml_bridge.overlay_vm import OverlayVM
-        overlay_vm = OverlayVM(
-            context=context,
-            app_state=app_state,
-            chat_vm=chat_vm,
-            composer_vm=composer_vm,
-            workspace_vm=workspace_vm,
-        )
-    except ImportError:
-        pass
+    workspace_vm = WorkspaceVM(context=context, app_state=app_state, chat_vm=chat_vm)
+    overlay_vm = OverlayVM(context=context, app_state=app_state, chat_vm=chat_vm, composer_vm=composer_vm)
 
     # Guardrail 6: Register singleton instances cleanly on the engine.
     engine.setExternalSingletonInstance("Jarvis.Bridge", "AppState", app_state)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "ChatVM", chat_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "ComposerVM", composer_vm)
-    if workspace_vm is not None:
-        engine.setExternalSingletonInstance("Jarvis.Bridge", "WorkspaceVM", workspace_vm)
-    if overlay_vm is not None:
-        engine.setExternalSingletonInstance("Jarvis.Bridge", "OverlayVM", overlay_vm)
+    engine.setExternalSingletonInstance("Jarvis.Bridge", "WorkspaceVM", workspace_vm)
+    engine.setExternalSingletonInstance("Jarvis.Bridge", "OverlayVM", overlay_vm)
 
     # Wire native file/folder pickers for QML composer and knowledge actions
     def _on_attach_file_requested() -> None:
@@ -233,16 +218,26 @@ def create_qml_shell(
 
     composer_vm.attachFileRequested.connect(_on_attach_file_requested)
 
-    if workspace_vm is not None and hasattr(workspace_vm, "selectKnowledgeFolderRequested"):
-        def _on_select_knowledge_folder() -> None:
-            chosen = QFileDialog.getExistingDirectory(None, "Add Project Knowledge Folder")
-            if chosen:
-                if hasattr(workspace_vm, "addKnowledgeFolder"):
-                    workspace_vm.addKnowledgeFolder(chosen)
-                else:
-                    workspace_vm.setKnowledgeFolder(chosen)
+    def _on_select_knowledge_folder() -> None:
+        chosen = QFileDialog.getExistingDirectory(None, "Add Project Knowledge Folder")
+        if chosen:
+            workspace_vm.addKnowledgeFolder(chosen)
 
-        workspace_vm.selectKnowledgeFolderRequested.connect(_on_select_knowledge_folder)
+    workspace_vm.selectKnowledgeFolderRequested.connect(_on_select_knowledge_folder)
+
+    def _on_select_code_folder() -> None:
+        chosen = QFileDialog.getExistingDirectory(None, "Choose the Project to Edit", workspace_vm.codeFolder)
+        if chosen:
+            workspace_vm.setCodeFolder(chosen)
+
+    workspace_vm.selectCodeFolderRequested.connect(_on_select_code_folder)
+
+    def _on_export_diagnostics(suggested: str) -> None:
+        chosen, _ = QFileDialog.getSaveFileName(None, "Save Diagnostics Report", suggested, "Zip file (*.zip)")
+        if chosen:
+            workspace_vm.exportDiagnostics(chosen)
+
+    workspace_vm.exportDiagnosticsRequested.connect(_on_export_diagnostics)
 
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     roots = engine.rootObjects()
@@ -250,17 +245,17 @@ def create_qml_shell(
 
     if root_window is not None:
         root_window.setIcon(app_icon())
+        overlay_vm.attach_window(root_window)
         restore_window_layout(root_window, app_state)
         if not show_window:
             root_window.setVisible(False)
         elif app_state.window_layout.get("maximized"):
             root_window.showMaximized()
-        mica_ok = apply_windows_dwm_style(
+        apply_windows_dwm_style(
             root_window,
             dark=(app_state.themeMode != "light"),
             enable_mica=enable_mica,
         )
-        app_state.set_mica_enabled(mica_ok)
 
         def _on_theme_changed() -> None:
             apply_windows_dwm_style(
@@ -274,8 +269,9 @@ def create_qml_shell(
     # System tray integration (requires QApplication)
     tray: JarvisSystemTray | None = None
     if enable_system_tray and isinstance(qt_app, QApplication):
-        tm = ThemeManager(qt_app, initial_mode=ThemeMode.DARK if theme_mode != "light" else ThemeMode.LIGHT)
-        tray = JarvisSystemTray(theme_manager=tm, create_native_tray=True)
+        tokens = LIGHT_THEME if theme_mode == "light" else DARK_THEME
+        apply_theme(qt_app, tokens)
+        tray = JarvisSystemTray(tokens)
         tray.show()
 
         def _toggle_visibility() -> None:
@@ -303,12 +299,7 @@ def create_qml_shell(
                 root_window.show()
                 root_window.raise_()
                 root_window.requestActivate()
-            if overlay_vm is not None and hasattr(overlay_vm, "openPalette"):
-                overlay_vm.openPalette()
-
-        def _open_voice() -> None:
-            if overlay_vm is not None and hasattr(overlay_vm, "triggerVoiceHud"):
-                overlay_vm.triggerVoiceHud()
+            overlay_vm.openPalette()
 
         def _exit_app() -> None:
             tray.cleanup()
@@ -318,7 +309,7 @@ def create_qml_shell(
         tray.toggle_visibility_requested.connect(_toggle_visibility)
         tray.summon_compact_requested.connect(_summon_compact)
         tray.open_palette_requested.connect(_open_palette)
-        tray.open_voice_requested.connect(_open_voice)
+        tray.open_voice_requested.connect(overlay_vm.triggerVoiceHud)
         tray.exit_requested.connect(_exit_app)
 
         app_state.runtimeStatusChanged.connect(
@@ -327,6 +318,12 @@ def create_qml_shell(
 
     # Native resize frame and Aero Snap for the frameless window (Windows only).
     native_snap = enable_native_snap(root_window) if root_window is not None and show_window else None
+
+    power_events: PowerEventFilter | None = None
+    if sys.platform == "win32" and qt_app is not None:
+        power_events = PowerEventFilter(context.adapter.on_voice_system_suspend,
+                                        context.adapter.on_voice_system_resume)
+        qt_app.installNativeEventFilter(power_events)
 
     # Save the window's place shortly after it stops moving, so a crash does not lose it.
     layout_saver: QTimer | None = None
@@ -340,10 +337,6 @@ def create_qml_shell(
                         root_window.windowStateChanged):
             changed.connect(layout_saver.start)
 
-    power_monitor: Win32PowerDeviceMonitor | None = None
-    if qt_app is not None:
-        power_monitor = Win32PowerDeviceMonitor(app=qt_app, auto_install=(sys.platform == "win32"))
-
     session = QmlShellSession(
         engine=engine,
         context=context,
@@ -353,10 +346,10 @@ def create_qml_shell(
         workspace_vm=workspace_vm,
         overlay_vm=overlay_vm,
         tray=tray,
-        power_monitor=power_monitor,
         root_window=root_window,
         warnings=warnings,
         native_snap=native_snap,
+        power_events=power_events,
         layout_saver=layout_saver,
     )
 

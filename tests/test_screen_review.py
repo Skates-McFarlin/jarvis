@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from ctypes import c_int, wintypes
+from ctypes import wintypes
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,7 +19,6 @@ from PIL import Image
 from jarvis.config import Config, JarvisError
 from jarvis.runtime import Llama, Result
 from jarvis.screen_capture import Capture, DesktopCapture, Frame, Rect, capture_bounds, physical_pixels
-from jarvis.screen_desktop import Hotkey
 from jarvis.screen_ocr import windows_ocr
 from jarvis.screen_review import ScreenReview, VisionModel, capture_before, png_bytes
 from jarvis.state import State
@@ -258,28 +257,6 @@ class ScreenshotTests(unittest.TestCase):
         with physical_pixels(user):
             self.assertTrue(compare(current(), wintypes.HANDLE(-4)))
         self.assertTrue(compare(current(), original))
-
-    @unittest.skipUnless(sys.platform == "win32", "Win32 hotkey requires Windows.")
-    def test_windows_hotkey_message(self):
-        user = DesktopCapture().user
-        events, stop = Queue(), threading.Event()
-        hotkey = Hotkey(events, stop)
-        post = user.PostThreadMessageW
-        post.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        post.restype = c_int
-        try:
-            event, value = events.get(timeout=2)
-            if event == "hotkey_status":
-                self.skipTest(value)
-            self.assertEqual(event, "hotkey_ready")
-            deadline = time.monotonic() + 2
-            while not post(hotkey.thread.native_id, 0x0312, 1, 0) and time.monotonic() < deadline:
-                time.sleep(0.025)
-            event, value = events.get(timeout=2)
-            self.assertEqual(event, "hotkey")
-        finally:
-            stop.set()
-            hotkey.thread.join(2)
 
     @unittest.skipUnless(os.environ.get("JARVIS_LIVE_SCREEN") == "1", "Opt in to displaying a synthetic MSS fixture.")
     def test_real_mss_selected_window_and_monitor(self):

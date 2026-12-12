@@ -20,7 +20,6 @@ from .memory import SCHEMA as MEMORY_SCHEMA
 
 
 CURRENT_SQLITE_SCHEMA_VERSION = 2
-CURRENT_SETTINGS_SCHEMA_VERSION = 2
 
 
 PHASE1_CORE_SCHEMA = """
@@ -408,99 +407,3 @@ def migrate_sqlite(
         applied=tuple(applied),
         backup_path=backup_path,
     )
-
-
-def migrate_json_file(
-    path: Path,
-    *,
-    target_version: int,
-    migrations: dict[int, Callable[[dict[str, Any]], dict[str, Any]]],
-    default_factory: Callable[[], dict[str, Any]] = dict,
-) -> tuple[dict[str, Any], Path | None]:
-    """Load and migrate a versioned JSON file atomically with backup/rollback on failure."""
-    target = Path(path)
-    if not target.exists():
-        data = default_factory()
-        data["schema_version"] = target_version
-        return data, None
-
-    try:
-        raw_text = target.read_text(encoding="utf-8")
-        parsed = json.loads(raw_text)
-    except (OSError, ValueError) as exc:
-        corrupt_backup = target.parent / f"{target.name}.corrupt.{_utc_stamp()}"
-        try:
-            shutil.copy2(target, corrupt_backup)
-        except OSError:
-            corrupt_backup = None
-        raise PersistenceError(
-            "corrupt_json",
-            f"The settings file {target.name} is corrupted and could not be loaded.",
-            detail=str(exc),
-            recoverable=True,
-            backup_path=str(corrupt_backup) if corrupt_backup else None,
-        ) from exc
-
-    if not isinstance(parsed, dict):
-        corrupt_backup = target.parent / f"{target.name}.corrupt.{_utc_stamp()}"
-        try:
-            shutil.copy2(target, corrupt_backup)
-        except OSError:
-            corrupt_backup = None
-        raise PersistenceError(
-            "corrupt_json",
-            f"The settings file {target.name} has an invalid top-level format.",
-            detail=f"Expected JSON object, got {type(parsed).__name__}",
-            recoverable=True,
-            backup_path=str(corrupt_backup) if corrupt_backup else None,
-        )
-
-    current_version = parsed.get("schema_version", 1)
-    if type(current_version) is not int or current_version < 1:
-        raise PersistenceError(
-            "corrupt_json",
-            f"The settings file {target.name} has an invalid schema_version.",
-            detail=f"schema_version={current_version!r}",
-            recoverable=True,
-        )
-    if current_version > target_version:
-        raise PersistenceError(
-            "schema_version_unsupported",
-            f"The settings file {target.name} uses newer schema version {current_version}.",
-            detail=f"file_version={current_version}, supported={target_version}",
-            recoverable=False,
-        )
-    if current_version == target_version and "schema_version" in parsed:
-        return parsed, None
-
-    backup_path = target.parent / f"{target.name}.bak.v{current_version}.{_utc_stamp()}"
-    atomic_write_text(backup_path, raw_text, encoding="utf-8")
-
-    working = json.loads(raw_text)
-    try:
-        version = current_version
-        while version < target_version:
-            next_version = version + 1
-            step = migrations.get(next_version)
-            if step is not None:
-                working = step(working)
-                if not isinstance(working, dict):
-                    raise ValueError(f"JSON migration to v{next_version} must return a dict.")
-            working["schema_version"] = next_version
-            version = next_version
-        working["schema_version"] = target_version
-        atomic_write_json(target, working)
-    except BaseException as exc:
-        try:
-            atomic_write_text(target, raw_text, encoding="utf-8")
-        except OSError:
-            pass
-        raise PersistenceError(
-            "migration_failed",
-            f"Migration of {target.name} failed and was rolled back.",
-            detail=f"{type(exc).__name__}: {exc}",
-            recoverable=True,
-            backup_path=str(backup_path),
-        ) from exc
-
-    return working, backup_path

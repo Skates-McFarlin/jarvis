@@ -29,7 +29,7 @@ from .context_budget import (
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, wrap_untrusted
 from .routing import normalize_interaction_mode
 from .runtime import Result
-from .screen_capture import Capture, DesktopCapture, Rect
+from .screen_capture import DesktopCapture, Frame, Rect
 from .screen_ocr import windows_ocr
 from .tool_schema import Strict, ToolError, strict_json
 
@@ -313,7 +313,9 @@ class ScreenReview:
         status = "error"
         try:
             check_screen(deadline, cancel)
-            frame = capture_before(lambda: self.capture or DesktopCapture(), request, deadline, cancel)
+            # The window takes the picture itself, so it can step out of the way first.
+            frame = request if isinstance(request, Frame) else capture_before(
+                lambda: self.capture or DesktopCapture(), request, deadline, cancel)
             if self.on_capture is not None:
                 self.on_capture()
             result = self.analyze(frame, question, deadline, ocr_seconds, edge, cancel, ocr_only, mode=mode)

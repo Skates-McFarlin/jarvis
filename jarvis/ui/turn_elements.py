@@ -1,48 +1,14 @@
-"""Rich turn element models, DPI-aware image thumbnail cache, and in-conversation search.
-
-Supports Step 5B rich transcript elements while preserving Step 5A virtualization
-invariants (zero setIndexWidget(), bounded LRU caches, no QWebEngineView).
-"""
+"""Citations, tool activity and approval cards attached to a chat message."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
-from uuid import uuid4
+from typing import Any, Literal
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QImage, QPixmap
-
-from ..runtime_events import PermissionRequestedEvent, ToolProgressEvent
+from ..runtime_events import PermissionRequestedEvent
 
 PermissionStatus = Literal["pending", "approved", "denied", "canceled"]
-
-
-@dataclass(frozen=True, slots=True)
-class BranchMeta:
-    """Persisted turn lineage metadata for sibling branch navigation."""
-
-    turn_db_id: int | None = None
-    parent_turn_id: int | None = None
-    sibling_ids: tuple[int, ...] = ()
-    sibling_index: int = 0
-    sibling_count: int = 1
-
-    @property
-    def has_siblings(self) -> bool:
-        return self.sibling_count > 1 and len(self.sibling_ids) > 1
-
-    def prev_sibling_id(self) -> int | None:
-        if not self.has_siblings or self.sibling_index <= 0:
-            return None
-        return self.sibling_ids[self.sibling_index - 1]
-
-    def next_sibling_id(self) -> int | None:
-        if not self.has_siblings or self.sibling_index + 1 >= len(self.sibling_ids):
-            return None
-        return self.sibling_ids[self.sibling_index + 1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,108 +46,6 @@ class CitationItem:
         return cls(label=label or target, target=target, location=location, is_local=is_local)
 
 
-@dataclass(slots=True)
-class ImageAttachment:
-    """Image or screenshot attachment rendered with DPI-aware thumbnail scaling."""
-
-    attachment_id: str
-    title: str
-    path: str = ""
-    image_bytes: bytes = b""
-    caption: str = ""
-    width: int = 0
-    height: int = 0
-    is_screenshot: bool = False
-    regions_summary: str = ""
-
-    @classmethod
-    def create(
-        cls,
-        title: str,
-        *,
-        path: str | Path = "",
-        image_bytes: bytes = b"",
-        caption: str = "",
-        width: int = 0,
-        height: int = 0,
-        is_screenshot: bool = False,
-        regions_summary: str = "",
-        attachment_id: str | None = None,
-    ) -> ImageAttachment:
-        return cls(
-            attachment_id=attachment_id or uuid4().hex,
-            title=title,
-            path=str(path) if path else "",
-            image_bytes=image_bytes,
-            caption=caption,
-            width=width,
-            height=height,
-            is_screenshot=is_screenshot,
-            regions_summary=regions_summary,
-        )
-
-    @classmethod
-    def from_screen_result(
-        cls,
-        result: Any,
-        *,
-        image_bytes: bytes = b"",
-        image_path: str | Path = "",
-        title: str = "Screenshot capture",
-    ) -> ImageAttachment:
-        regions = getattr(result, "regions", None) or {}
-        region_count = len(regions)
-        source = str(getattr(result, "source", "none") or "none")
-        caption = f"Source: {source}"
-        if region_count:
-            caption += f" · {region_count} regions"
-        audit_path = getattr(result, "audit_path", None)
-        return cls.create(
-            title=title,
-            path=str(image_path or ""),
-            image_bytes=image_bytes,
-            caption=caption,
-            is_screenshot=True,
-            regions_summary=f"{region_count} indexed regions" if region_count else "",
-            attachment_id=f"screen-{audit_path.stem}" if isinstance(audit_path, Path) else None,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class ArtifactCard:
-    """Generated artifact card clickable to open in the secondary workspace drawer."""
-
-    artifact_id: str
-    title: str
-    path: str = ""
-    kind: str = "file"
-    summary: str = ""
-    content: str = ""
-    tab_key: str = "artifacts"
-
-    @classmethod
-    def create(
-        cls,
-        title: str,
-        *,
-        path: str | Path = "",
-        kind: str = "file",
-        summary: str = "",
-        content: str = "",
-        tab_key: str = "artifacts",
-        artifact_id: str | None = None,
-    ) -> ArtifactCard:
-        return cls(
-            artifact_id=artifact_id or uuid4().hex,
-            title=title,
-            path=str(path) if path else "",
-            kind=kind,
-            summary=summary,
-            content=content,
-            tab_key=tab_key,
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class ToolActivityItem:
     """One recorded tool execution step from ToolFlow / ToolProgressEvent."""
@@ -191,16 +55,6 @@ class ToolActivityItem:
     status: str = ""
     target: str = ""
     detail: str = ""
-
-    @classmethod
-    def from_progress_event(cls, event: ToolProgressEvent) -> ToolActivityItem:
-        return cls(
-            tool=event.tool or "tool",
-            stage=event.stage or "",
-            status=event.status or "",
-            target=event.target or "",
-            detail=event.detail or "",
-        )
 
 
 @dataclass(slots=True)
@@ -212,16 +66,6 @@ class ToolActivitySummary:
 
     def add_item(self, item: ToolActivityItem) -> None:
         self.items.append(item)
-
-    def summary_label(self) -> str:
-        if not self.items:
-            return "Tool activity"
-        last = self.items[-1]
-        tool_name = last.tool.replace("_", " ")
-        count = len(self.items)
-        noun = "step" if count == 1 else "steps"
-        status = f" ({last.status})" if last.status else ""
-        return f"Tool activity · {count} {noun} · {tool_name}{status}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,161 +169,3 @@ class PermissionCard:
             gate_notes=tuple(getattr(event, "gate_notes", ()) or ()),
             requires_confirmation=bool(getattr(event, "requires_confirmation", True)),
         )
-
-    @property
-    def is_pending(self) -> bool:
-        return self.status == "pending"
-
-    def combined_diff(self) -> str:
-        if self.file_changes:
-            return "\n\n".join(ch.diff_text for ch in self.file_changes if ch.diff_text)
-        return self.details
-
-
-# ---------------------------------------------------------------------------
-# Bounded DPI-Aware Image Thumbnail Cache
-# ---------------------------------------------------------------------------
-class BoundedImageCache:
-    """LRU cache producing crisp DPI-scaled QPixmaps for image/screenshot attachments."""
-
-    def __init__(self, maxsize: int = 32) -> None:
-        self._maxsize = max(4, int(maxsize))
-        self._cache: OrderedDict[tuple[str, int, int, float], QPixmap | None] = OrderedDict()
-
-    def get_thumbnail(
-        self,
-        attachment: ImageAttachment,
-        max_logical_w: int,
-        max_logical_h: int,
-        dpr: float = 1.0,
-    ) -> QPixmap | None:
-        safe_dpr = max(1.0, round(float(dpr), 2))
-        key = (attachment.attachment_id, int(max_logical_w), int(max_logical_h), safe_dpr)
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
-
-        image = QImage()
-        if attachment.image_bytes:
-            image.loadFromData(attachment.image_bytes)
-        elif attachment.path:
-            p = Path(attachment.path)
-            if p.is_file():
-                image.load(str(p))
-
-        pixmap: QPixmap | None = None
-        if not image.isNull():
-            if attachment.width <= 0:
-                attachment.width = image.width()
-            if attachment.height <= 0:
-                attachment.height = image.height()
-            phys_w = max(1, int(round(max_logical_w * safe_dpr)))
-            phys_h = max(1, int(round(max_logical_h * safe_dpr)))
-            scaled = image.scaled(
-                QSize(phys_w, phys_h),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            pixmap = QPixmap.fromImage(scaled)
-            pixmap.setDevicePixelRatio(safe_dpr)
-
-        self._cache[key] = pixmap
-        while len(self._cache) > self._maxsize:
-            self._cache.popitem(last=False)
-        return pixmap
-
-    def clear(self) -> None:
-        self._cache.clear()
-
-    def __len__(self) -> int:
-        return len(self._cache)
-
-
-# ---------------------------------------------------------------------------
-# In-Conversation Search State
-# ---------------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
-class SearchMatch:
-    """One case-insensitive match inside a transcript message."""
-
-    row: int
-    uid: str
-    start: int
-    length: int
-
-
-class TranscriptSearchState:
-    """Maintains in-conversation search query, matches, and active match navigation."""
-
-    def __init__(self) -> None:
-        self._query: str = ""
-        self._matches: list[SearchMatch] = []
-        self._active_index: int = -1
-        self._rows_with_matches: set[int] = set()
-
-    @property
-    def query(self) -> str:
-        return self._query
-
-    @property
-    def matches(self) -> tuple[SearchMatch, ...]:
-        return tuple(self._matches)
-
-    @property
-    def match_count(self) -> int:
-        return len(self._matches)
-
-    @property
-    def active_index(self) -> int:
-        return self._active_index
-
-    def active_match(self) -> SearchMatch | None:
-        if 0 <= self._active_index < len(self._matches):
-            return self._matches[self._active_index]
-        return None
-
-    def has_match_in_row(self, row: int) -> bool:
-        return row in self._rows_with_matches
-
-    def update(self, query: str, messages: Sequence[Any]) -> int:
-        self._query = query
-        self._matches.clear()
-        self._rows_with_matches.clear()
-        needle = query.strip().casefold()
-        if not needle:
-            self._active_index = -1
-            return 0
-        needle_len = len(needle)
-        for row, msg in enumerate(messages):
-            haystack = (getattr(msg, "text", "") or "").casefold()
-            uid = str(getattr(msg, "uid", ""))
-            pos = 0
-            while True:
-                found = haystack.find(needle, pos)
-                if found < 0:
-                    break
-                self._matches.append(SearchMatch(row=row, uid=uid, start=found, length=needle_len))
-                self._rows_with_matches.add(row)
-                pos = found + needle_len
-        self._active_index = 0 if self._matches else -1
-        return len(self._matches)
-
-    def next_match(self) -> SearchMatch | None:
-        if not self._matches:
-            self._active_index = -1
-            return None
-        self._active_index = (self._active_index + 1) % len(self._matches)
-        return self._matches[self._active_index]
-
-    def prev_match(self) -> SearchMatch | None:
-        if not self._matches:
-            self._active_index = -1
-            return None
-        self._active_index = (self._active_index - 1) % len(self._matches)
-        return self._matches[self._active_index]
-
-    def clear(self) -> None:
-        self._query = ""
-        self._matches.clear()
-        self._rows_with_matches.clear()
-        self._active_index = -1

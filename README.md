@@ -9,10 +9,10 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Chat with local models.** Switch between models in the app and download new ones from the model picker. Jarvis picks settings that fit your graphics card and memory.
 - **Answer from your files.** Add folders of documents or code. Jarvis searches by meaning and by keyword, cites the file and lines it used, and re-indexes when you edit.
 - **Remember what matters.** Durable project facts keep their source and history. Conflicting facts are flagged for you to resolve.
-- **Work by voice.** Push to talk, with speech recognition and speech output running locally.
-- **Read your screen.** Capture a window and ask about it using Windows text recognition or a local vision model.
-- **Ask before acting.** File edits are shown as diffs for approval, and tools are limited to folders you choose.
-- **Search the web, if you want.** Cited sources, no account or API key needed. Choose Offline to skip it.
+- **Work by voice.** Push to talk or say "Hey Jarvis", with speech recognition and speech output running locally.
+- **Read your screen.** Capture a window or monitor and ask about it using Windows text recognition or a local vision model.
+- **Ask before acting.** Describe a code change and Jarvis shows it as a diff for approval before it touches a file. Tools are limited to folders you choose.
+- **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
 
 ## Requirements
@@ -59,8 +59,12 @@ Type a message and press **Enter**. **Shift+Enter** starts a new line.
 | --- | --- |
 | Ctrl+K | Command palette |
 | Ctrl+N | New conversation |
-| Ctrl+Shift+F9 | Push to talk |
-| Ctrl+Alt+Shift+S | Capture the screen |
+| Ctrl+Shift+F9 | Start talking, then press again to send |
+| Ctrl+Alt+Shift+S | Ask about the window behind Jarvis |
+
+Point to a message to edit it, or to a reply to regenerate it. The old version is kept, and the arrows under the reply switch between versions.
+
+The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, open **Diffs**, choose a project folder and describe the change.
 
 To delete a chat, point to it in the history list and click the bin icon. Deleted chats cannot be restored.
 
@@ -70,7 +74,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 
 ### Optional features
 
-- **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#windows-voice-tray).
+- **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#voice).
 - **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
 - **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail.
 
@@ -110,13 +114,13 @@ Jarvis also has a full command line:
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite uses fake model servers, so it needs no model or API key. It takes about 20 minutes and briefly opens test windows.
+The suite uses fake model servers, so it needs no model or API key. It takes about four minutes.
 
 | Folder | Contents |
 | --- | --- |
 | `jarvis/` | Core logic: turns, routing, knowledge, memory, tools and model management |
 | `jarvis/qml/`, `jarvis/qml_bridge/` | The desktop window and the code behind it |
-| `jarvis/ui/` | Shared interface components and the earlier interface |
+| `jarvis/ui/` | List models, Markdown rendering, theme colours and the tray icon used by the window |
 | `tests/`, `fixtures/` | Tests and their made-up data |
 
 Jarvis is a personal project and has been tested on one Windows 11 laptop. It is not affiliated with Marvel or any product of the same name.

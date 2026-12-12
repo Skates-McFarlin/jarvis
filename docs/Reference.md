@@ -4,8 +4,6 @@ Detailed behaviour, configuration and command line use. Start with the [README](
 
 Run the commands from the Jarvis folder. After using the installer, replace `py -3.11` with `.\.venv\Scripts\python.exe`.
 
-Jarvis opens as a single dark window. The **Workspace**, **Windows apps**, **Screen** and **Voice** panels described below belong to the earlier interface, which you can open with `.\.venv\Scripts\python.exe -m jarvis.desktop_app`.
-
 ## Try it without a model
 
 Run these commands from the Jarvis folder in PowerShell. The tool layer uses pinned Pydantic dependencies. The recorded inference baseline used CPython 3.11.0 and SQLite 3.38.4.
@@ -50,23 +48,19 @@ Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `loca
 
 ## Review changes to a local project
 
-Open **Knowledge → Workspace** from the Jarvis tray, choose a project folder, and enter a goal. **Inspect and preview** reads small source ranges and prepares the diff. Review the proposed changes and project checks, then select **Approve and run**. **Stop** dismisses an unapproved preview or cancels the current operation. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
+Open **Diffs & Approvals**, choose the project folder, describe the change and press **Propose edits**. Nothing is written until you approve the diff. **Stop** ends the run. The result stays in the panel and in the task's chat.
 
-After approval, Jarvis runs only common test, lint and build commands from programs installed on your PATH, such as `pytest -q` or `npm run lint`. These run your project's own code. Anything else is listed as a manual check for you to run, including inline code, package downloads and programs given by path.
-
-Use the same workflow from a terminal with a local text model running.
+The same review is available from a terminal with a local text model running. Jarvis reads small source ranges, shows the proposed diff and project checks, and asks before it changes anything. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
 
 ```powershell
 py -3.11 -X utf8 -m jarvis workspace 'C:\Projects\sample' 'Fix the mismatch between the config and the UI'
 ```
 
+After approval, Jarvis runs only common test, lint and build commands from programs installed on your PATH, such as `pytest -q` or `npm run lint`. These run your project's own code. Anything else is listed as a manual check for you to run, including inline code, package downloads and programs given by path.
+
 The workspace tools read UTF-8 source inside the selected local folder. Git inspection supports a standalone checkout selected at its root. Approvals apply to existing files and exact replacements. Jarvis compares the current file bytes with the inspected version before editing. Close an editor's exclusive lock and inspect again if an approved file is busy. The built-in Python source check validates syntax and named imports from local modules using a bounded source snapshot. Project-specific commands such as `pytest` are shown for manual execution when Jarvis cannot enforce their scope.
 
-## Try Windows app interaction
-
-Open **Knowledge → Windows apps** and select **Jarvis Settings Test**. Enter a display name and choose **Inspect and preview**. Jarvis opens the local test app, reads its current display name, and shows the window and planned actions. **Approve and run** enters the value, saves it, closes and reopens the app, and reads the saved value through Windows UI Automation. **Stop** stays available during the workflow. If a window changes, a control is missing or ambiguous, or a dialog appears, Jarvis pauses and lists the completed actions. **Review selected window** opens that window in the screenshot and OCR workflow.
-
-The release replay exercises the desktop controls and the workspace CLI. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured Qwen server is running to measure real inference.
+The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured Qwen server is running to measure real inference.
 
 ```powershell
 py -3.11 -X utf8 -m tests.workflow_regression --out .jarvis/release.json
@@ -199,15 +193,15 @@ Only standalone public terms belong in a search. Jarvis builds its default query
 
 The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. Web evidence and search turns stay out of saved task history and durable memory. Tool events record route and outcome codes.
 
-Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. The Windows Knowledge panel handles local files. Voice and desktop chat clients can use this same turn entry point.
+Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. Voice and desktop chat use this same turn entry point.
 
 For a no-network run, copy the config to a temporary file in the project folder and set `[search].provider = "fixture"`. The fixture question `What is the current Cedar Ferry fare?` uses synthetic evidence. Run `py -3.11 -X utf8 -m unittest tests.test_web_search -v` to test the CLI against the deterministic provider and model-response fixtures without credentials or model weights.
 
 ## Windows screenshot review
 
-Open **Jarvis.pyw** and click **Screen**. Select a visible window or monitor, choose **Preview capture**, and inspect the image before choosing **Use this capture**. To capture the foreground window, focus it and press **Ctrl+Alt+Shift+S**. The panel displays the registered shortcut if Windows requires the fallback. While a review is running, press the shortcut again or click **Cancel**.
+Click the camera icon next to the message box and choose a window or monitor. With the Jarvis window focused, **Ctrl+Alt+Shift+S** captures the window behind it. Text in the message box is used as the question. Jarvis hides its own window for a moment while it takes the picture. These answers are not saved in the chat history. The commands below can also capture part of a window or monitor.
 
-Leave the crop field blank for an overview. For a native-resolution crop, enter `x, y, width, height` in physical pixels relative to the selected window or monitor's top-left corner. The answer cites regions in absolute desktop pixels, where monitors to the left or above can have negative coordinates. Window capture requires the requested pixels to be onscreen and unobstructed. Monitor capture shows the composed desktop on that display.
+Leave out `--crop` for an overview. For a native-resolution crop, give `x y width height` in physical pixels relative to the selected window or monitor's top-left corner. The answer cites regions in absolute desktop pixels, where monitors to the left or above can have negative coordinates. Window capture requires the requested pixels to be onscreen and unobstructed. Monitor capture shows the composed desktop on that display.
 
 ```powershell
 py -3.11 -m jarvis screenshot-targets
@@ -217,7 +211,7 @@ py -3.11 -m jarvis ask 1 --text "/screenshot Review the foreground window"
 py -3.11 -m jarvis screenshot-events
 ```
 
-Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. **OCR only** uses a Windows OCR language from your profile. Screenshot answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether OCR, vision, or both contributed. Only **Save audit for this capture** or `--audit` writes the image and answer to `.jarvis/screen-audits`.
+Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. `--ocr-only` uses a Windows OCR language from your profile. Screenshot answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether OCR, vision, or both contributed. Only `--audit` writes the image and answer to `.jarvis/screen-audits`.
 
 For layout analysis, provision the verified Unsloth IQ4_XS text GGUF and F16 projector, then start the shared local llama.cpp server. The CPU projector is the default starting profile. The pair requires about 6.1 GB of model downloads in addition to the runtime.
 
@@ -233,11 +227,13 @@ Run the comparison with the text or vision server stopped and leave the apps you
 py -3.11 -m jarvis vision-bench --out .jarvis/vision-comparison.jsonl --desktop-load "Browser and editor open"
 ```
 
-## Windows Voice tray
+## Voice
 
-Double-click **Jarvis.pyw** to open Jarvis and add it to the Windows notification area. Select a conversation, hold **Ctrl+Shift+F9** and release to send, or choose **Talk** followed by **Finish recording**. **Stop** and **Esc** interrupt a turn. The status shows when the microphone is active. The tray menu can reopen Jarvis and Knowledge, stop work, export a spec, or quit. See the [Windows desktop setup guide](Windows-Desktop-Setup.md) for installation and the Start menu shortcut.
+Press **Ctrl+Shift+F9** or click the microphone next to the message box to start recording. Press it again to send. The floating bar shows when Jarvis is listening, and its **✕** cancels the turn or stops speech. The finished turn appears in the open conversation. The shortcut works while the Jarvis window has focus, and the tray menu can start a recording from anywhere. The bar can also mute spoken answers and say the last one again.
 
-Voice uses the configured local Qwen server, faster-whisper `small.en` on CPU in INT8, and Kokoro ONNX on CPU. The first spoken turn loads the local speech models. Set the composer to **Offline** to keep spoken requests local. Microphone PCM stays in memory. Normal successful answers use the existing local objective history.
+The speaker button next to the microphone opens the voice settings. The chosen microphone and speaker are remembered and take the place of `input_device` and `output_device` below. Voice stops when Windows goes to sleep and is ready again after it wakes.
+
+Voice uses the configured local Qwen server, faster-whisper `small.en` on CPU in INT8, and Kokoro ONNX on CPU. The first spoken turn loads the local speech models. Set `provider = "off"` under `[search]` to keep spoken requests local. Microphone PCM stays in memory. Normal successful answers use the existing local objective history.
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
@@ -261,18 +257,19 @@ wake_threshold = 0.65
 # kokoro_voices = "D:/models/kokoro/voices-v1.0.bin"
 ~~~
 
-Push-to-talk uses the release as its endpoint. Set `ptt_vad = true` to filter PTT recordings with Silero. To try hands-free voice, install the optional listener, provision its assets once, then check **Hey Jarvis** in the Voice window.
+Set `ptt_vad = true` to filter recordings with Silero.
+Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by saying the phrase. The microphone stays open while it is on, and it is off each time Jarvis starts. Detection runs on your computer. These requests go to the open chat and can answer questions. For a web search or a tool action, use push to talk. It needs two more downloads:
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-wake.txt
 .\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models()"
 ~~~
 
-Say “Hey Jarvis,” pause briefly, then ask your question. Silero ends the command after about 640 ms of quiet. Wake listening is off on launch, stays local, and can answer questions. For tool actions or a live lookup, use push-to-talk. The microphone closes during an answer and waits at least 800 ms before listening again. Use push-to-talk or Cancel to interrupt during playback. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
+Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen during an answer and waits about a second after it. Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
 
 ### Antigravity handoff
 
-Start with [fixtures/spec.json](../fixtures/spec.json) or print the input schema with `jarvis spec schema`. Set the objective, target ref, requirements, edit scope, acceptance checks and expected output. List only the project-relative inputs you approve for review. Select **Export Antigravity spec** and choose the completed JSON, or run the CLI.
+Start with [fixtures/spec.json](../fixtures/spec.json) or print the input schema with `jarvis spec schema`. Set the objective, target ref, requirements, edit scope, acceptance checks and expected output. List only the project-relative inputs you approve for review. Then run the CLI.
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m jarvis spec export fixtures/spec.json
@@ -283,13 +280,13 @@ Each export writes `docs/specs/<job-id>/spec.md` and `manifest.json` together un
 
 ## Project knowledge, memory and outreach
 
-### Windows Knowledge panel
+### Knowledge panel
 
-After the one-time dependency install, double-click **Jarvis.pyw** in File Explorer and open **Knowledge**. Click **Choose folder…**, select a folder on a local drive, and use **Search** to retrieve cited passages. The panel shows the selected folder, indexed document count, last successful sync and any file issues. **Sync now** reconciles immediately on demand. The panel uses the active `local.project` and defaults to `jarvis.local.toml` when present. To open Knowledge directly, run `.\.venv\Scripts\python.exe -m jarvis.desktop`.
+After the one-time dependency install, double-click **Jarvis.pyw** in File Explorer and open **Knowledge**. Click **Add knowledge folder** (the plus icon), select a folder on a local drive, and use the search box to find cited passages. The panel shows the selected folder, indexed document count, last successful sync and any file issues. **Sync folders** reconciles immediately on demand. The panel uses the active `local.project` and defaults to `jarvis.local.toml` when present.
 
 Jarvis remembers the folder per project in the local state database. A folder chosen in the panel takes precedence over the TOML fallback below. Search uses the last indexed folder until the new folder has been scanned and published. Each project has independent FTS5 search results and BM25 statistics.
 
-The main app watches every indexed folder while it is open. It syncs shortly after startup and a few seconds after edits settle, and it waits while Jarvis is answering. Canceling a sync pauses automatic syncing until you next sync, add or remove a folder. A folder that is unavailable syncs again when it returns. The standalone panel also reconciles every 60 seconds. Jarvis hashes files to skip parsing unchanged bytes. Index publication is atomic, and desktop sync and CLI sync for a project serialize across processes. Locked files retain their last indexed passages while Jarvis retries. An unavailable folder retains the previous snapshot. Format errors appear per file while readable documents continue to index. The indexed document count includes files with searchable passages.
+The main app watches every indexed folder while it is open. It syncs shortly after startup and a few seconds after edits settle, and it waits while Jarvis is answering. Canceling a sync pauses automatic syncing until you next sync, add or remove a folder. A folder that is unavailable syncs again when it returns. Jarvis hashes files to skip parsing unchanged bytes. Index publication is atomic, and desktop sync and CLI sync for a project serialize across processes. Locked files keep their last indexed passages until a later sync can read them. An unavailable folder retains the previous snapshot. Format errors appear per file while readable documents continue to index. The indexed document count includes files with searchable passages.
 
 The desktop app can index several folders at once. Adding or removing one keeps the passages and vectors of unchanged files in the others. Passages are embedded on the CPU after the text index is saved. A canceled or interrupted sync keeps its finished vectors, and the next sync embeds the rest. Removing the last folder also returns the index's disk space.
 
@@ -331,6 +328,8 @@ To nominate durable facts, add a `memory` map to an objective state patch. For e
 The desktop app can also suggest facts. After a chat turn ends, a background pass reads the turn and proposes up to three facts. It returns nothing for most turns. The main model writes the suggestions at temperature 0 with a JSON schema. System One cannot write text, so it only runs the optional conflict check on each suggestion. The pass is skipped for short or pleasantry-only messages and for turns that only ran a tool. A new message cancels it, so it never delays a reply.
 
 A suggestion must quote the user's own words. Names, numbers, addresses and links in it must appear in the user's message. For turns that read web pages, emails, documents, tool results or attachments, the extractor sees only the user's message. A suggestion that repeats a known fact, a pending one or one you dismissed is dropped. One that changes a known fact is shown as a replacement of the old value. A saved fact under another key that the suggestion may contradict is shown with it: one with the same last key part, such as `user.name` for `profile.name`, or one the System One conflict check flags. At most 12 suggestions wait at once, and unreviewed ones expire after 14 days.
+
+**Add a fact** in the **Memory** panel saves one by hand, and each saved fact can be edited or forgotten there. These changes apply from your next message.
 
 Review suggestions in the **Memory** panel. **Approve** saves the fact as an explicit revision, **Edit** lets you change it first, and **Dismiss** discards it. An approved fact stays out of prompts until the next session, which starts when Jarvis restarts or reloads the model, so the cached start of the prompt stays the same. Durable memory has its own labeled block in the system prompt, apart from session state and document evidence. The block holds each fact's key and value, without its source or revision. Set `suggestions = false` under `[memory]` in `jarvis.toml` to turn suggestions off.
 

@@ -45,6 +45,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+Shift+F9"
+        autoRepeat: false // holding the keys must not start and send at once
         onActivated: OverlayVM.triggerVoiceHud()
     }
     Shortcut {

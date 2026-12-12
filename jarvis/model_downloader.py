@@ -7,7 +7,7 @@ files with HTTP Range resume support and cancellation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 import threading
 from typing import Callable

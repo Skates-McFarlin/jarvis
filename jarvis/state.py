@@ -6,10 +6,9 @@ from pathlib import Path
 from .config import JarvisError, ROLES
 from .context_budget import block_start, history_block
 from .knowledge_vec import load_sqlite_vec
-from .memory import SCHEMA as MEMORY_SCHEMA, SUGGESTIONS_SCHEMA, ensure_suggestion_columns, validate_staged
+from .memory import SUGGESTIONS_SCHEMA, ensure_suggestion_columns, validate_staged
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
-    PHASE1_CORE_SCHEMA as SCHEMA,
     migrate_sqlite,
 )
 
@@ -135,27 +134,6 @@ class State:
             info = dict(row)
             info["metadata"] = json.loads(info["metadata"]) if info["metadata"] else {}
             return info
-
-    def update_project_metadata(self, patch: dict) -> dict:
-        if not isinstance(patch, dict):
-            raise JarvisError("Project metadata patch must be a JSON object.")
-        with self.transaction("BEGIN IMMEDIATE") as db:
-            row = db.execute(
-                "SELECT metadata FROM project_metadata WHERE project=?",
-                (self.project,),
-            ).fetchone()
-            current = json.loads(row["metadata"]) if row and row["metadata"] else {}
-            merged = current | patch
-            db.execute(
-                """INSERT INTO project_metadata(project, schema_version, metadata, updated_at)
-                   VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                   ON CONFLICT(project) DO UPDATE SET
-                     schema_version=excluded.schema_version,
-                     metadata=excluded.metadata,
-                     updated_at=CURRENT_TIMESTAMP""",
-                (self.project, CURRENT_SQLITE_SCHEMA_VERSION, json.dumps(merged, ensure_ascii=False)),
-            )
-            return merged
 
     def log_error(
         self,
@@ -380,6 +358,14 @@ class State:
                 json.dumps(task["state"] | patch, ensure_ascii=False), status or task["status"], task_id,
             ))
 
+    def rename(self, task_id, goal):
+        if not goal.strip():
+            raise JarvisError("Enter an objective.")
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            if self._task(db, task_id)["status"] in {"completed", "canceled"}:
+                raise JarvisError("Terminal tasks are read-only. Create a new objective to continue the work.")
+            db.execute("UPDATE tasks SET goal=?, revision=revision+1 WHERE id=?", (goal, task_id))
+
     def complete(self, task_id):
         with self.transaction("BEGIN IMMEDIATE") as db:
             task, sprint = self._task(db, task_id), self._sprint(db)
@@ -429,10 +415,6 @@ class State:
                 db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             db.execute("UPDATE tasks SET source_id=NULL WHERE source_id=?", (task_id,))
             db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-
-    def list_projects(self):
-        with self.transaction() as db:
-            return [row["name"] for row in db.execute("SELECT name FROM projects ORDER BY name COLLATE NOCASE")]
 
     @staticmethod
     def _branch_group(task_id: int, parent_turn_id: int | None) -> str:

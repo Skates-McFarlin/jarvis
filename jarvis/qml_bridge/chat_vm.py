@@ -10,14 +10,14 @@ from PySide6.QtCore import Property, QModelIndex, QObject, QPersistentModelIndex
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..app_context import ShellContext
 from ..config import JarvisError
 from ..context_budget import estimate_tokens
 from ..ui.history_model import HistoryFilterProxyModel, HistoryListModel
 from ..ui.markdown_stream import parse_markdown
-from ..ui.shell import ShellContext
 from ..ui.tokens import DARK_THEME, HIGH_CONTRAST_THEME, LIGHT_THEME, ThemeTokens
 from ..ui.transcript_model import TranscriptListModel, TranscriptMessage
-from ..ui.turn_elements import CitationItem, PermissionCard, ProposedFileChange, ToolActivityItem
+from ..ui.turn_elements import PermissionCard, ToolActivityItem
 
 # Shown under a reply that stopped at the output token limit. ChatStream.qml matches this text.
 CUT_OFF_STATUS = "Cut off at the length limit"
@@ -89,9 +89,8 @@ class QmlTranscriptModel(TranscriptListModel):
     HoveredRole = int(Qt.ItemDataRole.UserRole) + 24
     RoutingSummaryRole = int(Qt.ItemDataRole.UserRole) + 25
     ToolActivityRole = int(Qt.ItemDataRole.UserRole) + 26
-    BranchLabelRole = int(Qt.ItemDataRole.UserRole) + 27
-    HasBranchRole = int(Qt.ItemDataRole.UserRole) + 28
-    FileChangesRole = int(Qt.ItemDataRole.UserRole) + 29
+    VersionCountRole = int(Qt.ItemDataRole.UserRole) + 27
+    VersionNumberRole = int(Qt.ItemDataRole.UserRole) + 28
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -133,9 +132,8 @@ class QmlTranscriptModel(TranscriptListModel):
                 self.HoveredRole: b"isHovered",
                 self.RoutingSummaryRole: b"routingSummary",
                 self.ToolActivityRole: b"toolActivity",
-                self.BranchLabelRole: b"branchLabel",
-                self.HasBranchRole: b"hasBranch",
-                self.FileChangesRole: b"fileChanges",
+                self.VersionCountRole: b"versionCount",
+                self.VersionNumberRole: b"versionNumber",
             }
         )
         return names
@@ -247,24 +245,10 @@ class QmlTranscriptModel(TranscriptListModel):
             return self._routing_summary(msg)
         if role == self.ToolActivityRole:
             return self._serialize_tool_activity(msg)
-        if role == self.BranchLabelRole:
-            if msg.branch is not None and msg.branch.has_siblings:
-                return f"{msg.branch.sibling_index + 1}/{msg.branch.sibling_count}"
-            return ""
-        if role == self.HasBranchRole:
-            return bool(msg.branch is not None and msg.branch.has_siblings)
-        if role == self.FileChangesRole:
-            return [
-                {
-                    "path": fc.path,
-                    "operation": str(getattr(fc, "operation", "modify") or "modify"),
-                    "summary": fc.summary,
-                    "diffText": fc.diff_text,
-                    "addedLines": fc.added_lines,
-                    "removedLines": fc.removed_lines,
-                }
-                for fc in msg.file_changes
-            ]
+        if role == self.VersionCountRole:
+            return len(msg.sibling_ids)
+        if role == self.VersionNumberRole:
+            return msg.sibling_ids.index(msg.turn_db_id) + 1 if msg.turn_db_id in msg.sibling_ids else 0
         return super().data(index, role)
 
     def append_streaming_delta(self, turn_id: str, delta: str) -> int:
@@ -305,10 +289,25 @@ class QmlTranscriptModel(TranscriptListModel):
                     self.HasPermissionRole,
                     self.RoutingSummaryRole,
                     self.ToolActivityRole,
-                    self.FileChangesRole,
+                    self.VersionCountRole,
+                    self.VersionNumberRole,
                 ],
             )
         return res
+
+    def row_for_uid(self, uid: str) -> int:
+        return next((row for row, msg in enumerate(self._messages) if msg.uid == uid), -1)
+
+    def attach_saved_turn(self, turn_id: str, turn: dict[str, Any]) -> None:
+        """Give a live turn's question and answer the saved turn they became."""
+        for row, msg in enumerate(self._messages):
+            if msg.turn_id == turn_id:
+                msg.attach_saved_turn(turn)
+                self._bump_row(row)
+
+
+def title_for(prompt: str) -> str:
+    return " ".join(prompt.strip().split())[:72] or "New conversation"
 
 
 @QmlElement
@@ -322,8 +321,9 @@ class ChatVM(QObject):
     historyCountChanged = Signal()
     messageCountChanged = Signal()
     citationOpened = Signal(str, str, str)  # label, target, location
-    editMessageRequested = Signal(str)  # text to populate in composer
-    regenerateRequested = Signal(int)  # task_id
+    editMessageRequested = Signal(str, int)  # text for the composer, saved turn it replaces (-1 for none)
+    editFailed = Signal(str, int)  # the same pair, when an edited message got no answer
+    regenerateRequested = Signal(str, int)  # prompt, saved turn to answer again (-1 for none)
     scrollToBottomRequested = Signal(bool)  # force: jump even if the user scrolled up
     conversationDeleted = Signal(int)  # task_id
 
@@ -340,6 +340,8 @@ class ChatVM(QObject):
         self._active_title: str = "New conversation"
         self._history_query: str = ""
         self._background_run_turn_ids: set[str] = set()
+        # Turns that replace an earlier one: turn_id -> (prompt, replaced turn, came from Edit)
+        self._replacing_turns: dict[str, tuple[str, int, bool]] = {}
 
         # Reuse existing virtualized models directly!
         self._history_source = HistoryListModel(self)
@@ -367,6 +369,7 @@ class ChatVM(QObject):
         adapter.run_completed.connect(self._on_run_completed)
         adapter.run_canceled.connect(self._on_run_canceled)
         adapter.run_error.connect(self._on_run_error)
+        adapter.voice_turn_completed.connect(self._on_voice_turn_completed)
 
     @Slot()
     def _on_theme_changed(self) -> None:
@@ -459,7 +462,8 @@ class ChatVM(QObject):
         if task_id < 0 or self._context is None or self._context.state is None:
             return False
         # Run handles carry no task, and a finishing turn writes to its conversation.
-        voice_busy = getattr(self._context.voice, "active", None) is not None
+        voice_turn = getattr(self._context.voice, "active", None)  # stays set after the turn ends
+        voice_busy = voice_turn is not None and not voice_turn.finished.is_set()
         if voice_busy or any(run.kind not in ("knowledge_sync", "model_switch") for run in self._context.adapter.active_runs()):
             self._show_banner("Wait for the current reply to finish, or stop it, before deleting a chat.", "warning")
             return False
@@ -487,7 +491,7 @@ class ChatVM(QObject):
             return self._active_task_id
         if self._context is None or self._context.state is None:
             return None
-        goal = " ".join(prompt.strip().split())[:72] or "New conversation"
+        goal = title_for(prompt)
         task_id = int(self._context.state.create(role, goal))
         self._active_task_id = task_id
         self._active_title = goal
@@ -495,6 +499,65 @@ class ChatVM(QObject):
         self.activeTitleChanged.emit()
         self.refreshHistory()
         return task_id
+
+    def begin_replacement(self, prompt: str, replaced_id: int, turn_id: str, *, edited: bool) -> int | None:
+        """Clear the chat from a saved turn onward, ready for a new version. Returns the turn before it.
+
+        Raises JarvisError when the turn is not in the open chat. The old version stays saved.
+        """
+        if self._context is None or self._active_task_id is None:
+            raise JarvisError("Open the chat that holds this message first.")
+        parent = self._context.state.turn_lineage(self._active_task_id, replaced_id)["parent_turn_id"]
+        row = next((r for r, m in enumerate(self._transcript_model.messages()) if m.turn_db_id == replaced_id), -1)
+        if row < 0:
+            raise JarvisError("That message is no longer in this chat.")
+        if edited and parent is None:
+            self._retitle(self._transcript_model.message_at(row).text, prompt)
+        self._transcript_model.truncate(row)
+        self._replacing_turns[turn_id] = (prompt, replaced_id, edited)
+        self.messageCountChanged.emit()
+        return parent
+
+    def _retitle(self, old_prompt: str, new_prompt: str) -> None:
+        """A chat is named after its first message, and the model reads that name as the objective."""
+        if title_for(old_prompt) != self._active_title or self._active_task_id is None:
+            return
+        try:
+            self._context.state.rename(self._active_task_id, title_for(new_prompt))
+        except JarvisError:
+            return
+        self._active_title = title_for(new_prompt)
+        self.activeTitleChanged.emit()
+        self.refreshHistory()
+
+    def _restore_replaced(self, turn_id: str) -> bool:
+        """Show the old version again when its replacement failed or was stopped."""
+        prompt, replaced_id, edited = self._replacing_turns.pop(turn_id, ("", -1, False))
+        if replaced_id < 0:
+            return False
+        if self._transcript_model.row_for_turn(turn_id) >= 0 and self._active_task_id is not None:
+            if edited:
+                old = self._context.state.turn_lineage(self._active_task_id, replaced_id)
+                if old["parent_turn_id"] is None:
+                    self._retitle(prompt, old["user_text"])
+            self.openConversation(self._active_task_id)
+            if edited:
+                self.editFailed.emit(prompt, replaced_id)
+        return True
+
+    def _link_saved_turn(self, turn_id: str) -> None:
+        """Attach the saved turn and its versions to the messages that were just streamed."""
+        messages = [m for m in self._transcript_model.messages() if m.turn_id == turn_id]
+        prompt = next((m.text for m in messages if m.role == "user"), None)
+        if prompt is None or self._context is None or self._active_task_id is None:
+            return
+        try:
+            latest = self._context.state.history(self._active_task_id, limit=1)
+        except JarvisError:
+            return
+        shown = {m.turn_db_id for m in self._transcript_model.messages()}
+        if latest and latest[-1]["user_text"] == prompt and latest[-1]["id"] not in shown:
+            self._transcript_model.attach_saved_turn(turn_id, latest[-1])
 
     def append_user_message(self, text: str, turn_id: str | None = None) -> None:
         msg = TranscriptMessage.create("user", text, turn_id=turn_id)
@@ -530,24 +593,48 @@ class ChatVM(QObject):
                 self._app_state.showBanner("Copied to clipboard", "info")
 
     @Slot(str)
-    def editMessage(self, text: str) -> None:
-        if text:
-            self.editMessageRequested.emit(text)
+    def editMessage(self, uid: str) -> None:
+        msg = self._transcript_model.message_at(self._transcript_model.row_for_uid(uid))
+        if msg is not None and msg.text:
+            self.editMessageRequested.emit(msg.text, -1 if msg.turn_db_id is None else msg.turn_db_id)
 
-    @Slot()
-    def regenerateLast(self) -> None:
-        if self._active_task_id is not None:
-            self.regenerateRequested.emit(self._active_task_id)
+    @Slot(str)
+    def regenerateMessage(self, uid: str) -> None:
+        """Answer the same question again, as a new version of the turn."""
+        row = self._transcript_model.row_for_uid(uid)
+        prompt = next((m for m in reversed(self._transcript_model.messages()[:row + 1])
+                       if m.role == "user" and m.text.strip()), None)
+        if prompt is not None:
+            self.regenerateRequested.emit(prompt.text, -1 if prompt.turn_db_id is None else prompt.turn_db_id)
+
+    @Slot(str, int)
+    def switchVersion(self, uid: str, step: int) -> None:
+        """Show the previous or next version of a turn, with the messages that followed it."""
+        msg = self._transcript_model.message_at(self._transcript_model.row_for_uid(uid))
+        if msg is None or msg.turn_db_id not in msg.sibling_ids or self._context is None:
+            return
+        target = msg.sibling_ids.index(msg.turn_db_id) + step
+        if not 0 <= target < len(msg.sibling_ids):
+            return
+        if any(m.is_streaming for m in self._transcript_model.messages()):
+            self._show_banner("Wait for the current reply to finish, or stop it, before changing versions.", "warning")
+            return
+        try:
+            turns = self._context.state.select_branch(self._active_task_id, msg.sibling_ids[target])
+            old = self._context.state.turn_lineage(self._active_task_id, msg.turn_db_id)
+            new = next((t for t in turns if t["id"] == msg.sibling_ids[target]), None)
+            if new is not None and old["parent_turn_id"] is None:
+                self._retitle(old["user_text"], new["user_text"])
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+            return
+        self.openConversation(self._active_task_id)
 
     @Slot(str, str, str)
     def openCitation(self, label: str, target: str, location: str) -> None:
         self.citationOpened.emit(label, target, location)
         if self._app_state is not None:
             self._app_state.openWorkspaceTab("knowledge")
-
-    @Slot(int)
-    def toggleToolActivity(self, row: int) -> None:
-        self._transcript_model.toggle_tool_activity(row)
 
     @Slot(int)
     def togglePermissionDiff(self, row: int) -> None:
@@ -571,7 +658,7 @@ class ChatVM(QObject):
     def _on_run_started(self, event: Any) -> None:
         turn_id = str(getattr(event, "turn_id", "") or "")
         kind = str(getattr(event, "kind", "") or "")
-        if kind == "knowledge_sync":
+        if kind in ("knowledge_sync", "workspace"):  # shown in the Knowledge and Diffs panels
             if turn_id:
                 self._background_run_turn_ids.add(turn_id)
             return
@@ -667,6 +754,8 @@ class ChatVM(QObject):
         status = CUT_OFF_STATUS if getattr(result, "cut_off", False) is True else ""
         if turn_id:
             self._transcript_model.finish_streaming(turn_id, final_text=final_text, status=status)
+            self._replacing_turns.pop(turn_id, None)
+            self._link_saved_turn(turn_id)
         usage = getattr(result, "usage", None) if result is not None else None
         has_usage = isinstance(usage, dict) and bool(
             usage.get("total_tokens")
@@ -678,12 +767,25 @@ class ChatVM(QObject):
         self.refreshHistory()
 
     @Slot(object)
+    def _on_voice_turn_completed(self, event: Any) -> None:
+        """Show a finished spoken turn. Voice runs send no token events to the transcript."""
+        if event.task_id is not None and self._active_task_id in (None, event.task_id):
+            if any(m.is_streaming for m in self._transcript_model.messages()):
+                # Reloading would drop the typed reply that is still arriving.
+                self._transcript_model.append_message(TranscriptMessage.create("user", event.transcript))
+                self._transcript_model.append_message(TranscriptMessage.create("assistant", event.text))
+                self.messageCountChanged.emit()
+            else:
+                self.openConversation(event.task_id)
+        self.refreshHistory()
+
+    @Slot(object)
     def _on_run_canceled(self, event: Any) -> None:
         turn_id = str(getattr(event, "turn_id", "") or "")
         if turn_id in self._background_run_turn_ids:
             self._background_run_turn_ids.discard(turn_id)
             return
-        if turn_id:
+        if turn_id and not self._restore_replaced(turn_id):
             self._transcript_model.finish_streaming(turn_id, status="Canceled")
 
     @Slot(object)
@@ -693,5 +795,5 @@ class ChatVM(QObject):
             self._background_run_turn_ids.discard(turn_id)
             return
         msg = str(getattr(event, "user_message", "") or getattr(event, "detail", "") or "Error")
-        if turn_id:
+        if turn_id and not self._restore_replaced(turn_id):
             self._transcript_model.finish_streaming(turn_id, final_text=f"Error: {msg}", status="Error")

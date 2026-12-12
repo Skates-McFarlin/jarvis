@@ -18,7 +18,6 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, Num
 from jarvis.config import JarvisError
 from jarvis.core import section_evidence
 from jarvis.knowledge import Knowledge, document_sections
-from jarvis.knowledge_watch import KnowledgeSync
 from jarvis.state import State
 from jarvis.tool_io import win_api
 
@@ -95,17 +94,6 @@ class DesktopIndexTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("The expected background indexing state did not appear.")
 
-    def worker(self, knowledge=None, **intervals):
-        worker = KnowledgeSync(knowledge or self.knowledge, self.root, debounce=0.15, **intervals)
-        worker.start()
-        self.addCleanup(self.stop_worker, worker)
-        return worker
-
-    def stop_worker(self, worker):
-        worker.close()
-        worker.thread.join(10)
-        self.assertFalse(worker.thread.is_alive())
-
     def test_mixed_formats_locations_diagnostics_and_hash_reuse(self):
         pdf_fixture(self.root / "guide.pdf")
         pdf_fixture(self.root / "scan.pdf", scanned=True)
@@ -142,39 +130,6 @@ class DesktopIndexTests(unittest.TestCase):
         # A pending change of folder replaces scan diagnostics. Returning to the
         # indexed folder should still recover warnings for unchanged documents.
         self.assertEqual(self.knowledge.sync(self.root, select=True)["issues"], result["issues"])
-
-    def test_watcher_handles_nested_add_edit_replace_rename_delete_and_restart(self):
-        nested = self.root / "nested"
-        nested.mkdir()
-        worker = self.worker(period=90)
-        self.wait_for(lambda: self.knowledge.status(self.root)["status"] == "ready")
-        source = nested / "original.txt"
-        source.write_text("birch", encoding="utf-8")
-        self.wait_for(lambda: self.evidence("birch"))
-        source.write_text("cedar", encoding="utf-8")
-        self.wait_for(lambda: self.evidence("cedar") and not self.evidence("birch"))
-        temp = nested / "replace.tmp"
-        temp.write_text("hemlock", encoding="utf-8")
-        temp.replace(source)
-        self.wait_for(lambda: self.evidence("hemlock") and not self.evidence("cedar"))
-        renamed = nested / "renamed.txt"
-        source.rename(renamed)
-        self.wait_for(lambda: self.evidence("hemlock").get("D1", {}).get("path") == "nested/renamed.txt")
-        renamed.unlink()
-        self.wait_for(lambda: not self.evidence("hemlock"))
-        self.stop_worker(worker)
-        word_fixture(nested / "offline.docx")
-        restarted = Knowledge(State(self.db_path, "one"))
-        self.worker(restarted, period=90)
-        self.wait_for(lambda: self.evidence("thermocouple", restarted))
-
-    def test_periodic_reconciliation_recovers_when_notifications_are_unavailable(self):
-        with patch("jarvis.knowledge_watch.DirectoryWatch", side_effect=OSError("notifications unavailable")):
-            worker = self.worker(period=0.25)
-            self.wait_for(lambda: self.knowledge.status(self.root)["status"] == "ready")
-            (self.root / "missed.txt").write_text("snapdragon", encoding="utf-8")
-            self.wait_for(lambda: self.evidence("snapdragon"))
-            self.stop_worker(worker)
 
     def test_unavailable_selection_preserves_previous_snapshot_and_cli_recovers(self):
         (self.root / "same.txt").write_text("original fennel", encoding="utf-8")
@@ -217,15 +172,17 @@ class DesktopIndexTests(unittest.TestCase):
         handle = create(str(source), 0x40000000, 0, None, 3, 0, None)
         self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
         try:
-            self.worker(period=60, retry_base=0.15)
-            self.wait_for(lambda: self.knowledge.status()["status"] == "retrying")
+            self.knowledge.sync()
+            self.assertEqual(self.knowledge.status()["status"], "retrying")
             self.assertEqual(self.knowledge.status()["issues"][0]["code"], "busy")
             self.assertTrue(self.evidence("jasmine"))
             self.assertTrue(self.evidence("rosemary"))
             self.assertFalse(self.evidence("marigold"))
         finally:
             close(handle)
-        self.wait_for(lambda: self.evidence("marigold") and not self.evidence("jasmine"))
+        self.knowledge.sync()
+        self.assertTrue(self.evidence("marigold"))
+        self.assertFalse(self.evidence("jasmine"))
         self.assertEqual(self.knowledge.status()["status"], "ready")
 
     def test_readers_see_complete_snapshots_and_same_project_syncs_serialize(self):

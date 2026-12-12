@@ -9,7 +9,8 @@ from uuid import uuid4
 from PySide6.QtCore import Property, QObject, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
-from ..ui.shell import ShellContext
+from ..app_context import ShellContext
+from ..config import JarvisError
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
@@ -37,9 +38,9 @@ class ComposerVM(QObject):
     textChanged = Signal()
     modeChanged = Signal()
     rolePresetChanged = Signal()
-    webModeChanged = Signal()
     attachmentsChanged = Signal()
     isBusyChanged = Signal()
+    editingChanged = Signal()
     voiceRequested = Signal()
     screenshotRequested = Signal()
     attachFileRequested = Signal()
@@ -59,14 +60,17 @@ class ComposerVM(QObject):
         self._text: str = ""
         self._mode: str = "auto"
         self._role_preset: str = "admin"
-        self._web_mode: str = "auto"  # "auto" | "online" | "offline"
         self._attachments: list[dict[str, str]] = []
         self._active_turn_id: str | None = None
+        self._editing_turn: int = -1  # saved turn the next send replaces
+        self._editing_task: int = -1
 
         if self._app_state is not None:
             self._app_state.runtimeStatusChanged.connect(self.isBusyChanged.emit)
         if self._chat_vm is not None:
-            self._chat_vm.editMessageRequested.connect(self.setText)
+            self._chat_vm.editMessageRequested.connect(self._on_edit_requested)
+            self._chat_vm.editFailed.connect(self._on_edit_failed)
+            self._chat_vm.activeTaskIdChanged.connect(self._on_chat_changed)
             self._chat_vm.regenerateRequested.connect(self._on_regenerate_requested)
 
     # -- Properties --------------------------------------------------------
@@ -94,14 +98,6 @@ class ComposerVM(QObject):
                 return item["label"]
         return "General"
 
-    @Property("QVariantList", constant=True)
-    def availableRoles(self) -> list[dict[str, str]]:
-        return list(_ROLES)
-
-    @Property(str, notify=webModeChanged)
-    def webMode(self) -> str:
-        return self._web_mode
-
     @Property("QVariantList", notify=attachmentsChanged)
     def attachments(self) -> list[dict[str, str]]:
         return list(self._attachments)
@@ -115,6 +111,10 @@ class ComposerVM(QObject):
     @Property(bool, notify=textChanged)
     def canSend(self) -> bool:
         return bool(self._text.strip() or self._attachments)
+
+    @Property(bool, notify=editingChanged)
+    def isEditing(self) -> bool:
+        return self._editing_turn >= 0
 
     # -- Slots -------------------------------------------------------------
 
@@ -147,14 +147,6 @@ class ComposerVM(QObject):
         self.setRolePreset(_ROLE_IDS[(idx + 1) % len(_ROLE_IDS)])
 
     @Slot(str)
-    def setWebMode(self, mode: str) -> None:
-        normalized = mode.strip().lower()
-        if normalized not in ("auto", "online", "offline") or normalized == self._web_mode:
-            return
-        self._web_mode = normalized
-        self.webModeChanged.emit()
-
-    @Slot(str)
     def addAttachmentPath(self, file_path: str) -> None:
         cleaned = file_path.strip()
         if not cleaned:
@@ -174,34 +166,52 @@ class ComposerVM(QObject):
             self.textChanged.emit()
 
     @Slot()
-    def clearAttachments(self) -> None:
-        if not self._attachments:
-            return
-        self._attachments.clear()
-        self.attachmentsChanged.emit()
-        self.textChanged.emit()
-
-    @Slot()
     def send(self) -> None:
         prompt = self._text.strip()
         if not prompt and not self._attachments:
             return
-        if self._app_state is not None and getattr(self._app_state, "modelSwitching", False):
-            # The model server is down while it loads; keep the draft so the user can send it after.
-            self._app_state.showBanner("Wait for the model to finish loading, then send.", "warning")
+        if self._refuse_while_loading():
             return
         if self._attachments:
             attached_names = ", ".join(a["name"] for a in self._attachments)
             prompt = f"{prompt}\n\n[Attached: {attached_names}]".strip()
-
-        turn_id = uuid4().hex
-        self._active_turn_id = turn_id
+        replaces = self._editing_turn
+        if replaces >= 0 and self._refuse_while_busy():
+            return
 
         # Clear composer immediately for responsive UX
         self._text = ""
         self._attachments.clear()
         self.textChanged.emit()
         self.attachmentsChanged.emit()
+        self._stop_editing()
+        self._submit(prompt, replaces, edited=True)
+
+    def _refuse_while_loading(self) -> bool:
+        # The model server is down while it loads; keep the draft so the user can send it after.
+        if self._app_state is None or not getattr(self._app_state, "modelSwitching", False):
+            return False
+        self._app_state.showBanner("Wait for the model to finish loading, then send.", "warning")
+        return True
+
+    def _refuse_while_busy(self) -> bool:
+        if not self.isBusy:
+            return False
+        self._app_state.showBanner("Wait for the current reply to finish, or stop it, then try again.", "warning")
+        return True
+
+    def _submit(self, prompt: str, replaces: int = -1, *, edited: bool = False) -> None:
+        """Send a prompt, as a new version of the saved turn *replaces* when one is given."""
+        turn_id = uuid4().hex
+        self._active_turn_id = turn_id
+        branch: dict[str, Any] = {}
+        if replaces >= 0:
+            try:
+                branch["parent_turn_id"] = self._chat_vm.begin_replacement(prompt, replaces, turn_id, edited=edited)
+            except JarvisError as exc:
+                self.setText(prompt)
+                self._app_state.showBanner(str(exc), "warning")
+                return
 
         if self._chat_vm is not None:
             task_id = self._chat_vm.ensure_active_task(prompt, role=self._role_preset)
@@ -214,30 +224,52 @@ class ComposerVM(QObject):
                 self._app_state.showBanner("Local runtime backend is not configured.", "warning")
             return
 
-        online_flag: bool | None = None
-        if self._web_mode == "online":
-            online_flag = True
-        elif self._web_mode == "offline":
-            online_flag = False
-
         runtime_mode = _MODE_TO_RUNTIME.get(self._mode, "fast")
         self._context.adapter.submit_turn(
             self._context.turns,
             task_id,
             prompt,
             mode=runtime_mode,
-            online=online_flag,
             turn_id=turn_id,
+            **branch,
         )
 
     @Slot()
     def cancel(self) -> None:
         if self._context is None:
             return
-        if self._active_turn_id:
-            self._context.adapter.cancel_turn(self._active_turn_id)
-        else:
+        # A screen review or code edit may be what is running, long after the last typed turn ended.
+        if not (self._active_turn_id and self._context.adapter.cancel_turn(self._active_turn_id)):
             self._context.adapter.cancel_all()
+
+    @Slot()
+    def cancelEditing(self) -> None:
+        if self.isEditing:
+            self._stop_editing()
+            self.setText("")
+
+    @Slot()
+    def _stop_editing(self) -> None:
+        if self._editing_turn >= 0:
+            self._editing_turn = -1
+            self.editingChanged.emit()
+
+    @Slot()
+    def _on_chat_changed(self) -> None:
+        if self._chat_vm.activeTaskId != self._editing_task:
+            self._stop_editing()
+
+    @Slot(str, int)
+    def _on_edit_failed(self, text: str, replaces: int) -> None:
+        if not self._text.strip():  # keep anything typed since
+            self._on_edit_requested(text, replaces)
+
+    @Slot(str, int)
+    def _on_edit_requested(self, text: str, replaces: int) -> None:
+        self.setText(text)
+        self._editing_turn = replaces
+        self._editing_task = self._chat_vm.activeTaskId
+        self.editingChanged.emit()
 
     @Slot()
     def triggerVoice(self) -> None:
@@ -251,13 +283,8 @@ class ComposerVM(QObject):
     def triggerAttachFile(self) -> None:
         self.attachFileRequested.emit()
 
-    @Slot(int)
-    def _on_regenerate_requested(self, task_id: int) -> None:
-        if self._chat_vm is None:
+    @Slot(str, int)
+    def _on_regenerate_requested(self, prompt: str, replaces: int) -> None:
+        if self._refuse_while_loading() or self._refuse_while_busy():
             return
-        msgs = self._chat_vm.transcriptModel.messages()
-        for msg in reversed(msgs):
-            if msg.role == "user" and msg.text.strip():
-                self.setText(msg.text)
-                self.send()
-                return
+        self._submit(prompt, replaces)

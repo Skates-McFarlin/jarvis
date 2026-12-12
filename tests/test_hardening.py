@@ -16,18 +16,14 @@ from PySide6.QtCore import QCoreApplication, QEventLoop
 
 from jarvis.config import Config, Endpoint, Mode
 from jarvis.core import Core
-from jarvis.desktop_settings import DesktopSettings
 from jarvis.diagnostics import export_diagnostic_bundle, scrub_data, scrub_text
 from jarvis.errors import PersistenceError, RecoveryError, classify_error
 from jarvis.knowledge import Knowledge
 from jarvis.persistence import (
-    CURRENT_SETTINGS_SCHEMA_VERSION,
     CURRENT_SQLITE_SCHEMA_VERSION,
     DEFAULT_SQLITE_MIGRATIONS,
     MigrationStep,
     PHASE1_CORE_SCHEMA,
-    atomic_write_json,
-    migrate_json_file,
     migrate_sqlite,
 )
 from jarvis.prompt_boundary import (
@@ -185,40 +181,6 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "database_corrupt")
         self.assertFalse(ctx.exception.recoverable)
 
-    def test_settings_json_migration_atomic_write_and_rollback(self):
-        settings_dir = self.root / "state"
-        settings_path = settings_dir / "desktop-settings.json"
-        atomic_write_json(settings_path, {"drafts": {"demo": "hello"}, "theme": "dark"})
-
-        settings = DesktopSettings(settings_dir)
-        self.assertIsNone(settings.load_error)
-        self.assertEqual(settings.get("schema_version"), CURRENT_SETTINGS_SCHEMA_VERSION)
-        self.assertEqual(settings.draft("demo"), "hello")
-        self.assertEqual(settings.get("theme"), "dark")
-        self.assertIsNotNone(settings.migration_backup)
-        self.assertTrue(settings.migration_backup.is_file())
-
-        # Verify rollback on failing JSON migration.
-        failing_path = settings_dir / "meta.json"
-        atomic_write_json(failing_path, {"schema_version": 1, "value": "original"})
-
-        def broken_json_step(_data):
-            raise ValueError("boom")
-
-        with self.assertRaises(PersistenceError) as ctx:
-            migrate_json_file(failing_path, target_version=2, migrations={2: broken_json_step})
-        self.assertEqual(ctx.exception.code, "migration_failed")
-        self.assertEqual(json.loads(failing_path.read_text(encoding="utf-8"))["value"], "original")
-
-        # Verify corrupt JSON is backed up and DesktopSettings stays usable.
-        corrupt_dir = self.root / "corrupt_state"
-        corrupt_dir.mkdir(parents=True, exist_ok=True)
-        (corrupt_dir / "desktop-settings.json").write_text("{broken json", encoding="utf-8")
-        recovered = DesktopSettings(corrupt_dir)
-        self.assertIsNotNone(recovered.load_error)
-        self.assertEqual(recovered.load_error.code, "corrupt_json")
-        self.assertTrue(list(corrupt_dir.glob("desktop-settings.json.corrupt.*")))
-
 
 class CrashRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -260,14 +222,12 @@ class CrashRecoveryTests(unittest.TestCase):
         )
 
         report = self.journal.recover_on_startup()
-        self.assertTrue(report.has_incomplete)
         self.assertEqual(report.canceled_permissions, 1)
         self.assertEqual([r.run_id for r in report.resumable_runs], ["run-safe"])
         self.assertEqual([r.run_id for r in report.non_resumable_runs], ["run-side-effect"])
 
         executed: list[str] = []
-        results = self.journal.resume_all_safe(report, lambda run: (executed.append(run.run_id), "ok")[1])
-        self.assertEqual(results, [("run-safe", "ok")])
+        self.assertEqual(self.journal.resume_run("run-safe", lambda run: (executed.append(run.run_id), "ok")[1]), "ok")
         self.assertEqual(executed, ["run-safe"])
 
         # Double-resume of the safe run must be refused.

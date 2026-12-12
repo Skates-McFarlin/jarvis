@@ -686,13 +686,6 @@ class ResourceGovernor:
                 if p.quality_gate_ok(max_quality_drop_pp=self._max_quality_drop_pp)[0]
             )
 
-    def profile_by_id(self, profile_id: str) -> RuntimeProfile | None:
-        with self._lock:
-            for p in self._profiles:
-                if p.id == profile_id:
-                    return p
-            return None
-
     @property
     def manual_profile_id(self) -> str | None:
         with self._lock:
@@ -831,93 +824,6 @@ class ResourceGovernor:
             self._manual_profile_id = target.id
             self._custom_override_active = False
             self._failed_profile_ids.discard(target.id)
-            return self._schedule_or_apply_locked(target, reason)
-
-    def apply_advanced_overrides(
-        self,
-        *,
-        context_size: int | None = None,
-        gpu_layers: int | None = None,
-        kv_cache_k: str | None = None,
-        kv_cache_v: str | None = None,
-        flash_attn: str | None = None,
-        voice_cpu_threads: int | None = None,
-        vision_projector_placement: str | None = None,
-        model_residency: str | None = None,
-        reason: str = "advanced_override",
-    ) -> GovernorDecision:
-        """Apply bounded advanced engine overrides (strictly deferred if a turn is active)."""
-        with self._lock:
-            base = self._pending_profile or self._active_profile
-            next_ctx = base.context_size if context_size is None else int(context_size)
-            next_layers = base.gpu_layers if gpu_layers is None else int(gpu_layers)
-            next_kv_k = base.kv_cache_k if kv_cache_k is None else str(kv_cache_k)
-            next_kv_v = base.kv_cache_v if kv_cache_v is None else str(kv_cache_v)
-            next_fa = base.flash_attn if flash_attn is None else str(flash_attn)
-            next_voice_threads = base.voice_cpu_threads if voice_cpu_threads is None else int(voice_cpu_threads)
-            next_proj = base.vision_projector_placement if vision_projector_placement is None else str(vision_projector_placement)
-            next_residency = base.model_residency if model_residency is None else str(model_residency)
-
-            if not (1024 <= next_ctx <= 32768):
-                raise JarvisError("Context size must be between 1024 and 32768 tokens.")
-            if not (0 <= next_layers <= 256):
-                raise JarvisError("GPU layers must be between 0 and 256.")
-            if next_kv_k not in {"f16", "q8_0", "q4_0"} or next_kv_v not in {"f16", "q8_0", "q4_0"}:
-                raise JarvisError("KV cache precision must be one of f16, q8_0, or q4_0.")
-            if next_fa not in {"auto", "on", "off"}:
-                raise JarvisError("Flash attention must be one of auto, on, or off.")
-            if next_kv_v.lower() != "f16" and next_fa != "on":
-                # Quantized V-cache requires flash attention ON to prevent silent f16 fallback.
-                next_fa = "on"
-            if not (1 <= next_voice_threads <= max(1, self._hardware.cpu_count)):
-                raise JarvisError(f"Voice CPU threads must be between 1 and {max(1, self._hardware.cpu_count)}.")
-            if next_proj not in {"disabled", "cpu", "gpu"}:
-                raise JarvisError("Vision projector placement must be disabled, cpu, or gpu.")
-            if next_residency not in {"resident", "ondemand"}:
-                raise JarvisError("Model residency must be resident or ondemand.")
-
-            next_backend = "cpu" if next_layers == 0 else (
-                self._hardware.preferred_backend if self._hardware.preferred_backend != "cpu" else base.backend
-            )
-            next_prompt_bytes = max(4096, int(round(next_ctx * 2.65)))
-            base_id = base.id[:-len(":custom")] if base.id.endswith(":custom") else base.id
-            tuned = replace(
-                base,
-                id=f"{base_id}:custom",
-                label=f"{base.label.split(' (Custom)')[0]} (Custom)",
-                backend=next_backend,
-                context_size=next_ctx,
-                max_prompt_bytes=next_prompt_bytes,
-                kv_cache_k=next_kv_k,
-                kv_cache_v=next_kv_v,
-                flash_attn=next_fa,
-                gpu_layers=next_layers,
-                model_residency=next_residency,
-                vision_projector_placement=next_proj,
-                voice_cpu_threads=next_voice_threads,
-                supports_vision=(next_proj != "disabled"),
-                supports_long_context=(next_ctx >= 8192),
-                validated=True,
-                validation_source="user_override",
-            )
-            self._custom_override_active = True
-            return self._schedule_or_apply_locked(tuned, reason)
-
-    def restore_known_good_defaults(
-        self,
-        *,
-        reprobe: bool = False,
-        reason: str = "restore_known_good_defaults",
-    ) -> GovernorDecision:
-        """Clear manual presets, custom overrides, and failure exclusions, returning to known-good defaults."""
-        with self._lock:
-            if reprobe:
-                self._hardware = self._probe_fn()
-            self._manual_profile_id = None
-            self._custom_override_active = False
-            self._failed_profile_ids.clear()
-            self._workload = WorkloadState()
-            target = self.select_profile(self._hardware, self._workload)
             return self._schedule_or_apply_locked(target, reason)
 
     def select_fallback_profile(

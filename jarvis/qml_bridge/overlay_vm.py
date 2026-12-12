@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..app_context import ShellContext
+from ..tool_schema import ToolError
 from ..ui.command_palette_model import PaletteItem, PaletteListModel, filter_palette_items
-from ..ui.shell import ShellContext
+
+# Windows fades a hidden window out, so the picture waits for the fade to finish.
+HIDE_DELAY_MS = 300
+SYSTEM_DEFAULT = "Windows default"
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
@@ -26,6 +33,9 @@ class OverlayVM(QObject):
     voiceStateChanged = Signal()
     voiceLevelChanged = Signal()
     voiceTranscriptChanged = Signal()
+    voiceSettingsChanged = Signal()
+    voiceSettingsRequested = Signal()
+    captureChoicesChanged = Signal()
 
     def __init__(
         self,
@@ -33,7 +43,6 @@ class OverlayVM(QObject):
         app_state: Any | None = None,
         chat_vm: Any | None = None,
         composer_vm: Any | None = None,
-        workspace_vm: Any | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -41,7 +50,6 @@ class OverlayVM(QObject):
         self._app_state = app_state
         self._chat_vm = chat_vm
         self._composer_vm = composer_vm
-        self._workspace_vm = workspace_vm
 
         # Reuse existing virtualized PaletteListModel with roleNames()
         self._palette_model = PaletteListModel(self)
@@ -52,10 +60,24 @@ class OverlayVM(QObject):
 
         # Voice / Vision HUD state
         self._voice_hud_visible: bool = False
-        self._voice_state: str = "idle"  # "idle" | "listening" | "thinking" | "speaking" | "capturing"
+        self._voice_state: str = "idle"  # "idle" | "listening" | "thinking" | "speaking"
         self._voice_level: float = 0.0
         self._voice_transcript: str = ""
+        self._voice_muted: bool = False
+        self._wake_enabled: bool = False
+        self._wake_status: str = ""
+        self._input_devices: list[dict[str, Any]] = []
+        self._output_devices: list[dict[str, Any]] = []
+        self._saved_devices_applied: bool = False
 
+        # Screen capture
+        self._window: Any | None = None
+        self._capture_choices: list[dict[str, Any]] = []
+        self._capture_waiting: bool = False
+
+        if self._chat_vm is not None:
+            self._chat_vm.activeTaskIdChanged.connect(self._follow_chat_with_wake)
+            self._chat_vm.conversationDeleted.connect(self._on_conversation_deleted)
         if self._composer_vm is not None:
             self._composer_vm.voiceRequested.connect(self.triggerVoiceHud)
             self._composer_vm.screenshotRequested.connect(self.triggerScreenCapture)
@@ -75,6 +97,14 @@ class OverlayVM(QObject):
         state = str(getattr(event, "state", "idle") or "idle").lower()
         self._voice_state = state
         self.voiceStateChanged.emit()
+        wake_status = str(getattr(event, "wake_status", "") or "")
+        wake_enabled = bool(getattr(event, "wake_enabled", False))
+        settings = (bool(getattr(event, "muted", False)), wake_enabled, wake_status)
+        if settings != (self._voice_muted, self._wake_enabled, self._wake_status):
+            if self._wake_enabled and not wake_enabled and not wake_status.startswith("Wake word"):
+                self._show_banner(wake_status, "warning")  # it stopped by itself and says why
+            self._voice_muted, self._wake_enabled, self._wake_status = settings
+            self.voiceSettingsChanged.emit()
         if state in ("listening", "thinking", "speaking"):
             self._set_voice_hud_visible(True)
 
@@ -108,10 +138,6 @@ class OverlayVM(QObject):
     def paletteOpen(self) -> bool:
         return self._palette_open
 
-    @Property(str, notify=paletteQueryChanged)
-    def paletteQuery(self) -> str:
-        return self._palette_query
-
     @Property(int, notify=paletteSelectedIndexChanged)
     def paletteSelectedIndex(self) -> int:
         return self._palette_selected_index
@@ -128,10 +154,9 @@ class OverlayVM(QObject):
     def voiceStateLabel(self) -> str:
         return {
             "idle": "Ready",
-            "listening": "Listening…",
+            "listening": "Listening… press again to send",
             "thinking": "Thinking…",
             "speaking": "Speaking…",
-            "capturing": "Capturing screen…",
         }.get(self._voice_state, self._voice_state.capitalize())
 
     @Property(float, notify=voiceLevelChanged)
@@ -141,6 +166,30 @@ class OverlayVM(QObject):
     @Property(str, notify=voiceTranscriptChanged)
     def voiceTranscript(self) -> str:
         return self._voice_transcript
+
+    @Property(bool, notify=voiceSettingsChanged)
+    def voiceMuted(self) -> bool:
+        return self._voice_muted
+
+    @Property(bool, notify=voiceSettingsChanged)
+    def wakeEnabled(self) -> bool:
+        return self._wake_enabled
+
+    @Property(str, notify=voiceSettingsChanged)
+    def wakeStatus(self) -> str:
+        return self._wake_status
+
+    @Property("QVariantList", notify=voiceSettingsChanged)
+    def inputDevices(self) -> list[dict[str, Any]]:
+        return list(self._input_devices)
+
+    @Property("QVariantList", notify=voiceSettingsChanged)
+    def outputDevices(self) -> list[dict[str, Any]]:
+        return list(self._output_devices)
+
+    @Property("QVariantList", notify=captureChoicesChanged)
+    def captureChoices(self) -> list[dict[str, Any]]:
+        return list(self._capture_choices)
 
     # -- Command Palette Logic (100% Python) -------------------------------
 
@@ -163,8 +212,10 @@ class OverlayVM(QObject):
             PaletteItem("tab:diagnostics", "Open Hardware & Diagnostics", "Inspect GPU VRAM, quantization, and governor profile", "Workspace", "diagnostics", "open_tab", payload="diagnostics", priority=21, keywords=("diagnostics", "vram", "gpu", "model")),
             # Actions
             PaletteItem("action:new", "New Conversation", "Start a fresh conversation", "Action", "plus", "new_chat", shortcut="Ctrl+N", priority=35, keywords=("new", "chat", "conversation")),
-            PaletteItem("action:voice", "Toggle Voice HUD", "Open floating voice push-to-talk pill", "Action", "mic", "voice_hud", shortcut="Ctrl+Shift+F9", priority=20, keywords=("voice", "mic", "ptt")),
-            PaletteItem("action:screen", "Capture Screen", "Capture visible screen area for review", "Action", "camera", "screen_capture", shortcut="Ctrl+Alt+Shift+S", priority=19, keywords=("screen", "screenshot", "capture")),
+            PaletteItem("action:voice", "Voice: Start or Send", "Start recording, or finish and send", "Action", "mic", "voice_hud", shortcut="Ctrl+Shift+F9", priority=20, keywords=("voice", "mic", "ptt")),
+            PaletteItem("action:voice_settings", "Voice Settings", "Microphone, speaker, mute and Hey Jarvis", "Action", "volume_on", "voice_settings", priority=18, keywords=("voice", "microphone", "speaker", "mute", "wake", "hey jarvis")),
+            PaletteItem("action:replay", "Replay Last Spoken Answer", "Say the last spoken answer again", "Action", "volume_on", "voice_replay", priority=17, keywords=("voice", "replay", "repeat", "speak")),
+            PaletteItem("action:screen", "Capture Screen", "Ask about the window behind Jarvis", "Action", "camera", "screen_capture", shortcut="Ctrl+Alt+Shift+S", priority=19, keywords=("screen", "screenshot", "capture")),
             PaletteItem("layout:compact", "Layout: Compact", "Collapse sidebar and drawer", "Layout", "layout", "set_layout", payload="compact", priority=15, keywords=("compact", "layout")),
             PaletteItem("layout:standard", "Layout: Standard", "Sidebar + conversation stream", "Layout", "layout", "set_layout", payload="standard", priority=14, keywords=("standard", "layout")),
             PaletteItem("layout:expanded", "Layout: Expanded", "Sidebar + stream + workspace drawer", "Layout", "layout", "set_layout", payload="expanded", priority=13, keywords=("expanded", "layout")),
@@ -301,6 +352,10 @@ class OverlayVM(QObject):
             self.triggerVoiceHud()
         elif kind == "screen_capture":
             self.triggerScreenCapture()
+        elif kind == "voice_settings":
+            self.voiceSettingsRequested.emit()
+        elif kind == "voice_replay":
+            self.replayLast()
 
     # -- Voice & Vision HUD Slots ------------------------------------------
 
@@ -317,8 +372,19 @@ class OverlayVM(QObject):
         self._app_state.showBanner("Wait for the model to finish loading, then try again.", "warning")
         return True
 
+    def _send_recording(self) -> bool:
+        """Finish the recording in progress, if there is one, and send it."""
+        turn = getattr(self._context.voice, "active", None) if self._context is not None else None
+        if turn is None or turn.phase not in ("Opening microphone", "Recording"):
+            return False
+        self._context.adapter.release_voice_ptt(turn)
+        return True
+
     @Slot()
     def triggerVoiceHud(self) -> None:
+        """Start recording. While recording, finish and send instead."""
+        if self._send_recording():
+            return
         if self._refuse_while_model_loads():
             return
         self._voice_level = 0.0
@@ -326,7 +392,7 @@ class OverlayVM(QObject):
         self._voice_transcript = ""
         if self._context is not None:
             try:
-                self._context.ensure_voice()
+                self._ensure_voice()
                 ok, reason = self._context.adapter.check_voice_availability()
                 if ok:
                     task_id = (
@@ -345,47 +411,209 @@ class OverlayVM(QObject):
         self.voiceTranscriptChanged.emit()
         self._set_voice_hud_visible(True)
 
+    # -- Voice settings ----------------------------------------------------
+
+    def _show_banner(self, text: str, tone: str = "info") -> None:
+        if self._app_state is not None:
+            self._app_state.showBanner(text, tone)
+
+    def _ensure_voice(self) -> Any | None:
+        """Start the voice service, using the devices chosen in an earlier session if they are still there."""
+        if self._context is None:
+            return None
+        voice = self._context.ensure_voice()
+        if voice is not None and not self._saved_devices_applied:
+            self._saved_devices_applied = True
+            for kind, apply in (("input", self._context.adapter.set_voice_input_device),
+                                ("output", self._context.adapter.set_voice_output_device)):
+                saved = self._saved_device(kind)
+                if saved is not None and (saved == "" or saved in {d["id"] for d in self._devices(kind)}):
+                    apply(saved or None)
+        return voice
+
+    def _saved_device(self, kind: str) -> str | None:
+        value = self._app_state.window_layout.get(f"voice_{kind}_device") if self._app_state is not None else None
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _devices(kind: str) -> list[dict[str, Any]]:
+        from ..voice_devices import list_audio_devices
+
+        found = list_audio_devices(kind)
+        # Windows lists each device once per audio system. WASAPI has the full names, and is the default here.
+        found = [d for d in found if "WASAPI" in d.hostapi] or found
+        # Numbers change when a device is plugged in. The name and audio system together do not.
+        return [{"id": f"{d.name}, {d.hostapi}", "label": d.name} for d in found]
+
+    def _device_rows(self, kind: str, current: Any) -> list[dict[str, Any]]:
+        rows = [{"id": "", "label": SYSTEM_DEFAULT}, *self._devices(kind)]
+        chosen = "" if current is None else str(current)
+        if chosen not in {row["id"] for row in rows}:
+            rows.append({"id": chosen, "label": chosen})  # set in the configuration file, or unplugged
+        return [{**row, "selected": row["id"] == chosen} for row in rows]
+
+    @Slot()
+    def refreshVoiceSettings(self) -> None:
+        voice = self._ensure_voice()
+        if voice is None:
+            self._input_devices, self._output_devices = [], []
+            self._wake_status = "Voice is not available. Check the [voice] settings and the model server."
+        else:
+            microphone, output = getattr(voice, "microphone", None), getattr(voice, "output", None)
+            if not self._wake_enabled and self._voice_state not in ("listening", "processing", "speaking"):
+                # Nothing is using audio, so it is safe to look for newly connected devices.
+                getattr(microphone, "refresh_devices", lambda: None)()
+            self._input_devices = self._device_rows("input", getattr(microphone, "device", None))
+            self._output_devices = self._device_rows("output", getattr(output, "device", None))
+        self.voiceSettingsChanged.emit()
+
+    @Slot(str, str)
+    def selectVoiceDevice(self, kind: str, device_id: str) -> None:
+        if self._ensure_voice() is None or kind not in ("input", "output"):
+            return
+        adapter = self._context.adapter
+        apply = adapter.set_voice_input_device if kind == "input" else adapter.set_voice_output_device
+        ok, detail = apply(device_id or None)
+        if not ok:
+            self._show_banner(detail, "warning")
+        if self._app_state is not None:
+            self._app_state.window_layout.update({f"voice_{kind}_device": device_id})
+        rows = [{**row, "selected": row["id"] == device_id}
+                for row in (self._input_devices if kind == "input" else self._output_devices)]
+        if kind == "input":
+            self._input_devices = rows
+        else:
+            self._output_devices = rows
+        self.voiceSettingsChanged.emit()
+
+    @Slot()
+    def toggleMute(self) -> None:
+        if self._ensure_voice() is None:
+            self._show_banner("Voice is not available.", "warning")
+            return
+        self._voice_muted = self._context.adapter.set_voice_muted(not self._voice_muted)
+        self.voiceSettingsChanged.emit()
+
+    @Slot()
+    def replayLast(self) -> None:
+        if self._context is None or self._context.adapter.replay_voice_last():
+            return
+        self._show_banner("Turn the sound back on to replay an answer." if self._voice_muted
+                          else "There is no spoken answer to replay yet.", "info")
+
+    @Slot(bool)
+    def setWakeEnabled(self, enabled: bool) -> None:
+        """Listen for "Hey Jarvis". Off at every start, so the microphone never opens unasked."""
+        voice = self._ensure_voice()
+        if voice is None:
+            self._show_banner("Voice is not available.", "warning")
+            return
+        task_id = None
+        if enabled:
+            task_id = (self._chat_vm.ensure_active_task("Voice conversation") if self._chat_vm is not None else None)
+            if task_id is None:
+                return
+        self._wake_enabled = enabled
+        self._context.adapter.set_voice_wake(task_id)
+        self.voiceSettingsChanged.emit()
+
+    @Slot()
+    def _follow_chat_with_wake(self) -> None:
+        """Spoken requests go to the chat on screen. A blank new chat takes over with its first message."""
+        if self._wake_enabled and self._context is not None and self._chat_vm.activeTaskId >= 0:
+            if getattr(self._context.voice, "wake_task", None) != self._chat_vm.activeTaskId:
+                self._context.adapter.set_voice_wake(self._chat_vm.activeTaskId)
+
+    @Slot(int)
+    def _on_conversation_deleted(self, task_id: int) -> None:
+        if self._wake_enabled and getattr(self._context.voice, "wake_task", None) == task_id:
+            self.setWakeEnabled(False)
+            self._show_banner('"Hey Jarvis" is off because its chat was deleted.', "info")
+
+    # -- Screen capture ----------------------------------------------------
+
+    def attach_window(self, window: Any) -> None:
+        self._window = window
+
+    def _own_windows(self) -> list[Any]:
+        return [w for w in QGuiApplication.topLevelWindows() if w.isVisible()]
+
+    @Slot()
+    def refreshCaptureChoices(self) -> None:
+        """List what can be captured: the window behind Jarvis, each monitor, and other open windows."""
+        rows = [{"kind": "foreground", "target": 0, "label": "Window behind Jarvis", "icon": "layout"}]
+        try:
+            from ..screen_capture import DesktopCapture
+
+            desktop = DesktopCapture()
+            monitors = desktop.monitor_choices()
+            own = {int(w.winId()) for w in self._own_windows()}
+            rows += [{"kind": "monitor", "target": n, "icon": "maximize",
+                      "label": f"Monitor {n}" if len(monitors) > 1 else "Whole screen"}
+                     for n in range(1, len(monitors) + 1)]
+            rows += [{"kind": "window", "target": int(handle), "label": title, "icon": "camera"}
+                     for handle, title in desktop.choices()
+                     if int(handle) not in own and title != "Program Manager"]
+        except (ToolError, ImportError, OSError):
+            pass  # The first choice still reports why when it is used.
+        self._capture_choices = rows
+        self.captureChoicesChanged.emit()
+
     @Slot()
     def triggerScreenCapture(self) -> None:
-        if self._refuse_while_model_loads():
-            return
-        self._voice_state = "capturing"
-        self._voice_level = 0.0
-        self._voice_transcript = ""
-        self.voiceStateChanged.emit()
-        self.voiceLevelChanged.emit()
-        self.voiceTranscriptChanged.emit()
-        self._set_voice_hud_visible(True)
+        self.captureScreen("foreground", 0)
 
+    @Slot(str, "QVariant")
+    def captureScreen(self, kind: str, target: Any) -> None:
+        """Step out of the way, take the picture, come back, then ask the model about it."""
+        if self._capture_waiting or self._refuse_while_model_loads():
+            return
         if self._context is None or self._context.turns is None:
-            if self._app_state is not None:
-                self._app_state.showBanner("Local runtime backend is not configured for screen capture.", "warning")
+            self._show_banner("Local runtime backend is not configured for screen capture.", "warning")
             return
-        try:
-            from ..screen_capture import Capture
+        if self._app_state is not None and self._app_state.isStreaming:
+            self._show_banner("Wait for the current reply to finish, or stop it, then capture again.", "warning")
+            return
+        from ..screen_capture import Capture
 
-            capture = Capture()
-            question = (
-                self._composer_vm.text.strip()
-                if self._composer_vm is not None and self._composer_vm.text.strip()
-                else "Review this screenshot."
-            )
-            task_id = (
-                self._chat_vm.ensure_active_task(question, role="vision")
-                if self._chat_vm is not None
-                else None
-            )
-            if task_id is not None:
-                self._context.adapter.submit_screen_review(
-                    self._context.turns,
-                    task_id,
-                    question,
-                    capture,
-                )
-        except Exception as exc:
-            if self._app_state is not None:
-                self._app_state.showBanner(f"Screen capture unavailable: {exc}", "warning")
-            self._set_voice_hud_visible(False)
+        request = Capture(target=kind, monitor=int(target) if kind == "monitor" else 1,
+                          window=int(target) if kind == "window" else None)
+        self._set_voice_hud_visible(False)
+        window = self._window if self._window is not None and self._window.isVisible() else None
+        self._capture_waiting = True
+        if window is not None:
+            window.setVisible(False)
+        QTimer.singleShot(HIDE_DELAY_MS if window is not None else 0, lambda: self._finish_capture(request, window))
+
+    def _finish_capture(self, request: Any, window: Any | None) -> None:
+        frame = None
+        try:
+            from ..screen_capture import DesktopCapture
+
+            frame = DesktopCapture().grab(request)
+        except ImportError:
+            self._show_banner("Install Jarvis's pinned screenshot dependencies.", "warning")
+        except (ToolError, OSError) as exc:
+            self._show_banner(f"Screen capture unavailable: {exc}", "warning")
+        finally:
+            self._capture_waiting = False
+            if window is not None:
+                window.setVisible(True)
+                window.requestActivate()
+        if frame is None:
+            return
+        typed = self._composer_vm.text.strip() if self._composer_vm is not None else ""
+        question = typed or "Review this screenshot."
+        task_id = self._chat_vm.ensure_active_task(question, role="vision") if self._chat_vm is not None else None
+        if task_id is None:
+            return
+        turn_id = uuid4().hex
+        self._chat_vm.append_user_message(question, turn_id=turn_id)
+        if typed:
+            self._composer_vm.setText("")
+        self._context.adapter.submit_screen_review(self._context.turns, task_id, question, frame, turn_id=turn_id)
+
+    # -- Stop --------------------------------------------------------------
 
     @Slot()
     def bargeInCancel(self) -> None:
@@ -397,8 +625,4 @@ class OverlayVM(QObject):
         self.voiceStateChanged.emit()
         self.voiceLevelChanged.emit()
         self.voiceTranscriptChanged.emit()
-        self._set_voice_hud_visible(False)
-
-    @Slot()
-    def hideVoiceHud(self) -> None:
         self._set_voice_hud_visible(False)

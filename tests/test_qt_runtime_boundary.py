@@ -44,7 +44,6 @@ RUNTIME_MODULES = (
     "knowledge.py",
     "screen_review.py",
     "workspace.py",
-    "app_interaction.py",
     "desktop_turn.py",
     "runtime_events.py",
     "runtime_controller.py",

@@ -725,6 +725,8 @@ class RuntimeController:
                         except ToolError as fix_exc:
                             if fix_exc.code == "canceled" or handle.cancel.is_set():
                                 raise
+                    # Opening the task later shows what was done, without feeding it to the model.
+                    state.save_reference_turn(agent.task, goal, outcome.display(), [])
                     if self.journal is not None:
                         try:
                             self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
@@ -745,125 +747,6 @@ class RuntimeController:
                     self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
 
         return self._launch("workspace", work, turn_id=turn_id, run_id=run_id)
-
-    def submit_app_interaction_flow(
-        self,
-        interaction: Any,
-        text: str,
-        *,
-        turn_id: str | None = None,
-        run_id: str | None = None,
-        idempotency_key: str | None = None,
-    ) -> RunHandle:
-        """Run AppInteraction.inspect(), gate apply() on PermissionGate, then execute."""
-
-        def work(handle: RunHandle, emitter: EventEmitter) -> None:
-            tool_call_id = uuid4().hex
-            emitter.run_started(kind="app_interaction", prompt=text, tool_call_id=tool_call_id)
-            if self.journal is not None:
-                try:
-                    self.journal.begin_run(
-                        run_id=handle.run_id,
-                        turn_id=handle.turn_id,
-                        kind="app_interaction",
-                        resumable=False,
-                        idempotent=True,
-                        checkpoint={"stage": "inspect"},
-                    )
-                except Exception:
-                    pass
-            try:
-                emitter.phase_changed("Inspecting app window", tool_call_id=tool_call_id)
-                preview = interaction.inspect(text, handle.cancel)
-                check_turn(handle.cancel)
-                emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
-                if self.journal is not None:
-                    try:
-                        self.journal.checkpoint_run(handle.run_id, status="awaiting_approval")
-                    except Exception:
-                        pass
-                risk = score_action_risk(
-                    "app_interaction",
-                    preview.display(),
-                    text,
-                    self._active_system_one(),
-                    is_write=True,
-                    on_event=emitter,
-                    run_id=handle.run_id,
-                )
-                decision = self.permissions.request(
-                    emitter,
-                    tool="app_interaction",
-                    summary=f"Apply Display name {text!r}",
-                    details=preview.display(),
-                    tool_call_id=tool_call_id,
-                    idempotency_key=idempotency_key or f"app:{handle.run_id}",
-                    payload=preview,
-                    risk_level=risk.risk_level,
-                    risk_confidence=risk.confidence,
-                    gate_notes=risk.gate_notes,
-                    requires_confirmation=risk.requires_confirmation,
-                    cancel=handle.cancel,
-                )
-                if decision.decision == "canceled" or handle.cancel.is_set():
-                    interaction.preview = None
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
-                    emitter.run_canceled(reason=decision.reason or "App interaction canceled.",
-                                         tool_call_id=tool_call_id)
-                    return
-                if not decision.approved:
-                    interaction.preview = None
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": "rejected"})
-                        except Exception:
-                            pass
-                    emitter.run_completed(status="rejected", text="Preview declined.", tool_call_id=tool_call_id)
-                    return
-                emitter.phase_changed("Applying app actions", tool_call_id=tool_call_id)
-                if self.journal is not None:
-                    try:
-                        self.journal.mark_side_effect_started(handle.run_id, checkpoint={"stage": "apply"})
-                    except Exception:
-                        pass
-                outcome = interaction.apply(
-                    preview,
-                    cancel=handle.cancel,
-                    on_progress=lambda step: emitter.tool_progress(
-                        "app_interaction", "progress", "running", step, tool_call_id=tool_call_id
-                    ),
-                )
-                if handle.cancel.is_set() or outcome.status == "stopped":
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
-                    emitter.run_canceled(reason=outcome.detail, tool_call_id=tool_call_id)
-                    return
-                if self.journal is not None:
-                    try:
-                        self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
-                    except Exception:
-                        pass
-                emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
-                                      tool_call_id=tool_call_id)
-            except Exception as exc:
-                if handle.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
-                    emitter.run_canceled(reason=str(exc) or "App interaction canceled.", tool_call_id=tool_call_id)
-                else:
-                    self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
-
-        return self._launch("app_interaction", work, turn_id=turn_id, run_id=run_id)
 
     def submit_screen_review(
         self,

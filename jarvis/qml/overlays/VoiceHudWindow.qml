@@ -9,7 +9,7 @@ Window {
     id: hud
 
     visible: OverlayVM.voiceHudVisible
-    width: 340
+    width: 372
     height: 58
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
@@ -40,7 +40,7 @@ Window {
 
                 LucideIcon {
                     anchors.centerIn: parent
-                    name: OverlayVM.voiceState === "capturing" ? "camera" : "mic"
+                    name: "mic"
                     size: 15
                     color: OverlayVM.voiceState === "listening" ? Theme.accent : Theme.textPrimary
                 }
@@ -96,6 +96,33 @@ Window {
                     elide: Text.ElideRight
                     Layout.fillWidth: true
                 }
+            }
+
+            IconButton {
+                visible: OverlayVM.voiceState === "listening"
+                iconName: "send"
+                iconSize: 13
+                buttonSize: 28
+                tooltipText: "Finish and send"
+                onClicked: OverlayVM.triggerVoiceHud()
+            }
+
+            IconButton {
+                visible: OverlayVM.voiceState !== "listening"
+                iconName: "refresh"
+                iconSize: 13
+                buttonSize: 28
+                tooltipText: "Say the last answer again"
+                enabled: OverlayVM.voiceState !== "processing" && OverlayVM.voiceState !== "speaking"
+                onClicked: OverlayVM.replayLast()
+            }
+
+            IconButton {
+                iconName: OverlayVM.voiceMuted ? "volume_off" : "volume_on"
+                iconSize: 13
+                buttonSize: 28
+                tooltipText: OverlayVM.voiceMuted ? "Speak answers" : "Mute spoken answers"
+                onClicked: OverlayVM.toggleMute()
             }
 
             // Barge-in cancel button

@@ -1,6 +1,5 @@
 """Bounded, cancellable push-to-talk pipeline shared by the tray and timing harness."""
 
-import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -12,10 +11,7 @@ from .config import JarvisError
 from .tool_flow import Receipt
 from .tool_schema import ToolError
 from .tts_stream import (
-    ABBREVIATIONS,
-    CODE_BLOCK_SPOKEN_CUE,
     SentenceStreamChunker,
-    StreamingTtsPipeline,
     sanitize_for_speech,
 )
 
@@ -179,11 +175,6 @@ class Voice:
             }
         self._notify(payload)
 
-    def runtime_state(self) -> str:
-        with self.lock:
-            phase = self.active.phase if self.active is not None else "Ready"
-            return map_voice_phase(phase, available=self.available, suspended=self.suspended)
-
     def snapshot(self):
         with self.lock:
             t = self.active
@@ -263,22 +254,6 @@ class Voice:
     def barge_in(self, *, reason: str = "barge_in", background: bool = False) -> float | None:
         """Trigger instant barge-in: stop active playback, drain queues, and abort pending synthesis."""
         return self.stop(background=background, reason=reason)
-
-    def on_vad_speech_detected(self, probability: float, *, threshold: float = 0.55) -> bool:
-        """Silero VAD barge-in hook: interrupt active speech playback immediately when user speaks."""
-        if float(probability) < float(threshold):
-            return False
-        with self.lock:
-            turn = self.active
-            should_interrupt = (
-                turn is not None
-                and not turn.cancel.is_set()
-                and turn.phase in {"Speaking", "Thinking"}
-            )
-        if not should_interrupt:
-            return False
-        self.barge_in(reason="silero_vad_barge_in", background=False)
-        return True
 
     def _abort(self, turn):
         try:
@@ -629,6 +604,7 @@ class Voice:
                 if self.wake_task == task_id:
                     self.wake_task = None
                     self.wake_status = str(exc) if isinstance(exc, JarvisError) else "Wake-word audio failed."
+            self._emit_state(reason="wake_failed")
             if turn is not None:
                 self._error(turn, exc)
         finally:

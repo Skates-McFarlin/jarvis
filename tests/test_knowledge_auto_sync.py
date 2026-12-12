@@ -13,10 +13,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+from jarvis.app_context import ShellContext
 from jarvis.config import Config
 from jarvis.knowledge import Knowledge
 from jarvis.qml_app import create_qml_shell
-from jarvis.ui.shell import ShellContext
 
 ROOT = Path(__file__).resolve().parents[1]
 FAST = {"poll_ms": 20, "startup_delay": 0.0, "debounce": 0.1, "burst_limit": 1.0, "retry": 0.3}

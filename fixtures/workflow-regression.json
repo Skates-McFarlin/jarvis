@@ -13,7 +13,6 @@
   "continuity": [
     "test_core.LocalCoreTests.test_lifecycle_and_wire_messages_after_reset",
     "test_core.LocalCoreTests.test_open_objective_drops_old_history_and_preserves_state",
-    "test_knowledge_desktop.DesktopIndexTests.test_watcher_handles_nested_add_edit_replace_rename_delete_and_restart",
     "test_knowledge_desktop.DesktopIndexTests.test_unavailable_selection_preserves_previous_snapshot_and_cli_recovers",
     "test_project_data.ProjectDataTests.test_explicit_memory_edit_overrides_later_jobs_and_can_be_forgotten"
   ],
@@ -23,7 +22,6 @@
     "test_screen_review.ScreenshotTests.test_hidden_blank_and_unknown_region_never_get_fabricated_labels"
   ],
   "spec": [
-    "test_handoff.HandoffTests.test_desktop_controls_run_voice_cancel_and_export",
     "test_handoff.HandoffTests.test_cli_round_trip_binds_project_scope_ids_and_input_hashes",
     "test_handoff.HandoffTests.test_bad_specs_fail_before_publishing",
     "test_handoff.HandoffTests.test_tampered_markdown_and_changed_input_fail_verification"
@@ -43,11 +41,5 @@
     "test_workspace.WorkspaceTests.test_stop_reports_first_edit_and_skips_check",
     "test_workspace.WorkspaceTests.test_subprocess_stop_reaps_child",
     "test_workspace.WorkspaceTests.test_scope_link_escape_and_uninspected_replacement"
-  ],
-  "windows_app": [
-    "test_app_interaction.AppInteractionTests.test_desktop_releases_workspace_and_app_approval_workflows",
-    "test_app_interaction.AppInteractionTests.test_stop_midway_and_keep_setting_unsaved",
-    "test_app_interaction.AppInteractionTests.test_changed_window_pauses_before_first_action",
-    "test_app_interaction.AppInteractionTests.test_missing_control_and_unexpected_dialog"
   ]
 }

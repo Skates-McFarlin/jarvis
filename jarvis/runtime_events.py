@@ -605,14 +605,6 @@ class PermissionGate:
             self._cond.notify_all()
         return count
 
-    def pending_ids(self) -> tuple[str, ...]:
-        with self._cond:
-            return tuple(self._pending.keys())
-
-    def decision_for(self, request_id: str) -> PermissionDecision | None:
-        with self._cond:
-            return self._resolved.get(request_id)
-
 
 @dataclass
 class _TokenBatch:

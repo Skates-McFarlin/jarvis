@@ -6,12 +6,13 @@ from dataclasses import replace
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
+from jarvis.app_context import ShellContext
 from jarvis.config import Config, Endpoint, Mode
 from jarvis.context_budget import (
     MESSAGE_FRAMING_TOKENS,
@@ -31,7 +32,8 @@ from jarvis.context_budget import (
 from jarvis.core import Core
 from jarvis.knowledge import Knowledge
 from jarvis.memory import Memory
-from jarvis.routing import CATEGORY_LABELS, INTERACTION_MODES, classify_request, mailbox_tool
+from jarvis.qml_app import create_qml_shell
+from jarvis.routing import CATEGORY_LABELS, classify_request, mailbox_tool
 from jarvis.runtime import Result
 from jarvis.screen_capture import Rect
 from jarvis.screen_review import VisionModel
@@ -39,9 +41,6 @@ from jarvis.state import State
 from jarvis.tool_flow import Receipt, ToolFlow
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
-from jarvis.ui.shell import JarvisShellWindow, ShellContext
-from jarvis.ui.theme import ThemeManager
-from jarvis.ui.tokens import ThemeMode
 
 
 def _get_app() -> QApplication:
@@ -689,76 +688,29 @@ class EndToEndIntegrationTests(unittest.TestCase):
         self.assertIn("unresolved_constraints", plan_1.preserved_signals)
         self.assertIn("user_preferences", plan_1.preserved_signals)
 
-    def test_pyside6_composer_mode_selector_and_override_precedence(self) -> None:
+    def test_composer_mode_overrides_automatic_routing(self) -> None:
         app = _get_app()
-        theme = ThemeManager(app, initial_mode=ThemeMode.LIGHT)
         # This test counts turn requests, so leave out the memory suggestion pass that follows a turn.
         config = replace(self.config, memory={"suggestions": False})
-        ctx = ShellContext.create(config)
+        ctx = ShellContext.create(config, auto_connect_quit=False)
         ctx.turns = Turns(config, ctx.state, self.runtime)
-        window = JarvisShellWindow(ctx, theme, restore_state=False)
-        try:
-            # Verify Auto / Quick / Deep buttons and default Auto indication.
-            self.assertEqual(tuple(window._interaction_mode_buttons.keys()), INTERACTION_MODES)
-            self.assertEqual(window.interaction_mode, "auto")
-            self.assertTrue(window._interaction_mode_buttons["auto"].isChecked())
-            self.assertEqual(window.active_mode_indicator.text(), "Mode: Auto")
-
-            # Clicking Deep switches active mode and shows clear override indication.
-            emitted: list[str] = []
-            window.interaction_mode_changed.connect(emitted.append)
-            window._interaction_mode_buttons["deep"].click()
-            self.assertEqual(window.interaction_mode, "deep")
-            self.assertEqual(emitted, ["deep"])
-            self.assertEqual(window.active_mode_indicator.text(), "Mode: Deep (override)")
-
-            # Submitting a quick greeting while Deep is selected overrides to thinking mode.
-            window.composer_input.setPlainText("Hi Jarvis!")
-            window.submit_composer_prompt()
-            for _ in range(40):
-                QCoreApplication.processEvents()
-                if not ctx.adapter.active_runs() and self.runtime.calls:
-                    break
-                import time
-                time.sleep(0.02)
-            self.assertEqual(len(self.runtime.calls), 1)
-            self.assertEqual(self.runtime.calls[-1]["mode"], "thinking")
-
-            # Explicit per-turn override parameter overrides composer selection without mutating composer mode.
-            window.submit_unified_turn(
-                "Compare and contrast two database architectures step by step.",
-                source="text",
-                interaction_mode="quick",
-            )
-            for _ in range(40):
-                QCoreApplication.processEvents()
-                if not ctx.adapter.active_runs() and len(self.runtime.calls) >= 2:
-                    break
-                import time
-                time.sleep(0.02)
-            self.assertEqual(len(self.runtime.calls), 2)
-            self.assertEqual(self.runtime.calls[-1]["mode"], "fast")
-            # Composer's persistent selection remains Deep.
-            self.assertEqual(window.interaction_mode, "deep")
-
-            # Switching back to Auto allows adaptive routing and updates active mode indicator.
-            window.set_interaction_mode("auto")
-            self.assertEqual(window.active_mode_indicator.text(), "Mode: Auto")
-            window.composer_input.setPlainText("Hello again!")
-            window.submit_composer_prompt()
-            for _ in range(40):
-                QCoreApplication.processEvents()
-                if not ctx.adapter.active_runs() and len(self.runtime.calls) >= 3 and "Auto → Quick" in window.active_mode_indicator.text():
-                    break
-                import time
-                time.sleep(0.02)
-            QCoreApplication.processEvents()
-            self.assertEqual(len(self.runtime.calls), 3)
-            self.assertEqual(self.runtime.calls[-1]["mode"], "fast")
-            self.assertIn("Auto → Quick", window.active_mode_indicator.text())
-        finally:
-            window.close()
-            ctx.adapter.shutdown(timeout=2.0)
+        session = create_qml_shell(ctx, enable_system_tray=False, enable_mica=False, show_window=False, app=app)
+        self.addCleanup(ctx.adapter.shutdown, timeout=2.0)
+        self.addCleanup(session.close)
+        composer = session.composer_vm
+        self.assertEqual(composer.mode, "auto")
+        for count, (mode, expected) in enumerate((("deep", "thinking"), ("quick", "fast"), ("auto", "fast")), 1):
+            with self.subTest(mode=mode):
+                composer.setMode(mode)
+                composer.setText("Hi Jarvis!")
+                composer.send()
+                stop = time.monotonic() + 5
+                while (len(self.runtime.calls) < count or ctx.adapter.active_runs()) and time.monotonic() < stop:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(len(self.runtime.calls), count)
+                self.assertEqual(self.runtime.calls[-1]["mode"], expected)
+                self.assertEqual(composer.mode, mode)
 
 
 if __name__ == "__main__":

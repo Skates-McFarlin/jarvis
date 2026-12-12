@@ -488,10 +488,6 @@ class MemoryFitEstimate:
     warnings: tuple[str, ...] = ()
 
     @property
-    def fits_comfortably(self) -> bool:
-        return self.overall_status == "ok"
-
-    @property
     def exceeds_capacity(self) -> bool:
         """True when the load is over the hardware's total size, so freeing memory first cannot help."""
         if self.ram_status == "oom_risk":

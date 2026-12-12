@@ -9,9 +9,9 @@ from typing import Any
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..app_context import ShellContext
 from ..model_registry import ModelTuningConfig, infer_model_source
 from ..model_switcher import NoOpBackendLifecycle
-from ..ui.shell import ShellContext
 from .window_layout import DRAWER_RANGE, SIDEBAR_RANGE, WindowLayoutStore, clamp_width
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -79,7 +79,6 @@ class AppState(QObject):
     activeModelTuningChanged = Signal()
     contextBudgetChanged = Signal()
     bannerChanged = Signal()
-    micaEnabledChanged = Signal()
     panelWidthsChanged = Signal()
     modelSwitchingChanged = Signal()
 
@@ -133,9 +132,6 @@ class AppState(QObject):
             "knowledge": 0,
             "history": 0,
         }
-
-        # Windows 11 Mica backdrop flag
-        self._mica_enabled: bool = False
 
         # Side panel widths the user dragged, remembered between launches
         state_dir = getattr(getattr(context, "config", None), "state_dir", None)
@@ -561,10 +557,6 @@ class AppState(QObject):
         return self._runtime_status
 
     @Property(str, notify=runtimeStatusChanged)
-    def runtimeStatusLabel(self) -> str:
-        return self._runtime_status_label
-
-    @Property(str, notify=runtimeStatusChanged)
     def runtimeStatusDetail(self) -> str:
         return self._runtime_status_detail
 
@@ -580,10 +572,6 @@ class AppState(QObject):
     def activeModelId(self) -> str:
         return self._active_model_id
 
-    @Property(str, notify=telemetryChanged)
-    def pendingModelId(self) -> str:
-        return self._pending_model_id
-
     @Property("QVariantList", notify=telemetryChanged)
     def availableModels(self) -> list[dict[str, Any]]:
         return list(self._available_models)
@@ -596,23 +584,11 @@ class AppState(QObject):
     def quantization(self) -> str:
         return self._quantization
 
-    @Property(float, notify=telemetryChanged)
-    def vramUsedGb(self) -> float:
-        return self._vram_used_gb
-
-    @Property(float, notify=telemetryChanged)
-    def vramTotalGb(self) -> float:
-        return self._vram_total_gb
-
     @Property(str, notify=telemetryChanged)
     def vramSummary(self) -> str:
         if self._vram_total_gb <= 0:
             return "CPU"
         return f"{self._vram_used_gb:.1f}/{self._vram_total_gb:.1f} GB"
-
-    @Property(float, notify=telemetryChanged)
-    def tokensPerSec(self) -> float:
-        return self._tokens_per_sec
 
     @Property("QVariantMap", notify=activeModelTuningChanged)
     def activeModelTuning(self) -> dict[str, Any]:
@@ -657,10 +633,6 @@ class AppState(QObject):
     def bannerTone(self) -> str:
         return self._banner_tone
 
-    @Property(bool, notify=micaEnabledChanged)
-    def micaEnabled(self) -> bool:
-        return self._mica_enabled
-
     # -- Slots -------------------------------------------------------------
 
     @Slot(str)
@@ -701,20 +673,12 @@ class AppState(QObject):
         return self._drawer_width
 
     @Property(int, constant=True)
-    def sidebarMinWidth(self) -> int:
-        return SIDEBAR_RANGE[0]
-
-    @Property(int, constant=True)
     def sidebarMaxWidth(self) -> int:
         return SIDEBAR_RANGE[1]
 
     @Property(int, constant=True)
     def drawerMinWidth(self) -> int:
         return DRAWER_RANGE[0]
-
-    @Property(int, constant=True)
-    def drawerMaxWidth(self) -> int:
-        return DRAWER_RANGE[1]
 
     @Slot(int)
     def setSidebarWidth(self, width: int) -> None:
@@ -761,14 +725,6 @@ class AppState(QObject):
         self.setDrawerOpen(True)
 
     @Slot(str)
-    def setActiveWorkspaceTab(self, tab: str) -> None:
-        normalized = tab.strip().lower()
-        if normalized not in _WORKSPACE_TABS or normalized == self._active_workspace_tab:
-            return
-        self._active_workspace_tab = normalized
-        self.activeWorkspaceTabChanged.emit()
-
-    @Slot(str)
     def setThemeMode(self, mode: str) -> None:
         normalized = mode.strip().lower()
         if normalized == "system":
@@ -782,14 +738,6 @@ class AppState(QObject):
     def cycleThemeMode(self) -> None:
         idx = _THEME_MODES.index(self._theme_mode)
         self.setThemeMode(_THEME_MODES[(idx + 1) % len(_THEME_MODES)])
-
-    @Slot(str)
-    def setWindowTitle(self, title: str) -> None:
-        cleaned = title.strip() or "Jarvis"
-        if cleaned == self._window_title:
-            return
-        self._window_title = cleaned
-        self.windowTitleChanged.emit()
 
     @Slot(int, int, int, int, int)
     def updateContextBudget(
@@ -843,12 +791,6 @@ class AppState(QObject):
             return
         self._banner_text = ""
         self.bannerChanged.emit()
-
-    def set_mica_enabled(self, enabled: bool) -> None:
-        val = bool(enabled)
-        if val != self._mica_enabled:
-            self._mica_enabled = val
-            self.micaEnabledChanged.emit()
 
     @Slot()
     def refreshTelemetry(self) -> None:

@@ -7,10 +7,8 @@ metadata—never triggers hidden LLM calls.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import json
+from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import Any, Literal, Sequence
 
 from PySide6.QtCore import QAbstractListModel, QAbstractTableModel, QModelIndex, Qt
@@ -299,106 +297,6 @@ def run_knowledge_search(
     return results
 
 
-class IndexedDocumentsModel(QAbstractTableModel):
-    """Virtualized table model for indexed Knowledge documents and metadata flags."""
-
-    COLUMNS = ("Folder", "Document", "Sections", "Status", "Detail")
-    ROW_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-    PathRole = int(Qt.ItemDataRole.UserRole) + 2
-    SectionCountRole = int(Qt.ItemDataRole.UserRole) + 3
-    FlagRole = int(Qt.ItemDataRole.UserRole) + 4
-    FlagDetailRole = int(Qt.ItemDataRole.UserRole) + 5
-    ShaRole = int(Qt.ItemDataRole.UserRole) + 6
-    FolderRole = int(Qt.ItemDataRole.UserRole) + 7
-    DisplayPathRole = int(Qt.ItemDataRole.UserRole) + 8
-
-    def __init__(self, parent: Any = None) -> None:
-        super().__init__(parent)
-        self._rows: list[IndexedDocumentRow] = []
-
-    def roleNames(self) -> dict[int, bytes]:  # type: ignore[override]
-        return {
-            int(Qt.ItemDataRole.DisplayRole): b"display",
-            int(Qt.ItemDataRole.ToolTipRole): b"toolTip",
-            self.PathRole: b"docPath",
-            self.SectionCountRole: b"sectionCount",
-            self.FlagRole: b"flag",
-            self.FlagDetailRole: b"flagDetail",
-            self.ShaRole: b"sha256Short",
-            self.FolderRole: b"folder",
-            self.DisplayPathRole: b"displayPath",
-        }
-
-    def set_rows(self, rows: Sequence[IndexedDocumentRow]) -> None:
-        self.beginResetModel()
-        self._rows = list(rows)
-        self.endResetModel()
-
-    def row_at(self, row: int) -> IndexedDocumentRow | None:
-        if 0 <= row < len(self._rows):
-            return self._rows[row]
-        return None
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._rows)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self.COLUMNS)
-
-    def headerData(
-        self,
-        section: int,
-        orientation: Qt.Orientation,
-        role: int = Qt.ItemDataRole.DisplayRole,
-    ) -> Any:
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            if 0 <= section < len(self.COLUMNS):
-                return self.COLUMNS[section]
-        return None
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid() or not (0 <= index.row() < len(self._rows)):
-            return None
-        item = self._rows[index.row()]
-        col = index.column()
-        if role == Qt.ItemDataRole.DisplayRole:
-            if col == 0:
-                return item.top_level_folder
-            if col == 1:
-                return item.display_path
-            if col == 2:
-                return str(item.section_count)
-            if col == 3:
-                return {
-                    "ok": "Indexed",
-                    "warning": "Warning",
-                    "outdated": "Outdated",
-                    "conflict": "Conflict",
-                    "forgotten": "Removed",
-                }.get(item.flag, item.flag)
-            if col == 4:
-                return item.flag_detail or f"sha256:{item.sha256_short}"
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{item.path}\nFolder: {item.top_level_folder}\nSections: {item.section_count}\nStatus: {item.flag}\n{item.flag_detail}"
-        if role == self.ROW_ROLE:
-            return item
-        if role == self.PathRole:
-            return item.path
-        if role == self.SectionCountRole:
-            return item.section_count
-        if role == self.FlagRole:
-            return item.flag
-        if role == self.FlagDetailRole:
-            return item.flag_detail or f"sha256:{item.sha256_short}"
-        if role == self.ShaRole:
-            return item.sha256_short
-        if role == self.FolderRole:
-            return item.top_level_folder
-        if role == self.DisplayPathRole:
-            return item.display_path
-        return None
-
-
 class RetrievalResultsModel(QAbstractListModel):
     """Virtualized list model for explainable Knowledge retrieval hits."""
 
@@ -431,11 +329,6 @@ class RetrievalResultsModel(QAbstractListModel):
         self._hits = list(hits)
         self.endResetModel()
 
-    def hit_at(self, row: int) -> RetrievalHitRow | None:
-        if 0 <= row < len(self._hits):
-            return self._hits[row]
-        return None
-
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._hits)
 
@@ -467,6 +360,7 @@ class RetrievalResultsModel(QAbstractListModel):
 # ---------------------------------------------------------------------------
 # 2. Persistent Memories & Preferences Model
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class MemoryRecordRow:
@@ -626,11 +520,6 @@ class MemoryRecordsModel(QAbstractTableModel):
         self._visible = out
         self.endResetModel()
 
-    def record_at(self, row: int) -> MemoryRecordRow | None:
-        if 0 <= row < len(self._visible):
-            return self._visible[row]
-        return None
-
     def all_records(self) -> list[MemoryRecordRow]:
         return list(self._all)
 
@@ -697,265 +586,7 @@ class MemoryRecordsModel(QAbstractTableModel):
 # 3. Active Turn Context Model
 # ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class ContextEntryRow:
-    category: str  # "Task" | "Constraint" | "Fact" | "Evidence" | "Memory" | "Pending"
-    title: str
-    detail: str
-    provenance: str = ""
-    flag: RecordFlag = "ok"
-
-
-def load_active_turn_context(
-    state: State,
-    task_id: int | None,
-    *,
-    live_evidence: Sequence[dict[str, Any]] = (),
-) -> list[ContextEntryRow]:
-    """Assemble transparent active-turn context from State and live evidence (zero internal reasoning)."""
-    entries: list[ContextEntryRow] = []
-
-    if task_id is not None:
-        try:
-            task = state.status(task_id)
-            entries.append(
-                ContextEntryRow(
-                    category="Task",
-                    title=str(task.get("goal") or f"Task #{task_id}"),
-                    detail=f"Role: {task.get('role', 'admin')} · Status: {task.get('status', 'active')}",
-                    provenance=f"task #{task_id}",
-                )
-            )
-            t_state = task.get("state") or {}
-            for item in t_state.get("constraints") or []:
-                entries.append(ContextEntryRow("Constraint", str(item), "Active task constraint", f"task #{task_id}"))
-            for item in t_state.get("facts") or []:
-                entries.append(ContextEntryRow("Fact", str(item), "Recorded objective fact", f"task #{task_id}"))
-            for item in t_state.get("pending_questions") or []:
-                entries.append(ContextEntryRow("Pending", str(item), "Open question", f"task #{task_id}"))
-            if t_state.get("pending_action"):
-                entries.append(
-                    ContextEntryRow("Pending", str(t_state["pending_action"]), "Pending action", f"task #{task_id}")
-                )
-        except Exception:
-            pass
-
-    # Live evidence / citations attached to active turn
-    for ev in live_evidence:
-        label = str(ev.get("label") or ev.get("heading") or ev.get("path") or "Source")
-        location = str(ev.get("location") or "")
-        target = str(ev.get("target") or ev.get("path") or "")
-        snippet = str(ev.get("snippet") or ev.get("body") or target)
-        entries.append(
-            ContextEntryRow(
-                category="Evidence",
-                title=label,
-                detail=snippet[:240],
-                provenance=f"{target} · {location}".strip(" ·"),
-            )
-        )
-
-    # Prompt-injected persistent memory records
-    mem = Memory(state)
-    with state.transaction("BEGIN") as db:
-        records = mem.prompt_records(db)
-    for key, info in sorted(records.items()):
-        if info.get("status") == "conflict":
-            entries.append(
-                ContextEntryRow(
-                    category="Memory",
-                    title=key,
-                    detail="Conflicting assertions — excluded until resolved",
-                    provenance="memory_assertions",
-                    flag="conflict",
-                )
-            )
-        else:
-            entries.append(
-                ContextEntryRow(
-                    category="Memory",
-                    title=f"{key} = {info.get('value', '')}",
-                    detail=f"Source: {info.get('source', '')}",
-                    provenance=f"rev #{info.get('revision', '')}",
-                )
-            )
-    return entries
-
-
-class ActiveTurnContextModel(QAbstractListModel):
-    """Virtualized list model for transparent active-turn context items."""
-
-    ENTRY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-    CategoryRole = int(Qt.ItemDataRole.UserRole) + 2
-    TitleRole = int(Qt.ItemDataRole.UserRole) + 3
-    DetailRole = int(Qt.ItemDataRole.UserRole) + 4
-    ProvenanceRole = int(Qt.ItemDataRole.UserRole) + 5
-    FlagRole = int(Qt.ItemDataRole.UserRole) + 6
-
-    def __init__(self, parent: Any = None) -> None:
-        super().__init__(parent)
-        self._entries: list[ContextEntryRow] = []
-
-    def roleNames(self) -> dict[int, bytes]:  # type: ignore[override]
-        return {
-            int(Qt.ItemDataRole.DisplayRole): b"display",
-            self.CategoryRole: b"category",
-            self.TitleRole: b"title",
-            self.DetailRole: b"detail",
-            self.ProvenanceRole: b"provenance",
-            self.FlagRole: b"flag",
-        }
-
-    def set_entries(self, entries: Sequence[ContextEntryRow]) -> None:
-        self.beginResetModel()
-        self._entries = list(entries)
-        self.endResetModel()
-
-    def entry_at(self, row: int) -> ContextEntryRow | None:
-        if 0 <= row < len(self._entries):
-            return self._entries[row]
-        return None
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._entries)
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid() or not (0 <= index.row() < len(self._entries)):
-            return None
-        entry = self._entries[index.row()]
-        if role == Qt.ItemDataRole.DisplayRole:
-            flag_prefix = "[CONFLICT] " if entry.flag == "conflict" else ""
-            prov = f" · {entry.provenance}" if entry.provenance else ""
-            return f"[{entry.category}] {flag_prefix}{entry.title}{prov}\n{entry.detail}"
-        if role == self.ENTRY_ROLE:
-            return entry
-        if role == self.CategoryRole:
-            return entry.category
-        if role == self.TitleRole:
-            return entry.title
-        if role == self.DetailRole:
-            return entry.detail
-        if role == self.ProvenanceRole:
-            return entry.provenance
-        if role == self.FlagRole:
-            return entry.flag
-        return None
-
 
 # ---------------------------------------------------------------------------
 # 4. Conversation History Model (inside Knowledge & Memory Workspace)
 # ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class ConversationRecordRow:
-    task_id: int
-    goal: str
-    role: str
-    status: str
-    turn_count: int
-    last_user_preview: str = ""
-
-
-def load_conversation_history(state: State) -> list[ConversationRecordRow]:
-    """Load persisted conversations and turn counts from State."""
-    rows: list[ConversationRecordRow] = []
-    with state.transaction("BEGIN") as db:
-        tasks = db.execute(
-            """SELECT t.id, t.goal, t.role, t.status,
-                      (SELECT count(*) FROM turns tr WHERE tr.task_id=t.id) AS turn_count,
-                      (SELECT tr.user_text FROM turns tr WHERE tr.task_id=t.id ORDER BY tr.id DESC LIMIT 1) AS last_user
-               FROM tasks t
-               WHERE t.project=?
-               ORDER BY t.id DESC""",
-            (state.project,),
-        ).fetchall()
-    for row in tasks:
-        preview = " ".join(str(row["last_user"] or "").split())[:140]
-        rows.append(
-            ConversationRecordRow(
-                task_id=int(row["id"]),
-                goal=str(row["goal"] or ""),
-                role=str(row["role"] or "admin"),
-                status=str(row["status"] or "active"),
-                turn_count=int(row["turn_count"] or 0),
-                last_user_preview=preview,
-            )
-        )
-    return rows
-
-
-class ConversationHistoryTableModel(QAbstractTableModel):
-    """Virtualized table model for browsing project conversation history."""
-
-    COLUMNS = ("ID", "Conversation", "Role", "Status", "Turns")
-    ROW_ROLE = Qt.ItemDataRole.UserRole + 1
-
-    def __init__(self, parent: Any = None) -> None:
-        super().__init__(parent)
-        self._all: list[ConversationRecordRow] = []
-        self._visible: list[ConversationRecordRow] = []
-        self._query: str = ""
-
-    def set_rows(self, rows: Sequence[ConversationRecordRow]) -> None:
-        self._all = list(rows)
-        self._apply_filter()
-
-    def set_filter(self, query: str) -> None:
-        self._query = query.strip().lower()
-        self._apply_filter()
-
-    def _apply_filter(self) -> None:
-        self.beginResetModel()
-        if not self._query:
-            self._visible = list(self._all)
-        else:
-            self._visible = [
-                r
-                for r in self._all
-                if self._query in f"{r.task_id} {r.goal} {r.role} {r.status} {r.last_user_preview}".lower()
-            ]
-        self.endResetModel()
-
-    def row_at(self, row: int) -> ConversationRecordRow | None:
-        if 0 <= row < len(self._visible):
-            return self._visible[row]
-        return None
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._visible)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self.COLUMNS)
-
-    def headerData(
-        self,
-        section: int,
-        orientation: Qt.Orientation,
-        role: int = Qt.ItemDataRole.DisplayRole,
-    ) -> Any:
-        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            if 0 <= section < len(self.COLUMNS):
-                return self.COLUMNS[section]
-        return None
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
-        if not index.isValid() or not (0 <= index.row() < len(self._visible)):
-            return None
-        rec = self._visible[index.row()]
-        col = index.column()
-        if role == Qt.ItemDataRole.DisplayRole:
-            if col == 0:
-                return f"#{rec.task_id}"
-            if col == 1:
-                return rec.goal
-            if col == 2:
-                return rec.role
-            if col == 3:
-                return rec.status
-            if col == 4:
-                return str(rec.turn_count)
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return f"#{rec.task_id} {rec.goal}\n{rec.last_user_preview}"
-        if role == self.ROW_ROLE:
-            return rec
-        return None

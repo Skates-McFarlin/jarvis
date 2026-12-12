@@ -1,7 +1,6 @@
 """Validate a user-approved specification and publish a local Antigravity handoff."""
 
 import hashlib
-import json
 import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory

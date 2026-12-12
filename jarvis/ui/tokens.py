@@ -1,23 +1,13 @@
 """Typed design tokens for the Jarvis PySide6 Product Design System.
 
-All visual values (colors, typography, spacing, radii, elevation, motion) live in
-frozen dataclasses so the QSS compiler, QPalette builder, SVG icon renderer, and
-motion helpers share a single source of truth without per-widget inline styles.
+Colors and font fallbacks for the Qt palette, the system tray and rendered Markdown.
+The QML window has its own tokens in `jarvis/qml/Theme.qml`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-
-
-class ThemeMode(str, Enum):
-    """User-selectable theme preference."""
-
-    SYSTEM = "system"
-    LIGHT = "light"
-    DARK = "dark"
-    HIGH_CONTRAST = "high_contrast"
 
 
 class ResolvedTheme(str, Enum):
@@ -124,57 +114,6 @@ class TypographyTokens:
 
 
 @dataclass(frozen=True)
-class SpacingTokens:
-    """4px-based spacing scale for generous, quiet layouts."""
-
-    xxs: int = 2
-    xs: int = 4
-    sm: int = 8
-    md: int = 12
-    lg: int = 16
-    xl: int = 24
-    xxl: int = 32
-
-    control_pad_x: int = 12
-    control_pad_y: int = 7
-    control_min_height: int = 32
-    control_sm_height: int = 26
-
-
-@dataclass(frozen=True)
-class RadiusTokens:
-    """Restrained corner radii."""
-
-    none: int = 0
-    sm: int = 4
-    md: int = 6
-    lg: int = 8
-    pill: int = 10
-
-
-@dataclass(frozen=True)
-class ElevationTokens:
-    """Border-width and outline elevation tokens (no heavy drop shadows)."""
-
-    border_width: int = 1
-    focus_ring_width: int = 2
-    high_contrast_border_width: int = 2
-
-
-@dataclass(frozen=True)
-class MotionTokens:
-    """Animation durations in milliseconds (0 when reduced motion is active)."""
-
-    fast_ms: int = 110
-    normal_ms: int = 170
-    slow_ms: int = 240
-
-    def effective(self, duration_ms: int, *, reduced_motion: bool) -> int:
-        """Return 0 when reduced motion is active, otherwise duration_ms."""
-        return 0 if reduced_motion else max(0, int(duration_ms))
-
-
-@dataclass(frozen=True)
 class ThemeTokens:
     """Complete token bundle for a resolved theme."""
 
@@ -183,18 +122,6 @@ class ThemeTokens:
     is_high_contrast: bool
     colors: ColorTokens
     typography: TypographyTokens = TypographyTokens()
-    spacing: SpacingTokens = SpacingTokens()
-    radii: RadiusTokens = RadiusTokens()
-    elevation: ElevationTokens = ElevationTokens()
-    motion: MotionTokens = MotionTokens()
-
-    @property
-    def active_border_width(self) -> int:
-        return (
-            self.elevation.high_contrast_border_width
-            if self.is_high_contrast
-            else self.elevation.border_width
-        )
 
 
 LIGHT_COLORS = ColorTokens(
@@ -354,7 +281,6 @@ HIGH_CONTRAST_THEME = ThemeTokens(
     is_dark=True,
     is_high_contrast=True,
     colors=HIGH_CONTRAST_COLORS,
-    radii=RadiusTokens(none=0, sm=2, md=4, lg=4, pill=4),
 )
 
 THEMES: dict[ResolvedTheme, ThemeTokens] = {
@@ -362,8 +288,3 @@ THEMES: dict[ResolvedTheme, ThemeTokens] = {
     ResolvedTheme.DARK: DARK_THEME,
     ResolvedTheme.HIGH_CONTRAST: HIGH_CONTRAST_THEME,
 }
-
-
-def get_theme_tokens(theme: ResolvedTheme) -> ThemeTokens:
-    """Return the immutable ThemeTokens bundle for a resolved theme."""
-    return THEMES[theme]

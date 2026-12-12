@@ -1,15 +1,9 @@
-"""Windows recursive notifications and background knowledge reconciliation."""
+"""Windows recursive folder change notifications."""
 
 import ctypes
-import sqlite3
 import struct
-import time
 from ctypes import wintypes as win
-from queue import Empty, SimpleQueue
-from threading import Event, Thread
 
-from .config import JarvisError
-from .knowledge import SyncStopped
 from .tool_io import win_api
 
 
@@ -95,98 +89,3 @@ class DirectoryWatch:
         if self.event:
             self.close_handle(self.event)
         self.close_handle(self.handle)
-
-
-class KnowledgeSync:
-    """Schedule startup, debounced changes, manual sync, and periodic recovery."""
-
-    def __init__(self, knowledge, fallback, *, debounce=0.6, period=60, retry_base=2):
-        self.knowledge, self.fallback = knowledge, fallback
-        self.debounce, self.period, self.retry_base = debounce, period, retry_base
-        self.requests = SimpleQueue()
-        self.events = SimpleQueue()
-        self.stop = Event()
-        self.watch = None
-        self.watch_message = None
-        self.thread = Thread(target=self._run, name="Jarvis knowledge sync", daemon=True)
-
-    def start(self):
-        self.thread.start()
-
-    def request(self, folder=None):
-        self.requests.put(folder)
-
-    def close(self):
-        self.stop.set()
-
-    def _clear_watch(self):
-        if self.watch is not None:
-            self.watch.close()
-            self.watch = None
-
-    def _watch_folder(self, root):
-        if self.watch is not None and self.watch.root == root:
-            return
-        self._clear_watch()
-        try:
-            self.watch = DirectoryWatch(root, self.knowledge.excludes)
-            self.watch_message = None
-        except OSError:
-            self.watch_message = "Live folder notifications are unavailable. Periodic sync is active."
-
-    def _run(self):
-        deadline, dirty_at, burst_limit, retries = 0, None, None, 0
-        try:
-            while not self.stop.is_set():
-                now = time.monotonic()
-                try:
-                    if self.watch is not None and self.watch.changed():
-                        burst_limit = burst_limit or now + max(3.0, self.debounce)
-                        dirty_at = min(now + self.debounce, burst_limit)
-                except OSError:
-                    self._clear_watch()
-                    deadline = now
-                try:
-                    folder = self.requests.get_nowait()
-                    requested = True
-                except Empty:
-                    folder, requested = None, False
-                if requested or now >= deadline or dirty_at is not None and now >= dirty_at:
-                    dirty_at = burst_limit = None
-                    try:
-                        retry = self._scan(folder)
-                    except (OSError, sqlite3.Error) as exc:
-                        self._clear_watch()
-                        self.events.put(("error", str(exc)))
-                        retry = True
-                    retries = min(retries + 1, 5) if retry else 0
-                    delay = min(self.period, 30, self.retry_base * 2 ** (retries - 1)) if retry else self.period
-                    deadline = time.monotonic() + delay
-                self.stop.wait(0.1)
-        except SyncStopped:
-            pass
-        finally:
-            self._clear_watch()
-
-    def _scan(self, folder):
-        retry = False
-        info = self.knowledge.status(self.fallback)
-        if folder is not None or info["selected_root"] is not None:
-            self.events.put(("syncing", str(folder or info["selected_root"])))
-            try:
-                result = self.knowledge.sync(
-                    folder or self.fallback, select=folder is not None, stop=self.stop, begin_watch=self._watch_folder,
-                )
-                retry = result["status"] == "retrying"
-            except (JarvisError, OSError, sqlite3.Error) as exc:
-                self._clear_watch()
-                self.watch_message = None
-                retry = True
-                info = self.knowledge.status(self.fallback)
-                if info["status"] != "unavailable":
-                    info.update(status="retrying", detail=str(exc))
-                self.events.put(("status", info))
-                return retry
-            info = self.knowledge.status(self.fallback)
-        self.events.put(("status", info | {"watch_message": self.watch_message}))
-        return retry

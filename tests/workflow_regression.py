@@ -12,7 +12,7 @@ from tests.baseline import ROOT
 class ReleaseResult(unittest.TextTestResult):
     def stopTest(self, test):
         super().stopTest(test)
-        # Tk finalizers must run on this thread before another fixture starts workers.
+        # Qt objects must be finalized on this thread before another fixture starts workers.
         gc.collect()
 
 

@@ -56,10 +56,6 @@ class RecoveryReport:
     uncertain_writes: tuple[dict[str, Any], ...]
     canceled_permissions: int
 
-    @property
-    def has_incomplete(self) -> bool:
-        return bool(self.interrupted_runs or self.uncertain_writes or self.canceled_permissions)
-
     def as_dict(self) -> dict[str, Any]:
         return {
             "project": self.project,
@@ -409,14 +405,3 @@ class RunJournal:
             )
 
         return executor(recovered)
-
-    def resume_all_safe(
-        self,
-        report: RecoveryReport,
-        executor: Callable[[RecoveredRun], Any],
-    ) -> list[tuple[str, Any]]:
-        """Resume only explicitly resumable idempotent runs from a RecoveryReport."""
-        results: list[tuple[str, Any]] = []
-        for run in report.resumable_runs:
-            results.append((run.run_id, self.resume_run(run.run_id, executor)))
-        return results

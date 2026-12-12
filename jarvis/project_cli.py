@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-from .config import JarvisError
 from .core import section_evidence
 from .knowledge import Knowledge
 from .ledger import Ledger

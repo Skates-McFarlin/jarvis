@@ -2,30 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
-from ..diagnostics import request_dump_summary
+from ..app_context import ShellContext
+from ..diagnostics import export_diagnostic_bundle, request_dump_summary
 from ..config import JarvisError
 from ..knowledge import Knowledge
 from ..memory import Memory
 from ..ui.knowledge_workspace_model import (
-    ActiveTurnContextModel,
-    IndexedDocumentsModel,
     KnowledgeFolderGroup,
     MemoryRecordsModel,
     RetrievalResultsModel,
     group_docs_by_top_level_folder,
-    load_active_turn_context,
     load_knowledge_status_and_docs,
     load_memory_records,
     run_knowledge_search,
 )
-from ..ui.shell import ShellContext
 from .app_state import format_relative_time
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -49,6 +48,10 @@ class WorkspaceVM(QObject):
     approvalsChanged = Signal()
     diagnosticsChanged = Signal()
     selectKnowledgeFolderRequested = Signal()
+    codeEditChanged = Signal()
+    selectCodeFolderRequested = Signal()
+    interruptedRunsChanged = Signal()
+    exportDiagnosticsRequested = Signal(str)  # suggested file path
 
     def __init__(
         self,
@@ -63,10 +66,8 @@ class WorkspaceVM(QObject):
         self._chat_vm = chat_vm
 
         # Reuse existing virtualized models with roleNames()
-        self._indexed_docs_model = IndexedDocumentsModel(self)
         self._retrieval_model = RetrievalResultsModel(self)
         self._memory_model = MemoryRecordsModel(self)
-        self._context_model = ActiveTurnContextModel(self)
 
         # Knowledge state (pre-formatted paths & relative timestamps in Python)
         self._knowledge_folder_name: str = "Not indexed"
@@ -113,6 +114,14 @@ class WorkspaceVM(QObject):
         # Tasks & Diffs/Approvals lists
         self._tasks: list[dict[str, Any]] = []
         self._approvals: list[dict[str, Any]] = []
+        self._interrupted: list[dict[str, Any]] = []
+
+        # Code edits: the folder is remembered, and one edit runs at a time
+        saved = app_state.window_layout.get("code_folder") if app_state is not None else None
+        self._code_folder: str = saved if isinstance(saved, str) else ""
+        self._code_run_id: str = ""
+        self._code_stage: str = ""
+        self._code_result: str = ""
 
         # Diagnostics summary
         self._diagnostics_rows: list[dict[str, str]] = []
@@ -129,6 +138,7 @@ class WorkspaceVM(QObject):
         if self._context is not None:
             self._wire_context(self._context)
             self.refreshAll()
+            self._load_interrupted_runs(self._context.adapter.last_recovery_report)
 
     @Slot()
     def _on_drawer_state_changed(self) -> None:
@@ -149,6 +159,8 @@ class WorkspaceVM(QObject):
         adapter.permission_requested.connect(self._on_permission_requested)
         adapter.permission_resolved.connect(self._on_permission_resolved)
         adapter.phase_changed.connect(self._on_phase_changed)
+        adapter.tool_progress.connect(self._on_tool_progress)
+        adapter.recovery_completed.connect(self._load_interrupted_runs)
         adapter.run_completed.connect(self._on_run_completed)
         adapter.run_error.connect(self._on_run_error)
         adapter.run_canceled.connect(self._on_run_canceled)
@@ -179,6 +191,9 @@ class WorkspaceVM(QObject):
 
     def _on_phase_changed(self, event: Any) -> None:
         run_id = getattr(event, "run_id", None)
+        if self._code_run_id and run_id == self._code_run_id:
+            self._set_code_stage(str(getattr(event, "phase", "") or "Working"))
+            return
         if not self._active_knowledge_sync_run_id or run_id != self._active_knowledge_sync_run_id:
             return
         raw_detail = str(getattr(event, "detail", "") or "")
@@ -217,6 +232,8 @@ class WorkspaceVM(QObject):
         if self._finish_auto_sync(event, result=getattr(event, "result", None)):
             return
         self.refreshTasks()
+        if self._finish_code_edit(event, str(getattr(event, "text", "") or "")):
+            return
         run_id = getattr(event, "run_id", None)
         if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
             self._active_knowledge_sync_run_id = None
@@ -245,6 +262,8 @@ class WorkspaceVM(QObject):
     def _on_run_error(self, event: Any) -> None:
         if self._finish_auto_sync(event):
             return
+        if self._finish_code_edit(event, str(getattr(event, "user_message", "") or "The code edit failed.")):
+            return
         run_id = getattr(event, "run_id", None)
         if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
             self._active_knowledge_sync_run_id = None
@@ -257,6 +276,8 @@ class WorkspaceVM(QObject):
     def _on_run_canceled(self, event: Any) -> None:
         if self._finish_auto_sync(event):
             return
+        if self._finish_code_edit(event, "Stopped. Any file already written is kept."):
+            return
         run_id = getattr(event, "run_id", None)
         if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
             self._active_knowledge_sync_run_id = None
@@ -268,20 +289,12 @@ class WorkspaceVM(QObject):
     # -- Model properties --------------------------------------------------
 
     @Property(QObject, constant=True)
-    def indexedDocsModel(self) -> IndexedDocumentsModel:
-        return self._indexed_docs_model
-
-    @Property(QObject, constant=True)
     def retrievalModel(self) -> RetrievalResultsModel:
         return self._retrieval_model
 
     @Property(QObject, constant=True)
     def memoryModel(self) -> MemoryRecordsModel:
         return self._memory_model
-
-    @Property(QObject, constant=True)
-    def activeContextModel(self) -> ActiveTurnContextModel:
-        return self._context_model
 
     # -- Knowledge properties ----------------------------------------------
 
@@ -296,10 +309,6 @@ class WorkspaceVM(QObject):
     @Property(str, notify=knowledgeMetaChanged)
     def knowledgeSyncLabel(self) -> str:
         return self._knowledge_sync_label
-
-    @Property(str, notify=knowledgeMetaChanged)
-    def knowledgeStatus(self) -> str:
-        return self._knowledge_status
 
     @Property(int, notify=knowledgeMetaChanged)
     def knowledgeDocCount(self) -> int:
@@ -383,6 +392,30 @@ class WorkspaceVM(QObject):
     def pendingApprovalCount(self) -> int:
         return sum(1 for a in self._approvals if a.get("status") == "pending")
 
+    @Property(str, notify=codeEditChanged)
+    def codeFolder(self) -> str:
+        return self._code_folder
+
+    @Property(str, notify=codeEditChanged)
+    def codeFolderName(self) -> str:
+        return Path(self._code_folder).name or self._code_folder
+
+    @Property(bool, notify=codeEditChanged)
+    def codeEditActive(self) -> bool:
+        return bool(self._code_run_id)
+
+    @Property(str, notify=codeEditChanged)
+    def codeEditStage(self) -> str:
+        return self._code_stage
+
+    @Property(str, notify=codeEditChanged)
+    def codeEditResult(self) -> str:
+        return self._code_result
+
+    @Property("QVariantList", notify=interruptedRunsChanged)
+    def interruptedRuns(self) -> list[dict[str, Any]]:
+        return list(self._interrupted)
+
     @Property("QVariantList", notify=diagnosticsChanged)
     def diagnosticsRows(self) -> list[dict[str, str]]:
         return list(self._diagnostics_rows)
@@ -447,21 +480,12 @@ class WorkspaceVM(QObject):
             self._collapsed_knowledge_folders.add(folder_name)
         self._rebuild_knowledge_tree()
 
-    @Slot(bool)
-    def setAllKnowledgeFoldersExpanded(self, expanded: bool) -> None:
-        if expanded:
-            self._collapsed_knowledge_folders.clear()
-        else:
-            self._collapsed_knowledge_folders = {g.name for g in self._knowledge_folder_groups}
-        self._rebuild_knowledge_tree()
-
     @Slot()
     def refreshKnowledge(self) -> None:
         if self._context is None or self._context.state is None:
             return
         try:
             snap, docs = load_knowledge_status_and_docs(self._context.state)
-            self._indexed_docs_model.set_rows(docs)
             self._knowledge_folder_groups = group_docs_by_top_level_folder(docs)
             valid_names = {g.name for g in self._knowledge_folder_groups}
             self._collapsed_knowledge_folders.intersection_update(valid_names)
@@ -759,6 +783,183 @@ class WorkspaceVM(QObject):
                 self._app_state.showBanner(str(exc), "warning")
         self.refreshMemory()
 
+    @Slot(str, str, result=bool)
+    def saveMemory(self, key: str, value: str) -> bool:
+        """Add a fact, or change the one already saved under *key*."""
+        if not value.strip():
+            self._show_banner("Enter what Jarvis should remember.", "warning")
+            return False
+        return self._edit_memory(key, value.strip(), "Saved to memory.")
+
+    @Slot(str)
+    def forgetMemory(self, key: str) -> None:
+        self._edit_memory(key, None, f"Forgot {key}.")
+
+    def _edit_memory(self, key: str, value: str | None, message: str) -> bool:
+        if self._context is None or self._context.state is None:
+            return False
+        name = "_".join(key.strip().lower().split())
+        if name and "." not in name:
+            name = f"note.{name}"  # stored names need a group; a plain word is fine to type
+        try:
+            Memory(self._context.state).edit(name, value, "Memory panel")
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+            return False
+        self._show_banner(message, "info")
+        self.refreshMemory()
+        return True
+
+    def _show_banner(self, text: str, tone: str) -> None:
+        if self._app_state is not None:
+            self._app_state.showBanner(text, tone)
+
+    # -- Code edits --------------------------------------------------------
+
+    @Slot()
+    def chooseCodeFolder(self) -> None:
+        self.selectCodeFolderRequested.emit()
+
+    @Slot(str)
+    def setCodeFolder(self, folder: str) -> None:
+        if not folder.strip():
+            return
+        self._code_folder = str(Path(folder.strip()))
+        if self._app_state is not None:
+            self._app_state.window_layout.update({"code_folder": self._code_folder})
+        self.codeEditChanged.emit()
+
+    @Slot(str, result=bool)
+    def startCodeEdit(self, goal: str) -> bool:
+        """Ask the model for edits to the chosen folder. Nothing is written until the diff is approved."""
+        problem = ""
+        if self._code_run_id:
+            return False
+        if not goal.strip():
+            problem = "Describe the change you want."
+        elif not self._code_folder or not Path(self._code_folder).is_dir():
+            problem = "Choose the project folder to edit."
+        elif self._context is None or self._context.runtime is None:
+            problem = "Local runtime backend is not configured."
+        elif self._app_state is not None and self._app_state.modelSwitching:
+            problem = "Wait for the model to finish loading, then try again."
+        elif self._app_state is not None and self._app_state.isStreaming:
+            problem = "Wait for the current reply to finish, or stop it, then try again."
+        if problem:
+            self._show_banner(problem, "warning")
+            return False
+        self._code_stage, self._code_result = "Starting", ""
+        self._code_run_id = uuid4().hex
+        self._context.adapter.submit_workspace_flow(
+            self._context.config, self._context.state, self._context.runtime,
+            Path(self._code_folder), goal.strip(), run_id=self._code_run_id)
+        self.codeEditChanged.emit()
+        return True
+
+    @Slot()
+    def stopCodeEdit(self) -> None:
+        if self._code_run_id and self._context is not None:
+            self._set_code_stage("Stopping")
+            self._context.adapter.cancel_run(self._code_run_id)
+
+    def _set_code_stage(self, stage: str) -> None:
+        self._code_stage = stage
+        self.codeEditChanged.emit()
+
+    def _on_tool_progress(self, event: Any) -> None:
+        if self._code_run_id and getattr(event, "run_id", None) == self._code_run_id:
+            self._set_code_stage(str(getattr(event, "detail", "") or self._code_stage))
+
+    def _finish_code_edit(self, event: Any, result: str) -> bool:
+        if not self._code_run_id or getattr(event, "run_id", None) != self._code_run_id:
+            return False
+        self._code_run_id, self._code_stage, self._code_result = "", "", result
+        self.codeEditChanged.emit()
+        self.refreshTasks()
+        if self._chat_vm is not None:
+            self._chat_vm.refreshHistory()
+        return True
+
+    # -- Work cut off when Jarvis last closed ------------------------------
+
+    @Slot(object)
+    def _load_interrupted_runs(self, report: Any) -> None:
+        titles = {task["taskId"]: task["goal"] for task in self._tasks}
+        kinds = {"turn": "Reply", "screen_review": "Screen review", "workspace": "Code edit",
+                 "knowledge_sync": "Knowledge sync", "tool": "Tool action"}
+        rows: list[dict[str, Any]] = []
+        for run in getattr(report, "interrupted_runs", ()) or ():
+            folder = str((run.checkpoint or {}).get("folder") or "")
+            resumable = bool(run.can_resume and run.kind == "knowledge_sync" and folder)
+            if resumable:
+                detail = "Safe to run again."
+            elif run.side_effect_committed:
+                detail = "It may have changed something before Jarvis closed. Check before you repeat it."
+            else:
+                detail = "It did not finish. Ask again to get an answer."
+            subject = titles.get(run.task_id) or ("" if folder == "None" else Path(folder).name)
+            kind = kinds.get(run.kind, run.kind)
+            rows.append({
+                "runId": run.run_id,
+                "taskId": -1 if run.task_id is None else int(run.task_id),
+                "title": f"{kind}: {subject}" if subject else kind,
+                "detail": detail,
+                "canResume": resumable,
+            })
+        self._interrupted = rows
+        self.interruptedRunsChanged.emit()
+
+    @Slot(str)
+    def dismissInterruptedRun(self, run_id: str) -> None:
+        self._interrupted = [row for row in self._interrupted if row["runId"] != run_id]
+        self.interruptedRunsChanged.emit()
+
+    @Slot(str)
+    def resumeInterruptedRun(self, run_id: str) -> None:
+        if self._context is None:
+            return
+        try:
+            self._context.adapter.resume_interrupted_run(run_id, self._resume_sync)
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+        self.dismissInterruptedRun(run_id)
+
+    def _resume_sync(self, run: Any) -> Any:
+        checkpoint = run.checkpoint or {}
+        folder = str(checkpoint.get("folder") or "")
+        if run.kind != "knowledge_sync" or not folder:
+            raise JarvisError("This work cannot be resumed.")
+        self._cancel_active_knowledge_sync()
+        self._auto_sync_paused = False
+        self._set_sync_progress(True, 0.02, "Resuming sync…")
+        handle = self._context.adapter.submit_knowledge_sync(
+            Knowledge(self._context.state),
+            None if folder == "None" else Path(folder),  # "None" stands for every chosen folder
+            select=bool(checkpoint.get("select")), add=bool(checkpoint.get("add")),
+            remove=bool(checkpoint.get("remove")))
+        self._active_knowledge_sync_run_id = handle.run_id
+        return handle
+
+    # -- Diagnostics report ------------------------------------------------
+
+    @Slot()
+    def requestDiagnosticsExport(self) -> None:
+        if self._context is not None:
+            name = f"jarvis-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip"
+            self.exportDiagnosticsRequested.emit(str(Path.home() / name))
+
+    def exportDiagnostics(self, path: str) -> None:
+        """Write a zip to attach to a bug report, with chat and document text removed."""
+        ctx = self._context
+        try:
+            report = export_diagnostic_bundle(
+                Path(path), config=ctx.config, state=ctx.state, governor=ctx.governor,
+                system_one=ctx.system_one, recovery_report=ctx.adapter.last_recovery_report)
+        except (JarvisError, OSError, ValueError) as exc:
+            self._show_banner(f"The report could not be saved: {exc}", "danger")
+            return
+        self._show_banner(f"Saved {report.output_path.name}. Chat and document text was left out.", "info")
+
     @Slot(str)
     def setMemoryQuery(self, query: str) -> None:
         self._memory_query = query
@@ -875,6 +1076,7 @@ class WorkspaceVM(QObject):
             "title": str(getattr(event, "summary", "") or getattr(event, "tool", "") or "Approval Required"),
             "details": str(getattr(event, "details", "") or ""),
             "status": "pending",
+            "expanded": True,
         }
         self._approvals = [a for a in self._approvals if a["requestId"] != req_id]
         self._approvals.insert(0, entry)
@@ -888,9 +1090,17 @@ class WorkspaceVM(QObject):
         for item in self._approvals:
             if item["requestId"] == req_id:
                 item["status"] = decision
+                item["expanded"] = False
                 changed = True
         if changed:
             self.approvalsChanged.emit()
+
+    @Slot(str)
+    def toggleApprovalDetails(self, request_id: str) -> None:
+        for item in self._approvals:
+            if item["requestId"] == request_id:
+                item["expanded"] = not item["expanded"]
+        self.approvalsChanged.emit()
 
     @Slot(str)
     def approveRequest(self, request_id: str) -> None:

@@ -721,6 +721,67 @@ Rectangle {
                 }
             }
 
+            // Add a fact, or change one picked from the list below
+            SmallButton {
+                visible: !memEditor.visible
+                text: "Add a fact"
+                onClicked: memEditor.start("", "")
+            }
+
+            Rectangle {
+                id: memEditor
+                property bool adding: true
+                function start(key, value) {
+                    adding = key.length === 0
+                    memKey.text = key
+                    memValue.text = value
+                    visible = true
+                    if (adding) memKey.forceActiveFocus()
+                    else memValue.forceActiveFocus()
+                }
+                function save() {
+                    if (WorkspaceVM.saveMemory(memKey.text, memValue.text)) visible = false
+                }
+
+                visible: false
+                Layout.fillWidth: true
+                implicitHeight: memEditCol.implicitHeight + 16
+                radius: Theme.radiusSm
+                color: Theme.bgElevated
+                border.width: 1
+                border.color: Theme.borderStrong
+
+                ColumnLayout {
+                    id: memEditCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    PanelField {
+                        id: memKey
+                        Layout.fillWidth: true
+                        enabled: memEditor.adding
+                        placeholderText: "Name, such as product.name"
+                        maximumLength: 64
+                        onAccepted: memValue.forceActiveFocus()
+                    }
+                    PanelField {
+                        id: memValue
+                        Layout.fillWidth: true
+                        placeholderText: "What Jarvis should remember"
+                        maximumLength: 500
+                        onAccepted: memEditor.save()
+                    }
+                    RowLayout {
+                        spacing: 6
+                        SmallButton { text: "Save"; tone: "primary"; onClicked: memEditor.save() }
+                        SmallButton { text: "Cancel"; onClicked: memEditor.visible = false }
+                    }
+                }
+            }
+
             // Suggested facts wait here until approved; nothing enters a prompt before that.
             Text {
                 textFormat: Text.PlainText
@@ -926,6 +987,20 @@ Rectangle {
                                 text: model.flag
                                 tone: model.flag === "conflict" ? "danger" : "warning"
                             }
+                            IconButton {
+                                iconName: "edit"
+                                iconSize: 12
+                                buttonSize: 22
+                                tooltipText: "Edit"
+                                onClicked: memEditor.start(model.memKey, model.memValue)
+                            }
+                            IconButton {
+                                iconName: "trash"
+                                iconSize: 12
+                                buttonSize: 22
+                                tooltipText: "Forget"
+                                onClicked: WorkspaceVM.forgetMemory(model.memKey)
+                            }
                         }
 
                         Text {
@@ -945,6 +1020,81 @@ Rectangle {
         // ------------------------------------------------------------------
         // 3. TASKS TAB
         // ------------------------------------------------------------------
+        Text {
+            textFormat: Text.PlainText
+            visible: AppState.activeWorkspaceTab === "tasks" && WorkspaceVM.interruptedRuns.length > 0
+            text: "Cut off when Jarvis last closed"
+            color: Theme.textMuted
+            font.family: Theme.fontSans
+            font.pixelSize: Theme.fontSizeXs
+            font.weight: Font.DemiBold
+            Layout.fillWidth: true
+        }
+
+        ListView {
+            visible: AppState.activeWorkspaceTab === "tasks" && count > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(contentHeight, 260)
+            clip: true
+            spacing: 6
+            model: WorkspaceVM.interruptedRuns
+
+            delegate: Rectangle {
+                width: ListView.view.width
+                height: cutCol.implicitHeight + 16
+                radius: Theme.radiusSm
+                color: Theme.bgElevated
+                border.width: 1
+                border.color: Qt.alpha(Theme.warning, 0.5)
+
+                ColumnLayout {
+                    id: cutCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 4
+
+                    Text {
+                        textFormat: Text.PlainText
+                        text: modelData.title
+                        color: Theme.textPrimary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: modelData.detail
+                        color: Theme.textSecondary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeXs
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    RowLayout {
+                        spacing: 6
+                        SmallButton {
+                            visible: modelData.canResume
+                            text: "Resume"
+                            tone: "primary"
+                            onClicked: WorkspaceVM.resumeInterruptedRun(modelData.runId)
+                        }
+                        SmallButton {
+                            visible: modelData.taskId >= 0
+                            text: "Open chat"
+                            onClicked: ChatVM.openConversation(modelData.taskId)
+                        }
+                        SmallButton {
+                            text: "Dismiss"
+                            onClicked: WorkspaceVM.dismissInterruptedRun(modelData.runId)
+                        }
+                    }
+                }
+            }
+        }
+
         ListView {
             visible: AppState.activeWorkspaceTab === "tasks"
             Layout.fillWidth: true
@@ -1003,6 +1153,98 @@ Rectangle {
         // ------------------------------------------------------------------
         // 4. DIFFS & APPROVALS TAB
         // ------------------------------------------------------------------
+        Rectangle {
+            visible: AppState.activeWorkspaceTab === "diffs"
+            Layout.fillWidth: true
+            implicitHeight: codeCol.implicitHeight + 20
+            radius: Theme.radiusSm
+            color: Theme.bgElevated
+
+            ColumnLayout {
+                id: codeCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 10
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "Edit code"
+                        color: Theme.textPrimary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                    }
+                    PillBadge {
+                        Layout.maximumWidth: 200
+                        text: WorkspaceVM.codeFolderName || "Choose folder"
+                        iconName: "folder"
+                        clickable: !WorkspaceVM.codeEditActive
+                        tooltipText: WorkspaceVM.codeFolder || "Choose the project folder"
+                        onClicked: WorkspaceVM.chooseCodeFolder()
+                    }
+                }
+
+                TextArea {
+                    id: codeGoal
+                    Layout.fillWidth: true
+                    enabled: !WorkspaceVM.codeEditActive
+                    placeholderText: "Describe the change. You see the diff before any file is touched."
+                    placeholderTextColor: Theme.textMuted
+                    color: Theme.textPrimary
+                    selectionColor: Theme.accentSoft
+                    selectedTextColor: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeSm
+                    wrapMode: TextEdit.Wrap
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: Theme.bgSidebar
+                        border.width: 1
+                        border.color: codeGoal.activeFocus ? Theme.accent : Theme.borderSubtle
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    SmallButton {
+                        visible: !WorkspaceVM.codeEditActive
+                        text: "Propose edits"
+                        tone: "primary"
+                        onClicked: WorkspaceVM.startCodeEdit(codeGoal.text)
+                    }
+                    SmallButton {
+                        visible: WorkspaceVM.codeEditActive
+                        text: "Stop"
+                        tone: "danger"
+                        onClicked: WorkspaceVM.stopCodeEdit()
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: WorkspaceVM.codeEditStage
+                        color: Theme.textMuted
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeXs
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                }
+
+                DiffText {
+                    visible: WorkspaceVM.codeEditResult.length > 0
+                    Layout.fillWidth: true
+                    maximumHeight: 220
+                    text: WorkspaceVM.codeEditResult
+                }
+            }
+        }
+
         ListView {
             visible: AppState.activeWorkspaceTab === "diffs"
             Layout.fillWidth: true
@@ -1045,17 +1287,17 @@ Rectangle {
                         }
                     }
 
-                    Text {
-                        textFormat: Text.PlainText
-                        visible: modelData.details && modelData.details.length > 0
-                        text: modelData.details
-                        color: Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: Theme.fontSizeXs
-                        wrapMode: Text.WrapAnywhere
-                        maximumLineCount: 4
-                        elide: Text.ElideRight
+                    DiffText {
+                        visible: modelData.expanded && modelData.details.length > 0
                         Layout.fillWidth: true
+                        text: modelData.details
+                    }
+                    PillBadge {
+                        visible: modelData.details.length > 0
+                        text: modelData.expanded ? "Hide details" : "Show details"
+                        iconName: modelData.expanded ? "chevron_up" : "chevron_down"
+                        clickable: true
+                        onClicked: WorkspaceVM.toggleApprovalDetails(modelData.requestId)
                     }
 
                     RowLayout {
@@ -1242,6 +1484,11 @@ Rectangle {
                     font.weight: Font.DemiBold
                     Layout.topMargin: 6
                     Layout.fillWidth: true
+                }
+
+                SmallButton {
+                    text: "Save a report for bug reports"
+                    onClicked: WorkspaceVM.requestDiagnosticsExport()
                 }
 
                 Repeater {

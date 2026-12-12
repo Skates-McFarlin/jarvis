@@ -354,10 +354,6 @@ def _mono_family_css(tokens: ThemeTokens) -> str:
     return ", ".join(f"'{f}'" for f in tokens.typography.mono_fallbacks) + ", monospace"
 
 
-def _sans_family_css(tokens: ThemeTokens) -> str:
-    return ", ".join(f"'{f}'" for f in tokens.typography.sans_fallbacks) + ", sans-serif"
-
-
 def render_inline_markdown(text: str, tokens: ThemeTokens) -> str:
     """Render inline Markdown formatting into safe Qt rich-text HTML."""
     if not text:
@@ -546,17 +542,6 @@ def _render_code_html(highlighted_lines: Sequence[str], tokens: ThemeTokens) -> 
     return (
         f'<pre style="margin:0;white-space:pre-wrap;font-family:{mono_css};'
         f'font-size:{t.mono_pt:g}pt;color:{c.text_primary};">{joined}</pre>'
-    )
-
-
-def wrap_block_document_html(block_html: str, tokens: ThemeTokens) -> str:
-    """Wrap a rendered block fragment with theme font defaults for QTextDocument."""
-    sans_css = _sans_family_css(tokens)
-    c = tokens.colors
-    t = tokens.typography
-    return (
-        f'<html><body style="margin:0;padding:0;font-family:{sans_css};'
-        f'font-size:{t.prose_pt:g}pt;color:{c.text_primary};">{block_html}</body></html>'
     )
 
 

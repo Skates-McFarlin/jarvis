@@ -7,7 +7,6 @@ emails, writes one email per call.
 
 import hashlib
 import json
-from datetime import datetime
 from pathlib import PureWindowsPath
 
 from pydantic import ValidationError

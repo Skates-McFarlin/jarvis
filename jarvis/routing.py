@@ -255,7 +255,7 @@ LIST_REF = re.compile(
 # Collecting verbs that always mean a list, and everyday verbs that need a list cue as well.
 GATHER_STRONG = r"(?:gather|collect|compile|build|scrape|assemble)"
 GATHER_WEAK = r"(?:find|get|pull|search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|list|make|create)"
-LIST_CUE = re.compile(rf"\b(?:all|every|list|csv|spreadsheet|contacts?|e-?mail addresses|addresses|prospects|leads)\b",
+LIST_CUE = re.compile(r"\b(?:all|every|list|csv|spreadsheet|contacts?|e-?mail addresses|addresses|prospects|leads)\b",
                       re.I)
 GATHER_WEB = re.compile(
     rf"\b(?P<verb>{GATHER_STRONG}|{GATHER_WEAK})\b(?:\s+[\w'’-]+){{0,6}}?\s+{LIST_NOUN}\b"
@@ -512,31 +512,6 @@ def _is_complex_prompt(text: str) -> bool:
     if question_marks >= 2 and len(words) >= 18:
         return True
     return False
-
-
-def narrow_candidate_tools(
-    text: str,
-    allowed_tools: Collection[str],
-    *,
-    system_one: Any | None = None,
-    max_tools: int | None = None,
-    min_tools: int | None = None,
-    task_id: int | None = None,
-) -> tuple[str, ...]:
-    """Narrow registered tool schemas to 2-4 relevant tools via System One when active."""
-    candidates = tuple(sorted(name for name in allowed_tools if name in TOOLS))
-    if system_one is None or len(candidates) <= 2:
-        return candidates
-    from .system_one import narrow_tools
-    return narrow_tools(
-        text,
-        candidates,
-        {name: TOOLS[name].description for name in candidates},
-        system_one,
-        max_tools=max_tools,
-        min_tools=min_tools,
-        task_id=task_id,
-    )
 
 
 def _apply_system_one_tiebreaker(
@@ -830,4 +805,3 @@ def classify_request(
         system_one=system_one,
         task_id=task_id,
     )
-

@@ -10,22 +10,14 @@ Verifies:
   and Phase 10A context budget recalculation across model switches.
 - Automatic rollback to last known-good model + structured error event on OOM/load failure.
 - Per-model profile & active-model persistence across restarts.
-- PySide6 UI: compact active-model selector in composer, Ctrl+K palette model entries,
-  Diagnostics & Tuning per-model MoE controls, no auto-restart on tick, Apply & Reload,
-  Reset to Known-Good Defaults, and zero inline setStyleSheet().
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
-import os
 from pathlib import Path
 import tempfile
 import unittest
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from PySide6.QtWidgets import QApplication
 
 from jarvis.config import Config, Endpoint, JarvisError, Mode
 from jarvis.core import Core
@@ -47,9 +39,6 @@ from jarvis.resource_governor import ResourceGovernor
 from jarvis.runtime import Llama, Result
 from jarvis.state import State
 from jarvis.turns import Turns
-from jarvis.ui.shell import JarvisShellWindow, ShellContext
-from jarvis.ui.theme import ThemeManager
-from jarvis.ui.tokens import ThemeMode
 
 
 def _make_config(root: Path) -> Config:
@@ -640,89 +629,6 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertEqual(restored.cpu_threads, 6)
         self.assertFalse(restored.use_mmap)
         self.assertTrue(restored.thinking_enabled)
-
-
-class MultiModelUiIntegrationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._app = QApplication.instance() or QApplication([])
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.config = _make_config(self.root)
-        self.hw_8g = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=16384, ram_available_mib=12288)
-        self.lifecycle = _RecordingLifecycle()
-        self.gov = ResourceGovernor(hardware=self.hw_8g, probe_fn=self.lifecycle.probe)
-        self.context = ShellContext.create(
-            self.config,
-            governor=self.gov,
-            lifecycle=self.lifecycle,
-            auto_connect_quit=False,
-            create_runtime=True,
-        )
-        self.theme = ThemeManager(self._app, initial_mode=ThemeMode.LIGHT)
-        self.window = JarvisShellWindow(self.context, self.theme, restore_state=False)
-
-    def tearDown(self):
-        self.window.close()
-        self.context.adapter.shutdown()
-        self._tmp.cleanup()
-
-    def test_compact_selector_and_command_palette_model_switching(self):
-        # Compact selector in composer lists all 3 pre-configured models.
-        self.assertEqual(self.window.active_model_selector.count(), 3)
-        self.assertEqual(self.window.active_model_selector.currentData(), DEFAULT_MODEL_ID)
-
-        # Command palette dynamically exposes all 3 models under "Model" category.
-        items = self.window.palette_registry.collect_items()
-        model_items = {item.payload: item for item in items if item.action_kind == "switch_model"}
-        self.assertEqual(
-            set(model_items.keys()),
-            {
-                MODEL_ID_MINICPM_15B_MOE,
-                MODEL_ID_QWEN_9B,
-                MODEL_ID_ORNITH_9B,
-            },
-        )
-        self.assertEqual(model_items[DEFAULT_MODEL_ID].badge, "Active")
-
-        # Executing palette item switches active model and syncs compact selector.
-        self.window._execute_palette_item(model_items[MODEL_ID_ORNITH_9B])
-        self.assertEqual(self.context.model_registry.active_model_id, MODEL_ID_ORNITH_9B)
-        self.assertEqual(self.window.active_model_selector.currentData(), MODEL_ID_ORNITH_9B)
-
-    def test_diagnostics_tuner_no_auto_restart_and_explicit_apply_reload(self):
-        view = self.window.diagnostics_view
-        # Select MiniCPM5 15B-A2.5B in the Diagnostics & Tuning per-model tuner.
-        idx = view.tuner_model_combo.findData(MODEL_ID_MINICPM_15B_MOE)
-        self.assertGreaterEqual(idx, 0)
-        view.tuner_model_combo.setCurrentIndex(idx)
-
-        # Ticking sliders/spinboxes/checkboxes updates memory-fit estimate WITHOUT reloading backend.
-        events_before = len(self.lifecycle.events)
-        view.moe_cpu_offload_all_check.setChecked(False)
-        view.moe_cpu_offload_layers_spin.setValue(0)
-        view.model_mmproj_combo.setCurrentText("gpu")
-        self.assertEqual(len(self.lifecycle.events), events_before)
-        self.assertIsNotNone(view.last_memory_fit)
-        self.assertEqual(view.last_memory_fit.overall_status, "oom_risk")
-
-        # Reset to Known-Good Defaults restores the safe CPU MoE split without auto-reloading.
-        reset_prof = view.reset_selected_model_defaults()
-        self.assertIsNotNone(reset_prof)
-        self.assertEqual(reset_prof.tuning.moe_cpu_offload_layers, 14)
-        self.assertEqual(len(self.lifecycle.events), events_before)
-
-        # Explicit Apply & Reload persists tuning and reloads backend.
-        decision = view.apply_and_reload_model_tuning()
-        self.assertIsNotNone(decision)
-        self.assertIn(decision.status, {"switched", "reloaded"})
-        self.assertGreater(len(self.lifecycle.events), events_before)
-
-        # Zero inline setStyleSheet() in diagnostics_tuning.py.
-        src = Path(__file__).resolve().parent.parent / "jarvis" / "ui" / "diagnostics_tuning.py"
-        self.assertNotIn("setStyleSheet(", src.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

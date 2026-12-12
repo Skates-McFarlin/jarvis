@@ -1,7 +1,7 @@
 """PySide6 Qt Quick (QML) view-model bridge for the Jarvis desktop shell.
 
 All UI communication with the plain-Python runtime goes strictly through
-`jarvis.qt_adapter.QtRuntimeAdapter` and `jarvis.ui.shell.ShellContext`.
+`jarvis.qt_adapter.QtRuntimeAdapter` and `jarvis.app_context.ShellContext`.
 """
 
 from __future__ import annotations

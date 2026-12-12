@@ -1,4 +1,4 @@
-"""Windows system tray integration (QSystemTrayIcon) for the Jarvis PySide6 shell.
+"""Windows system tray icon and menu for the Jarvis window.
 
 Provides compact summon, show/hide toggle, live runtime/voice status indicator,
 and clean exit wired to QApplication.aboutToQuit teardown.
@@ -11,11 +11,9 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QRectF, QSize, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
-from .icons import make_themed_icon, render_svg_pixmap
-from .theme import ThemeManager
-from .tokens import ThemeTokens, get_theme_tokens
+from .tokens import DARK_THEME, ThemeTokens
 
 
 # The same icon as the desktop shortcut, so the tray and taskbar match it.
@@ -25,7 +23,6 @@ _DOT_COLORS = {
     "info": "info_fg",
     "warning": "warning_fg",
     "danger": "danger_fg",
-    "muted": "text_muted",
     "accent": "accent",
 }
 
@@ -35,16 +32,12 @@ def app_icon() -> QIcon:
     return QIcon(str(APP_ICON_PATH)) if APP_ICON_PATH.is_file() else QIcon()
 
 
-_STATUS_SPECS: dict[str, tuple[str, str, str]] = {
-    # state_key: (display_label, icon_name, color_role)
-    "ready": ("Ready", "sparkle", "accent"),
-    "running": ("Working…", "sparkle", "info"),
-    "listening": ("Voice Listening", "mic", "accent"),
-    "speaking": ("Voice Speaking", "volume_on", "info"),
-    "attention": ("Attention Required", "shield", "warning"),
-    "suspended": ("System Suspended", "moon", "muted"),
-    "error": ("Error", "error", "danger"),
-    "offline": ("Backend Offline", "warning", "warning"),
+_STATUS_SPECS: dict[str, tuple[str, str]] = {
+    # state_key: (display_label, color_role)
+    "ready": ("Ready", "accent"),
+    "running": ("Working…", "info"),
+    "attention": ("Attention Required", "warning"),
+    "error": ("Error", "danger"),
 }
 
 
@@ -59,19 +52,18 @@ class JarvisSystemTray(QObject):
 
     def __init__(
         self,
-        theme_manager: ThemeManager | None = None,
+        tokens: ThemeTokens = DARK_THEME,
         *,
         tray_available_probe: Callable[[], bool] | None = None,
         create_native_tray: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._theme_manager = theme_manager
+        self._tokens = tokens
         self._available_probe = tray_available_probe or QSystemTrayIcon.isSystemTrayAvailable
         self._status_key: str = "ready"
         self._status_detail: str = ""
         self._window_visible: bool = True
-        self._hotkey_hint: str = ""
         self._cleaned_up: bool = False
 
         self.menu = QMenu()
@@ -113,9 +105,6 @@ class JarvisSystemTray(QObject):
             self._tray_icon.setContextMenu(self.menu)
             self._tray_icon.activated.connect(self._on_activated)
 
-        if self._theme_manager is not None:
-            self._theme_manager.theme_changed.connect(self._on_theme_changed)
-
         self._refresh_visuals()
 
     @property
@@ -126,48 +115,25 @@ class JarvisSystemTray(QObject):
             return False
 
     @property
-    def is_visible(self) -> bool:
-        return bool(self._tray_icon is not None and self._tray_icon.isVisible())
-
-    @property
-    def tray_icon(self) -> QSystemTrayIcon | None:
-        return self._tray_icon
-
-    @property
-    def status_key(self) -> str:
-        return self._status_key
-
-    @property
     def status_text(self) -> str:
         return self.status_action.text()
 
-    @property
-    def tooltip_text(self) -> str:
-        if self._tray_icon is not None:
-            return self._tray_icon.toolTip()
-        return self._build_tooltip()
-
-    def _tokens(self) -> ThemeTokens:
-        if self._theme_manager is not None:
-            return self._theme_manager.tokens
-        return get_theme_tokens("light")
-
     def _build_tooltip(self) -> str:
-        label, _, _ = _STATUS_SPECS.get(self._status_key, _STATUS_SPECS["ready"])
+        label, _ = _STATUS_SPECS[self._status_key]
         if self._status_detail:
             return f"Jarvis — {label}: {self._status_detail}"[:127]
         return f"Jarvis — {label}"
 
     def _build_tray_icon(self) -> QIcon:
-        _, icon_name, role = _STATUS_SPECS.get(self._status_key, _STATUS_SPECS["ready"])
-        tokens = self._tokens()
+        _, role = _STATUS_SPECS[self._status_key]
+        colors = self._tokens.colors
         base = app_icon()
         if base.isNull():
-            base = make_themed_icon(icon_name, tokens, role=role)
+            base = QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         # Any state but Ready adds a small coloured dot, so the status still shows at a glance.
         dot = None
         if self._status_key != "ready":
-            dot = QColor(getattr(tokens.colors, _DOT_COLORS.get(role, "accent"), tokens.colors.accent))
+            dot = QColor(getattr(colors, _DOT_COLORS[role]))
         # Standard Windows tray sizes, so 100% to 200% scaling all get a crisp icon.
         icon = QIcon()
         for px in (16, 20, 24, 32):
@@ -178,7 +144,7 @@ class JarvisSystemTray(QObject):
         return icon
 
     def _refresh_visuals(self) -> None:
-        label, _, _ = _STATUS_SPECS.get(self._status_key, _STATUS_SPECS["ready"])
+        label, _ = _STATUS_SPECS[self._status_key]
         if self._status_detail:
             self.status_action.setText(f"Status: {label} ({self._status_detail})")
         else:
@@ -186,10 +152,6 @@ class JarvisSystemTray(QObject):
         if self._tray_icon is not None:
             self._tray_icon.setToolTip(self._build_tooltip())
             self._tray_icon.setIcon(self._build_tray_icon())
-
-    @Slot(object)
-    def _on_theme_changed(self, _tokens: object) -> None:
-        self._refresh_visuals()
 
     @Slot(QSystemTrayIcon.ActivationReason)
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -215,14 +177,6 @@ class JarvisSystemTray(QObject):
         self._window_visible = bool(visible)
         self.toggle_action.setText("Hide Jarvis" if self._window_visible else "Show Jarvis")
 
-    def set_hotkey_hint(self, spec: str) -> None:
-        """Reflect the active global summon hotkey in the tray menu."""
-        self._hotkey_hint = spec.strip()
-        if self._hotkey_hint:
-            self.summon_action.setText(f"Summon Compact Assistant ({self._hotkey_hint})")
-        else:
-            self.summon_action.setText("Summon Compact Assistant")
-
     def show(self) -> bool:
         """Show the system tray icon if supported by the current desktop."""
         if self._tray_icon is None:
@@ -230,21 +184,6 @@ class JarvisSystemTray(QObject):
         self._refresh_visuals()
         self._tray_icon.show()
         return self._tray_icon.isVisible()
-
-    def hide(self) -> None:
-        """Hide the system tray icon cleanly."""
-        if self._tray_icon is not None:
-            self._tray_icon.hide()
-
-    def show_message(self, title: str, message: str, *, msecs: int = 3500) -> None:
-        """Show a non-blocking Windows tray notification if the tray icon is visible."""
-        if self._tray_icon is not None and self._tray_icon.isVisible():
-            self._tray_icon.showMessage(
-                title,
-                message,
-                QSystemTrayIcon.MessageIcon.Information,
-                msecs,
-            )
 
     def cleanup(self) -> None:
         """Idempotently hide and detach the tray icon during application shutdown."""

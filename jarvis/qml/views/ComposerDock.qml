@@ -57,6 +57,31 @@ Item {
                 }
             }
 
+            // Shown while the next send replaces an earlier message
+            RowLayout {
+                visible: ComposerVM.isEditing
+                Layout.fillWidth: true
+                spacing: 6
+
+                LucideIcon { name: "edit"; size: 12; color: Theme.accent }
+                Text {
+                    textFormat: Text.PlainText
+                    text: "Editing an earlier message. The old version is kept."
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+                IconButton {
+                    iconName: "close"
+                    iconSize: 12
+                    buttonSize: 20
+                    tooltipText: "Cancel edit"
+                    onClicked: ComposerVM.cancelEditing()
+                }
+            }
+
             // Multi-line input area
             Flickable {
                 Layout.fillWidth: true
@@ -98,22 +123,45 @@ Item {
             // Unified bottom control bar inside the floating dock
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: container.width < 420 ? 3 : 6
 
                 // Left media / capture actions
                 IconButton {
                     iconName: "mic"
                     iconSize: 15
                     buttonSize: 28
-                    tooltipText: "Voice push-to-talk (Ctrl+Shift+F9)"
+                    tooltipText: "Talk, then press again to send (Ctrl+Shift+F9)"
                     onClicked: ComposerVM.triggerVoice()
+                }
+                IconButton {
+                    id: voiceMenuBtn
+                    iconName: OverlayVM.voiceMuted ? "volume_off" : "volume_on"
+                    iconSize: 15
+                    buttonSize: 28
+                    active: OverlayVM.wakeEnabled
+                    tooltipText: "Voice settings"
+                    onClicked: voicePopup.visible ? voicePopup.close() : voicePopup.open()
+
+                    VoiceSettingsPopup {
+                        id: voicePopup
+                        y: -height - 8
+                    }
+                    Connections {
+                        target: OverlayVM
+                        function onVoiceSettingsRequested() { voicePopup.open() }
+                    }
                 }
                 IconButton {
                     iconName: "camera"
                     iconSize: 15
                     buttonSize: 28
-                    tooltipText: "Capture screen (Ctrl+Alt+Shift+S)"
-                    onClicked: ComposerVM.triggerScreenshot()
+                    tooltipText: "Capture a window or monitor (Ctrl+Alt+Shift+S for the one behind Jarvis)"
+                    onClicked: capturePopup.visible ? capturePopup.close() : capturePopup.open()
+
+                    CapturePopup {
+                        id: capturePopup
+                        y: -height - 8
+                    }
                 }
                 IconButton {
                     iconName: "paperclip"
