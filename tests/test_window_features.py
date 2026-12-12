@@ -23,6 +23,7 @@ from jarvis.memory import Memory
 from jarvis.qml_app import create_qml_shell
 from jarvis.recovery import RunJournal
 from jarvis.screen_capture import Frame, Rect
+from jarvis.tool_schema import ToolError
 from jarvis.ui.power_events import PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PowerEventFilter
 from tests.fixture_server import fixture_server
 from tests.test_workspace import ACTIONS, BASE, EXPECTED, GOAL, make_project, plan
@@ -233,6 +234,56 @@ def test_capture_takes_the_chosen_target_and_asks_the_typed_question(window, qap
     assert asked[1] == ("What does the button say?", "pixels")
     assert texts(window) == ["What does the button say?", "A blue button."]
     assert window.composer.text == ""
+
+
+def test_capture_reads_controls_before_jarvis_returns_and_survives_a_covered_window(window, qapp, monkeypatch):
+    tree = SimpleNamespace(bounds=Rect(0, 0, 10, 10), usable=lambda: True)
+    frames, polls = [], []
+
+    class Covered:
+        def grab(self, request):
+            raise ToolError("occluded", "Another window covers the requested area.")
+
+    class Pending:
+        @property
+        def done(self):
+            polls.append(window.overlay._capture_waiting)
+            return len(polls) > 2
+
+        def wait(self):
+            return tree
+
+    def review(task_id, text, capture, **_kwargs):
+        frames.append((text, capture))
+        return SimpleNamespace(text="A form.", canceled=False)
+
+    monkeypatch.setattr("jarvis.screen_capture.DesktopCapture", Covered)
+    monkeypatch.setattr("jarvis.screen_uia.start_read", lambda *_args, **_kwargs: Pending())
+    monkeypatch.setattr(window.ctx.turns, "review_screen", review)
+    window.overlay.captureScreen("foreground", 0)
+    until(qapp, lambda: texts(window)[-1:] == ["A form."])
+    settle(window, qapp)
+    assert polls == [True, True, True]
+    text, frame = frames[0]
+    assert (text, frame.pixels, frame.tree) == ("What is on the screen?", None, tree)
+
+    # With no controls either, the reason is shown and nothing is asked.
+    tree.usable = lambda: False
+    window.overlay.captureScreen("foreground", 0)
+    until(qapp, lambda: "covers the requested area" in window.session.app_state.bannerText)
+    assert len(frames) == 1 and not window.overlay._capture_waiting
+
+    # Jarvis hides itself first, so even a bug in the capture must bring it back.
+    def broken(*_args):
+        raise AttributeError("bug")
+
+    shown = []
+    hidden = SimpleNamespace(isVisible=lambda: True, setVisible=shown.append, requestActivate=lambda: None)
+    monkeypatch.setattr(Covered, "grab", broken)
+    monkeypatch.setattr(window.overlay, "_window", hidden)
+    window.overlay.captureScreen("foreground", 0)
+    until(qapp, lambda: shown == [False, True])
+    assert "failed unexpectedly" in window.session.app_state.bannerText
 
 
 class FakeVoice:

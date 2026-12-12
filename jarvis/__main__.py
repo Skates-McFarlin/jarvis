@@ -107,7 +107,7 @@ def parser():
     target.add_argument("--window", type=window_handle, help="Capture a window handle (default: foreground)")
     screen.add_argument("--crop", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
                         help="Native-resolution target-relative physical pixels")
-    screen.add_argument("--ocr-only", action="store_true", help="Read labels without model inference")
+    screen.add_argument("--ocr-only", action="store_true", help="Read labels from the picture without model inference")
     screen.add_argument("--audit", action="store_true", help="Save a local audit containing the capture and answer")
     commands.add_parser("screenshot-targets", help="List visible windows and monitor coordinates without capturing")
     commands.add_parser("screenshot-events", help="Show redacted screenshot provenance for the active project")
@@ -274,7 +274,7 @@ def main(argv=None):
                 return 0
             target = "monitor" if args.monitor else "window" if args.window else "foreground"
             selection = Capture(target, args.monitor or 1, args.window, Rect(*args.crop) if args.crop else None)
-            result = Turns(config, state, None).review_screen(
+            result = Turns(config, state, make_runtime(config, backend)).review_screen(
                 args.task, args.question, selection, audit=args.audit, ocr_only=args.ocr_only,
             )
             if result.canceled:

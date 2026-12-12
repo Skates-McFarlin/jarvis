@@ -45,6 +45,7 @@ class Frame:
     bounds: Rect
     target: str
     crop: bool
+    tree: object = None  # The window's controls from screen_uia. With a usable tree, pixels may be None.
 
 
 def capture_bounds(target, crop, monitors, covers=()):
@@ -169,10 +170,18 @@ class DesktopCapture:
         result = []
         for handle in self.windows():
             if self.visible(handle):
-                title = ct.create_unicode_buffer(256)
-                if self.user.GetWindowTextW(handle, title, len(title)):
-                    result.append((handle, title.value))
+                title = self.title(handle)
+                if title:
+                    result.append((handle, title))
         return result
+
+    def title(self, handle):
+        text = ct.create_unicode_buffer(256)
+        self.user.GetWindowTextW(handle, text, len(text))
+        return text.value
+
+    def handle(self, request):
+        return self.user.GetForegroundWindow() if request.target == "foreground" else request.window
 
     def rect(self, handle):
         native = w.RECT()
@@ -212,7 +221,8 @@ class DesktopCapture:
         with physical_pixels(self.user), self.capture_reader() as (monitors, _pixels):
             return monitors
 
-    def window_region(self, handle, crop, monitors):
+    def window_bounds(self, handle):
+        """Bounds of a window that may be read. Refuses hidden windows and ones protected from capture."""
         if not handle or not self.user.IsWindow(handle) or not self.visible(handle):
             raise ToolError("hidden_window", "The selected window is minimized, closed, or hidden.")
         affinity = w.DWORD()
@@ -221,6 +231,10 @@ class DesktopCapture:
         target = self.rect(handle)
         if not target.area:
             raise ToolError("hidden_window", "The selected window has no visible bounds.")
+        return target
+
+    def window_region(self, handle, crop, monitors):
+        target = self.window_bounds(handle)
         above = []
         for current in self.windows():
             if current == handle:
@@ -239,7 +253,7 @@ class DesktopCapture:
                 region = capture_bounds(monitors[request.monitor - 1], request.crop, monitors)
                 handle = None
             else:
-                handle = (self.user.GetForegroundWindow() if request.target == "foreground" else request.window)
+                handle = self.handle(request)
                 region = self.window_region(handle, request.crop, monitors)
             try:
                 pixels = read_pixels(region)

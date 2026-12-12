@@ -15,6 +15,9 @@ from ..ui.command_palette_model import PaletteItem, PaletteListModel, filter_pal
 
 # Windows fades a hidden window out, so the picture waits for the fade to finish.
 HIDE_DELAY_MS = 300
+# How long Jarvis stays hidden while another window reports its controls.
+TREE_SECONDS = 1.5
+TREE_POLL_MS = 20
 SYSTEM_DEFAULT = "Windows default"
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -586,24 +589,53 @@ class OverlayVM(QObject):
         QTimer.singleShot(HIDE_DELAY_MS if window is not None else 0, lambda: self._finish_capture(request, window))
 
     def _finish_capture(self, request: Any, window: Any | None) -> None:
-        frame = None
+        """Take the picture and read the window's controls while Jarvis is out of the way and focus is elsewhere."""
+        frame = pending = None
+        problem = ""
         try:
             from ..screen_capture import DesktopCapture
+            from ..screen_uia import start_read
 
-            frame = DesktopCapture().grab(request)
+            desktop = DesktopCapture()
+            try:
+                pending = start_read(desktop, request, seconds=TREE_SECONDS)
+            except (ToolError, OSError):
+                pass  # The picture below either works or explains why the window cannot be read.
+            frame = desktop.grab(request)
         except ImportError:
-            self._show_banner("Install Jarvis's pinned screenshot dependencies.", "warning")
+            problem = "Install Jarvis's pinned screenshot dependencies."
         except (ToolError, OSError) as exc:
-            self._show_banner(f"Screen capture unavailable: {exc}", "warning")
-        finally:
-            self._capture_waiting = False
-            if window is not None:
-                window.setVisible(True)
-                window.requestActivate()
-        if frame is None:
+            problem = f"Screen capture unavailable: {exc}"
+        except Exception:  # Whatever goes wrong, the hidden window has to come back.
+            problem = "Screen capture failed unexpectedly."
+        self._await_tree(request, window, frame, pending, problem)
+
+    def _await_tree(self, request: Any, window: Any | None, frame: Any, pending: Any, problem: str) -> None:
+        if pending is not None and not pending.done:
+            QTimer.singleShot(TREE_POLL_MS, lambda: self._await_tree(request, window, frame, pending, problem))
+            return
+        tree = None
+        if pending is not None:
+            try:
+                tree = pending.wait()
+            except ToolError:
+                pass
+        self._capture_waiting = False
+        if window is not None:
+            window.setVisible(True)
+            window.requestActivate()
+        if frame is not None:
+            frame.tree = tree
+        elif tree is not None and tree.usable():
+            # Another window covering this one spoils the picture, but not the controls.
+            from ..screen_capture import Frame
+
+            frame = Frame(None, tree.bounds, request.target, False, tree)
+        else:
+            self._show_banner(problem, "warning")
             return
         typed = self._composer_vm.text.strip() if self._composer_vm is not None else ""
-        question = typed or "Review this screenshot."
+        question = typed or "What is on the screen?"
         task_id = self._chat_vm.ensure_active_task(question, role="vision") if self._chat_vm is not None else None
         if task_id is None:
             return

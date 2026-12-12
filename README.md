@@ -10,7 +10,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Answer from your files.** Add folders of documents or code. Jarvis searches by meaning and by keyword, cites the file and lines it used, and re-indexes when you edit.
 - **Remember what matters.** Durable project facts keep their source and history. Conflicting facts are flagged for you to resolve.
 - **Work by voice.** Push to talk or say "Hey Jarvis", with speech recognition and speech output running locally.
-- **Read your screen.** Capture a window or monitor and ask about it using Windows text recognition or a local vision model.
+- **Read your screen.** Ask about a window and Jarvis reads its buttons, fields and text directly from Windows, so any chat model can answer. Text recognition or a local vision model covers monitors and apps that draw their own content.
 - **Ask before acting.** Describe a code change and Jarvis shows it as a diff for approval before it touches a file. Tools are limited to folders you choose.
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.

@@ -414,7 +414,8 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         seen_ocr_flags: list[bool] = []
 
         class _FakeScreen:
-            def run(self, task_id, text, capture, *, audit=False, cancel=None, ocr_only=False, mode="fast"):
+            def run(self, task_id, text, capture, *, audit=False, cancel=None, ocr_only=False, mode="fast",
+                    text_model=None):
                 seen_ocr_flags.append(bool(ocr_only))
                 return Result(text="OCR-only summary", finish_reason="stop", chunks=1)
 

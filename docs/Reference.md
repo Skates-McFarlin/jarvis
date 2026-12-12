@@ -211,11 +211,22 @@ Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jar
 
 For a no-network run, copy the config to a temporary file in the project folder and set `[search].provider = "fixture"`. The fixture question `What is the current Cedar Ferry fare?` uses synthetic evidence. Run `py -3.11 -X utf8 -m unittest tests.test_web_search -v` to test the CLI against the deterministic provider and model-response fixtures without credentials or model weights.
 
-## Windows screenshot review
+## Windows screen review
+
+Jarvis reads a window's controls from the Windows UI Automation tree first: control types, names, text values, states and which control has focus. The loaded chat model answers from that list, so it needs no image support, and no picture is sent to a model. Answers cite controls as `U1`, `U2` and so on. Password fields are listed without their contents. Jarvis does not read windows that are protected from capture. If the model does not answer, the visible controls are listed instead.
+
+Jarvis uses the picture instead, with Windows OCR and then the vision model if one is loaded, in these cases:
+
+- The app draws its own content and reports few or no controls, as many games, drawing apps and video players do.
+- You capture a whole monitor.
+- You ask about appearance, such as colors, images or layout, and the loaded model supports images. A text-only model answers from the controls and notes that appearance was not checked.
+- You pass `--ocr-only`.
+
+Without a vision model, the picture route lists the text that OCR finds and does not answer the question.
 
 Click the camera icon next to the message box and choose a window or monitor. With the Jarvis window focused, **Ctrl+Alt+Shift+S** captures the window behind it. Text in the message box is used as the question. Jarvis hides its own window for a moment while it takes the picture. These answers are not saved in the chat history. The commands below can also capture part of a window or monitor.
 
-Leave out `--crop` for an overview. For a native-resolution crop, give `x y width height` in physical pixels relative to the selected window or monitor's top-left corner. The answer cites regions in absolute desktop pixels, where monitors to the left or above can have negative coordinates. Window capture requires the requested pixels to be onscreen and unobstructed. Monitor capture shows the composed desktop on that display.
+Leave out `--crop` for an overview. For a native-resolution crop, give `x y width height` in physical pixels relative to the selected window or monitor's top-left corner. The answer cites regions in absolute desktop pixels, where monitors to the left or above can have negative coordinates. A picture of a window requires the requested pixels to be onscreen and unobstructed. Reading its controls does not. Monitor capture shows the composed desktop on that display.
 
 ```powershell
 py -3.11 -m jarvis screenshot-targets
@@ -225,7 +236,7 @@ py -3.11 -m jarvis ask 1 --text "/screenshot Review the foreground window"
 py -3.11 -m jarvis screenshot-events
 ```
 
-Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. `--ocr-only` uses a Windows OCR language from your profile. Screenshot answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether OCR, vision, or both contributed. Only `--audit` writes the image and answer to `.jarvis/screen-audits`.
+Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. `--ocr-only` uses a Windows OCR language from your profile. Picture answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether the controls (`uia`), OCR, vision, or both OCR and vision contributed. Only `--audit` writes the image and answer to `.jarvis/screen-audits`.
 
 For layout analysis, provision the verified Unsloth IQ4_XS text GGUF and F16 projector, then start the shared local llama.cpp server. The CPU projector is the default starting profile. The pair requires about 6.1 GB of model downloads in addition to the runtime.
 

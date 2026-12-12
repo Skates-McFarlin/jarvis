@@ -28,6 +28,7 @@ from .routing import RoutingDecision, capability_question, classify_request, lis
 from .runtime import Result, turn_time_limit
 from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
+from .screen_text import TextModel
 from .state import _UNSET
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
@@ -496,9 +497,11 @@ class Turns:
         if profile is not None and not profile.effective_capabilities().vision:
             # Text-only model (e.g. MiniCPM5 15B-A2.5B) or disabled mmproj: disable vision attachment routing.
             effective_ocr_only = True
+        # An explicit OCR request reads pixels and runs no model. Otherwise the window's controls come first.
+        text_model = TextModel(self.config, self.runtime) if self.runtime is not None and not ocr_only else None
         service = self.screen or ScreenReview(self.config, self.state)
         reply = service.run(task_id, text, capture, audit=audit, cancel=cancel,
-                            ocr_only=effective_ocr_only, mode=mode)
+                            ocr_only=effective_ocr_only, mode=mode, text_model=text_model)
         if on_text is not None and not reply.canceled:
             on_text(reply.text)
         return reply

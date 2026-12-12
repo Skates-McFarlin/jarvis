@@ -1,4 +1,6 @@
-"""Explicit screenshot turns. Screen contents never enter web, tools, or chat history."""
+"""Explicit screen turns. Screen contents never enter web, tools, or chat history.
+
+A window is read from its UI Automation tree first. Pixels, OCR and the vision model cover what the tree misses."""
 
 import base64
 import io
@@ -31,6 +33,8 @@ from .routing import normalize_interaction_mode
 from .runtime import Result
 from .screen_capture import DesktopCapture, Frame, Rect
 from .screen_ocr import windows_ocr
+from .screen_text import APPEARANCE, OVERVIEW_QUESTION, check_citations
+from .screen_uia import start_read
 from .tool_schema import Strict, ToolError, strict_json
 
 
@@ -69,7 +73,8 @@ class Review(Strict):
 
 @dataclass
 class ScreenResult(Result):
-    source: Literal["none", "ocr", "vision", "both"] = "none"
+    source: Literal["none", "uia", "ocr", "vision", "both"] = "none"
+    uia_status: str = "not_attempted"
     vision_status: str = "not_attempted"
     ocr_status: str = "not_attempted"
     regions: dict | None = None
@@ -105,6 +110,20 @@ def capture_before(capture, request, deadline, cancel):
         if error:
             raise error
         return frame
+
+
+def read_window(request, cancel):
+    """The selected window's controls, or None for a whole monitor."""
+    pending = start_read(DesktopCapture(), request)
+    if pending is None:
+        return None
+    tree = pending.wait(cancel)
+    if request.crop is None:
+        return tree
+    crop, bounds = request.crop, tree.bounds
+    if not crop.area or crop.intersection(Rect(0, 0, bounds.width, bounds.height)) != crop:
+        return None  # The capture explains what is wrong with the crop.
+    return tree.within(Rect(bounds.x + crop.x, bounds.y + crop.y, crop.width, crop.height))
 
 
 def plain(value):
@@ -270,6 +289,25 @@ def render(frame, regions, lines, review, notices):
     return "\n".join(parts)
 
 
+def render_controls(frame, controls, answer, cited, notices):
+    """The answer with the controls it cites, or the controls themselves when the model gave no answer."""
+    title = plain(frame.tree.title)[:120]
+    parts = [f"{'Part of' if frame.crop else 'Controls in'} the {'foreground' if frame.target == 'foreground' else 'selected'} window"
+             f"{f' {chr(34)}{title}{chr(34)}' if title else ''} ({label(frame.bounds)})."]
+    if answer:
+        parts.extend(("", answer))
+    shown = cited if answer else list(controls)[:40]
+    if shown:
+        parts.extend(("", "Controls cited" if answer else "Visible controls"))
+        for key in shown:
+            text = plain(controls[key].describe().replace("\n", " "))
+            parts.append(f"- [{key} {label(controls[key].rect)}] {text if len(text) <= 220 else text[:219] + '…'}")
+    parts.extend(("", "Uncertainty"))
+    parts.extend(f"- {notice}" for notice in notices)
+    parts.append("- Evidence is limited to the controls and text this app reports to Windows.")
+    return "\n".join(parts)
+
+
 def save_audit(state_dir, frame, png, result, question):
     folder = state_dir / "screen-audits"
     folder.mkdir(parents=True, exist_ok=True)
@@ -290,12 +328,34 @@ def save_audit(state_dir, frame, png, result, question):
 
 
 class ScreenReview:
-    def __init__(self, config, state, *, capture=None, ocr=windows_ocr, vision=None, on_capture=None):
+    def __init__(self, config, state, *, capture=None, ocr=windows_ocr, vision=None, on_capture=None,
+                 read_window=None):
         self.config, self.state = config, state
         self.capture, self.ocr, self.vision = capture, ocr, vision or VisionModel(config)
         self.on_capture = on_capture
+        # A caller that supplies its own pixels decides whether there is also a window to read.
+        self.read_window = read_window or (globals()["read_window"] if capture is None else None)
 
-    def run(self, task_id, question, request, *, audit=False, cancel=None, ocr_only=False, mode="fast"):
+    def observe(self, request, deadline, cancel, read_tree, audit):
+        """Read the window's controls, and take its picture when they are not enough."""
+        tree = None
+        if read_tree and self.read_window is not None:
+            try:
+                tree = self.read_window(request, cancel)
+            except ToolError as exc:
+                if exc.code == "canceled":
+                    raise
+                # The capture below either works or explains why the window cannot be read.
+            check_screen(deadline, cancel)
+            if tree is not None and tree.usable() and not audit:
+                return Frame(None, tree.bounds, request.target, request.crop is not None, tree)
+        frame = capture_before(lambda: self.capture or DesktopCapture(), request, deadline, cancel)
+        frame.tree = tree
+        return frame
+
+    def run(self, task_id, question, request, *, audit=False, cancel=None, ocr_only=False, mode="fast",
+            text_model=None):
+        """Review a Capture, or a Frame already taken. Without a text_model, only pixels are used."""
         start = time.monotonic()
         config = self.config
         timeout = float(config.vision.get("timeout_seconds", 60))
@@ -304,7 +364,8 @@ class ScreenReview:
         if not (1 <= timeout <= 300 and 0 < ocr_seconds <= 30 and 320 <= edge <= 1600):
             raise JarvisError("Set valid screenshot timeout, OCR timeout, and overview edge in TOML.")
         deadline = start + timeout
-        question = question.strip() or DEFAULT_QUESTION
+        typed = question.strip()
+        question = typed or DEFAULT_QUESTION
         if len(question) > 1200:
             raise JarvisError("Keep the screenshot question within 1200 characters.")
         if task_id is not None:
@@ -313,12 +374,22 @@ class ScreenReview:
         status = "error"
         try:
             check_screen(deadline, cancel)
+            # The tree holds no colors, pictures or layout, so a vision model gets those questions.
+            use_tree = text_model is not None and (ocr_only or not APPEARANCE.search(question))
             # The window takes the picture itself, so it can step out of the way first.
-            frame = request if isinstance(request, Frame) else capture_before(
-                lambda: self.capture or DesktopCapture(), request, deadline, cancel)
+            frame = request if isinstance(request, Frame) else self.observe(
+                request, deadline, cancel, use_tree, audit)
             if self.on_capture is not None:
                 self.on_capture()
-            result = self.analyze(frame, question, deadline, ocr_seconds, edge, cancel, ocr_only, mode=mode)
+            readable = text_model is not None and frame.tree is not None and frame.tree.usable()
+            if readable and (use_tree or frame.pixels is None):
+                result = self.answer_tree(frame, typed or OVERVIEW_QUESTION, deadline, cancel, text_model, mode=mode)
+            else:
+                if frame.pixels is None:
+                    raise ToolError("no_evidence", "The window reported no readable controls.")
+                result = self.analyze(frame, question, deadline, ocr_seconds, edge, cancel, ocr_only, mode=mode)
+                if use_tree and frame.tree is not None:
+                    result.uia_status = "unusable"
             check_screen(deadline, cancel)
             if audit:
                 png = png_bytes(frame.pixels)
@@ -345,6 +416,38 @@ class ScreenReview:
                 self.state.log_screen(task_id, request.target, "crop" if request.crop else "overview",
                                       status, result.source, result.ocr_status, result.vision_status,
                                       int(result.elapsed_ms))
+
+    def answer_tree(self, frame, question, deadline, cancel, text_model, *, mode="fast"):
+        notices, answer, cited, raw = [], "", [], None
+        controls = {f"U{number}": control for number, control in enumerate(frame.tree.readable(), 1)}
+        cut = False
+        try:
+            raw, controls, cut = text_model.generate(
+                frame.tree, question, max(0.5, deadline - time.monotonic() - 0.35), cancel, mode=mode)
+            if raw.canceled:
+                raise ToolError("canceled", "Screen review canceled.")
+            if raw.usable or raw.cut_off:
+                answer, cited, dropped = check_citations(raw.text.strip(), controls)
+                if raw.cut_off:
+                    notices.append("The answer reached its length limit and is incomplete.")
+                if dropped:
+                    notices.append("Citations of controls that were not supplied have been removed.")
+        except ToolError as exc:
+            if exc.code == "canceled":
+                raise
+            notices.append(str(exc))
+        except JarvisError:
+            notices.append("The local model did not answer, so the visible controls are listed instead.")
+        if cut or frame.tree.truncated:
+            notices.append("The window has more controls than fit, so some were left out or shortened.")
+        if APPEARANCE.search(question):
+            notices.append("Colors, pictures and layout were not checked.")
+        plan = text_model.last_budget_plan
+        return ScreenResult(text=render_controls(frame, controls, answer, cited, notices), finish_reason="stop",
+                            first_text_ms=raw.first_text_ms if raw is not None else None, source="uia",
+                            uia_status="answered" if answer else "listed",
+                            regions={key: control.rect for key, control in controls.items()},
+                            budget=plan.as_dict() if plan is not None else None)
 
     def analyze(self, frame, question, deadline, ocr_seconds, edge, cancel, ocr_only=False, *, mode="fast"):
         notices = []
