@@ -321,7 +321,7 @@ class Turns:
     def ask(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
             online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
             on_status=None, on_evidence=None, on_event=None, parent_turn_id=_UNSET,
-            attachments=(), workspace_active=False, on_routing=None, on_budget=None, tts_pipeline=None):
+            attachments=(), workspace_active=False, on_routing=None, on_budget=None, tts_pipeline=None, confirm=None):
         check_turn(cancel)
         self._sync_governor_between_turns()
         effective_speech = on_speech
@@ -342,13 +342,13 @@ class Turns:
                 online=online, public_queries=public_queries, local_input=local_input, cancel=cancel,
                 on_speech=effective_speech, on_route=on_route, on_status=on_status, on_evidence=on_evidence,
                 on_event=on_event, parent_turn_id=parent_turn_id, attachments=attachments,
-                workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget,
+                workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget, confirm=confirm,
             )
 
     def _ask_body(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
                   online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
                   on_status=None, on_evidence=None, on_event=None, parent_turn_id=_UNSET,
-                  attachments=(), workspace_active=False, on_routing=None, on_budget=None):
+                  attachments=(), workspace_active=False, on_routing=None, on_budget=None, confirm=None):
 
         def stream(chunk):
             if on_text is not None:
@@ -374,7 +374,8 @@ class Turns:
         allowed_tools = set(TOOLS)
         tool_flow = None
         if tool_mode != "off" and not screenshot:
-            tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1)
+            tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
+                                 confirm=confirm)
             if self.state is not None and task_id is not None:
                 try:
                     task_row, _, _, _ = self.state.snapshot(task_id, 0)
@@ -449,7 +450,8 @@ class Turns:
 
         reply = None
         if tool_mode != "off" and effective_evidence_query is None:
-            flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1)
+            flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
+                                         system_one=active_sys1, confirm=confirm)
             reply = flow.ask(
                 task_id, text, resolved_mode, tool_mode or "envelope", callback,
                 cancel=cancel, route=decision.tool_route, on_budget=record_budget,

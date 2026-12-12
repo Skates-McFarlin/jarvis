@@ -33,6 +33,7 @@ from .runtime_events import (
 )
 from .state import _UNSET
 from .system_one import score_action_risk
+from .taint import UNTRUSTED_NOTE, ConfirmRequest
 from .tool_flow import Receipt
 from .tool_schema import TOOLS, ToolError
 from .workspace import Workspace
@@ -465,6 +466,38 @@ class RuntimeController:
         thread.start()
         return handle
 
+    def _untrusted_write_approval(
+        self, emitter: EventEmitter, task_id: int, tool_call_id: str | None = None,
+    ) -> Callable[[ConfirmRequest], bool]:
+        """Build the callback that shows an approval card when a turn that read web or email content wants to write."""
+
+        def confirm(request: ConfirmRequest) -> bool:
+            emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
+            # No idempotency key: an earlier answer must never approve new content.
+            decision = self.permissions.request(
+                emitter,
+                tool=request.tool,
+                summary=request.summary,
+                details=request.details,
+                tool_call_id=tool_call_id,
+                gate_notes=(UNTRUSTED_NOTE,),
+                cancel=request.cancel,
+            )
+            if self.journal is not None:
+                try:
+                    self.journal.record_permission_requested(
+                        request_id=decision.request_id, run_id=emitter.run_id, tool=request.tool,
+                        summary=request.summary, task_id=task_id,
+                    )
+                    self.journal.record_permission_resolved(decision.request_id, decision.decision, decision.reason)
+                except Exception:
+                    pass
+            if decision.approved:
+                emitter.phase_changed("Working", tool_call_id=tool_call_id)
+            return decision.approved
+
+        return confirm
+
     def submit_turn(
         self,
         turns: Any,
@@ -530,6 +563,7 @@ class RuntimeController:
                     tool_mode=tool_mode,
                     emitter=emitter,
                     parent_turn_id=parent_turn_id,
+                    confirm=self._untrusted_write_approval(emitter, task_id),
                 )
                 turn_holder.append(turn)
                 cancel_holder.append(turn.cancel)
@@ -988,7 +1022,10 @@ class RuntimeController:
                     except Exception:
                         pass
                 emitter.tool_progress(name, "execute", "running", detail=raw, tool_call_id=tool_call_id)
-                receipt = tool_flow.direct(task_id, name, raw, intent_id)
+                receipt = tool_flow.direct(
+                    task_id, name, raw, intent_id, cancel=handle.cancel,
+                    confirm=self._untrusted_write_approval(emitter, task_id, tool_call_id),
+                )
                 if isinstance(receipt, Receipt):
                     text = f"{receipt.tool.replace('_', ' ').capitalize()} {receipt.status}. {receipt.target or ''}".strip()
                     emitter.tool_progress(

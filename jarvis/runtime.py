@@ -173,6 +173,18 @@ def turn_time_limit(seconds):
         _TURN_DEADLINE.reset(token)
 
 
+@contextmanager
+def pause_turn_limit():
+    """Leave out time spent waiting for the user from the current turn's limit."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        turn = _TURN_DEADLINE.get()
+        if turn is not None:
+            _TURN_DEADLINE.set((turn[0] + time.perf_counter() - started, turn[1]))
+
+
 class Runtime:
     def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
         parsed = urlsplit(endpoint.url)

@@ -1,0 +1,48 @@
+"""Per-turn taint tracking for web and email content.
+
+Reading web pages, email or a saved list marks the turn. A marked turn cannot write, save drafts or change the
+clipboard until the user approves that action. ToolFlow.confirm_write enforces this in code, whatever the model says,
+and refuses when the caller has no way to ask the user.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# Lists in the drafts folder are built from web pages or mail, and a renamed copy looks the same, so all count.
+LABELS = {"web": "web pages", "email": "email", "list": "a saved list"}
+# Gate note on approval requests that carry untrusted content, so the card opens with its preview visible.
+UNTRUSTED_NOTE = "untrusted_content"
+
+
+@dataclass(frozen=True)
+class ConfirmRequest:
+    tool: str
+    summary: str
+    details: str
+    sources: tuple[str, ...]
+    cancel: Any = None
+
+
+@dataclass
+class Taint:
+    sources: set[str] = field(default_factory=set)
+    approved: bool = False
+
+    @property
+    def blocked(self):
+        return bool(self.sources) and not self.approved
+
+    def mark(self, *sources):
+        """Record untrusted content. Earlier approval does not cover content read after it."""
+        if sources:
+            self.sources.update(sources)
+            self.approved = False
+
+
+def describe(sources):
+    return " and ".join(LABELS.get(source, source) for source in sorted(sources))
+
+
+def preview(text, limit):
+    """Shorten text for an approval card and say how much is hidden."""
+    return text if len(text) <= limit else f"{text[:limit]}\n[{len(text) - limit} more characters not shown]"

@@ -487,7 +487,8 @@ class FastmailMcpTests(unittest.TestCase):
             stub = _StubRuntime('{"action":"email_exclusions","arguments":{"query":"","max_emails":1000}}',
                                 "Saved 2 addresses.")
             reply = Turns(config, state, stub).ask(
-                task_id, "Search my sent folder and create an exclusion list for marketing", "fast")
+                task_id, "Search my sent folder and create an exclusion list for marketing", "fast",
+                confirm=lambda _: True)
             saved = (ToolFlow(config, state).draft_root / "marketing-exclusions.csv").read_text(encoding="utf-8-sig")
         self.assertEqual(reply.text, "Saved 2 addresses.")
         self.assertIn("ann@example.com", saved)
@@ -507,7 +508,8 @@ class FastmailMcpTests(unittest.TestCase):
             stub = _StubRuntime('{"action":"email_exclusions","arguments":{"query":"","max_emails":1000}}',
                                 answer, "It is already done.")
             turns = Turns(config, state, stub)
-            first = turns.ask(task_id, "Search my sent folder and create an exclusion list for marketing", "fast")
+            first = turns.ask(task_id, "Search my sent folder and create an exclusion list for marketing", "fast",
+                              confirm=lambda _: True)
             self.assertEqual(first.text, answer)
             second = turns.ask(task_id, "Thanks. Is there anything left to do?", "fast")
             history = state.history(task_id)

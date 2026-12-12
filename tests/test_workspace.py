@@ -18,7 +18,7 @@ from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.workspace import Workspace, _resolve_run_check
 from jarvis.workspace_git import GitView
-from jarvis.workspace_process import capture_process
+from jarvis.workspace_process import capture_process, readable_output
 from tests.baseline import ROOT, fixture_config
 from tests.fixture_server import fixture_server
 
@@ -352,6 +352,32 @@ class WorkspaceTests(unittest.TestCase):
         second = agent.apply()
         self.assertEqual(second.status, "applied", second.display())
         self.assertEqual((self.project / "panel.py").read_bytes(), EXPECTED["panel.py"].encode())
+
+    def test_syntax_slips_in_a_proposal_are_repaired_without_another_request(self):
+        replies = iter([json.dumps(action) for action in ACTIONS[:3]]
+                       + ["```json\n" + json.dumps(ACTIONS[3])[:-1] + ",}\n```", json.dumps(plan())[:-1]])
+        server = self.enterContext(fixture_server(lambda _messages: next(replies)))
+        endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = replace(self.config, endpoints=self.config.endpoints | {"llama": endpoint})
+        agent = Workspace(config, self.state, make_runtime(config, "llama"), self.project, GOAL)
+        self.assertIn("+++ b/panel.py", agent.propose().diff)
+        self.assertEqual(len(agent.inference), 5)
+        self.assertEqual((self.project / "panel.py").read_bytes(), BASE["panel.py"].encode())
+
+    def test_noisy_check_output_is_clipped_while_it_is_captured(self):
+        script = ("import sys; print('FIRST LINE'); print('noise ' * 20000); "
+                  "sys.stdout.write('\\x1b[31mred\\x1b[0m\\n10%\\r100%\\n' + 'same\\n' * 50 + 'LAST LINE\\n'); sys.exit(1)")
+        argv = [sys.executable, "-I", "-S", "-c", script]
+        with self.assertRaises(ToolError) as caught:
+            capture_process(argv, limit=4096, allowed_exit=None)
+        self.assertEqual(caught.exception.code, "output_limit")
+        result = capture_process(argv, limit=4096, allowed_exit=None, clip=True)
+        self.assertEqual(result.exit_code, 1)
+        self.assertLess(len(result.output), 4096 + 80)
+        text = readable_output(result.output)
+        self.assertTrue(text.startswith("FIRST LINE"))
+        self.assertIn("bytes of output dropped]", text)
+        self.assertTrue(text.endswith("red\n100%\nsame\n[previous line repeated 49 more times]\nLAST LINE\n"), text[-200:])
 
     def test_budget_scales_with_context_window(self):
         agent_4k = Workspace(replace(self.config, context=4096), self.state, None, self.project, GOAL)

@@ -46,6 +46,25 @@ CREATE TABLE IF NOT EXISTS tool_targets (
 );
 """
 
+# Turns whose saved text came from web, email or list content. A reply is marked when its parent is, because the
+# earlier text was in its prompt.
+_TAINTED_TURNS_SCHEMA = """
+CREATE TABLE tainted_turns (
+    turn_id INTEGER PRIMARY KEY REFERENCES turns(id),
+    sources TEXT NOT NULL
+)
+"""
+# Chats from before the table existed: mark each mail or list read, and every later turn in the same chat.
+_TAINTED_TURNS_BACKFILL = """
+INSERT INTO tainted_turns
+SELECT later.id, 'email' FROM turns AS later WHERE EXISTS (
+    SELECT 1 FROM turns AS source JOIN tool_turns ON tool_turns.turn_id=source.id
+    WHERE source.task_id=later.task_id AND source.id<=later.id AND (
+        source.final_text LIKE '[Jarvis ran email_search:%' OR source.final_text LIKE '[Jarvis ran email_read:%'
+        OR source.final_text LIKE '[Jarvis ran email_exclusions:%'
+        OR source.final_text LIKE '[Jarvis ran draft_read: read %.csv:%'))
+"""
+
 _MODEL_REGISTRY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS model_profiles (
     id TEXT PRIMARY KEY,
@@ -107,6 +126,10 @@ class State:
             db.executescript(_SYSTEM_ONE_AUDIT_SCHEMA)
             db.executescript(SUGGESTIONS_SCHEMA)
             ensure_suggestion_columns(db)
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tainted_turns'").fetchone() is None:
+                db.execute(_TAINTED_TURNS_SCHEMA)
+                db.execute(_TAINTED_TURNS_BACKFILL)
             db.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (project,))
             db.execute(
                 "INSERT OR IGNORE INTO project_metadata(project, schema_version, metadata) VALUES (?, ?, '{}')",
@@ -405,7 +428,7 @@ class State:
             saved = db.execute("SELECT 1 FROM memory_assertions WHERE task_id=? LIMIT 1", (task_id,)).fetchone()
             if saved or (task["status"] == "completed" and task["state"].get("memory")):
                 raise JarvisError("This chat is the source of facts in Memory, so it can't be deleted.")
-            for table in ("desktop_references", "tool_turns"):
+            for table in ("desktop_references", "tool_turns", "tainted_turns"):
                 db.execute(f"DELETE FROM {table} WHERE turn_id IN (SELECT id FROM turns WHERE task_id=?)", (task_id,))
             db.execute("DELETE FROM tool_targets WHERE event_id IN (SELECT id FROM tool_events WHERE task_id=?)",
                        (task_id,))
@@ -542,7 +565,8 @@ class State:
             )
             cursor = int(row["parent_turn_id"]) if row["parent_turn_id"] is not None else None
 
-    def _record_branch_turn(self, db, task_id: int, new_turn_id: int, *, parent_turn_id=_UNSET) -> None:
+    def _record_branch_turn(self, db, task_id: int, new_turn_id: int, *, parent_turn_id=_UNSET,
+                            taint=()) -> None:
         self._ensure_linear_lineage(db, task_id, exclude_turn_id=new_turn_id)
         if parent_turn_id is _UNSET:
             active_ids, _, _ = self._active_branch_chain(db, task_id, exclude_turn_id=new_turn_id)
@@ -567,6 +591,19 @@ class State:
             "VALUES (?, ?, ?, ?, 1)",
             (new_turn_id, task_id, resolved_parent, group),
         )
+        sources = set(taint) | (self._turn_taint(db, resolved_parent) if resolved_parent is not None else set())
+        if sources:
+            db.execute("INSERT INTO tainted_turns VALUES (?, ?)", (new_turn_id, ",".join(sorted(sources))))
+
+    @staticmethod
+    def _turn_taint(db, turn_id) -> set[str]:
+        row = db.execute("SELECT sources FROM tainted_turns WHERE turn_id=?", (turn_id,)).fetchone()
+        return set(row["sources"].split(",")) if row is not None else set()
+
+    def turn_taint(self, turn_id: int) -> set[str]:
+        """Untrusted sources (web, email, list) that a saved turn's text may derive from."""
+        with self.transaction("BEGIN") as db:
+            return self._turn_taint(db, turn_id)
 
     def turn_lineage(self, task_id: int, turn_id: int) -> dict:
         """Return persisted metadata and sibling lineage for a specific turn."""
@@ -698,8 +735,12 @@ class State:
         start = block_start(len(ordered), len(ordered) - history_limit, history_block(history_limit))
         return task, linked, ordered[start:], sprint["generation"]
 
-    def save_turn(self, task, generation, user_text, final_text, *, parent_turn_id=_UNSET, note=None, shown=None):
-        """Save a turn. A tool turn passes note, which leads final_text, and shown, the text the user saw."""
+    def save_turn(self, task, generation, user_text, final_text, *, parent_turn_id=_UNSET, note=None, shown=None,
+                  taint=()):
+        """Save a turn. A tool turn passes note, which leads final_text, and shown, the text the user saw.
+
+        taint names the untrusted sources that final_text derives from.
+        """
         if note is not None:
             final_text = f"{note}\n\n{final_text}" if final_text else note
         with self.transaction("BEGIN IMMEDIATE") as db:
@@ -710,7 +751,7 @@ class State:
                                  (task["id"], generation, user_text, final_text)).lastrowid
             if shown is not None:
                 db.execute("INSERT INTO tool_turns VALUES(?,?)", (turn_id, shown))
-            self._record_branch_turn(db, task["id"], int(turn_id), parent_turn_id=parent_turn_id)
+            self._record_branch_turn(db, task["id"], int(turn_id), parent_turn_id=parent_turn_id, taint=taint)
             db.execute("UPDATE tasks SET revision=revision+1 WHERE id=?", (task["id"],))
             return int(turn_id)
 

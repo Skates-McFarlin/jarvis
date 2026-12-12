@@ -18,10 +18,11 @@ from .config import JarvisError
 from .core import message
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .tool_io import pinned_directory, win_open
-from .tool_schema import TOOLS, ToolError, strict_json, validate_arguments
+from .tool_repair import heal_arguments, load
+from .tool_schema import TOOLS, ToolError
 from .workspace_files import Folder, decode
 from .workspace_git import GitView
-from .workspace_process import capture_process
+from .workspace_process import capture_process, readable_output
 
 
 CHECKER = Path(__file__).with_name("workspace_check.py")
@@ -229,13 +230,13 @@ class Workspace:
                 try:
                     if not result.usable:
                         raise ToolError("unfinished_proposal", "Return a complete, smaller JSON action.")
-                    action = strict_json(result.text)
+                    action = load(result.text)
                     if not isinstance(action, dict) or set(action) != {"action", "arguments"}:
                         raise ToolError("invalid_action", "Use an action and its arguments.")
                     name, arguments = action["action"], action["arguments"]
                     if not isinstance(name, str) or name not in WORKSPACE_TOOLS:
                         raise ToolError("invalid_action", "Choose a workspace tool from the supplied list.")
-                    args = validate_arguments(name, json.dumps(arguments))
+                    args, _ = heal_arguments(name, json.dumps(arguments))
                     answer = self.dispatch(name, args)
                     self.state.log_tool(self.task, self.attempt, "outcome", "workspace", (name,), "ok")
                     if isinstance(answer, Preview):
@@ -439,7 +440,7 @@ class Workspace:
         python = getattr(sys, "_base_executable", sys.executable)
         return capture_process([python, "-I", "-S", str(CHECKER)], self.cancel,
                                data=json.dumps(sources).encode(), cwd=CHECKER.parent,
-                               timeout=12, limit=12288, allowed_exit=None)
+                               timeout=12, limit=12288, allowed_exit=None, clip=True)
 
     def _run_project_check(self, command):
         argv = _resolve_run_check(command)
@@ -452,6 +453,7 @@ class Workspace:
             timeout=60,
             limit=32768,
             allowed_exit=None,
+            clip=True,
         )
 
     def apply(self, on_progress=lambda _: None):
@@ -476,11 +478,11 @@ class Workspace:
                     process = getattr(exc, "process_result", None)
                     if process is not None:
                         record.update(status="interrupted", exit_code=process.exit_code,
-                                      output=f"{exc}\n" + process.output.decode("utf-8", errors="replace"))
+                                      output=f"{exc}\n" + readable_output(process.output))
                     checks.append(record)
                     raise
                 checks.append({"name": CHECK_DESCRIPTION, "status": "passed" if result.exit_code == 0 else "failed",
-                               "exit_code": result.exit_code, "output": result.output.decode("utf-8", errors="replace")})
+                               "exit_code": result.exit_code, "output": readable_output(result.output)})
                 if result.exit_code:
                     status, detail = "check_failed", "The project check failed. Applied edits are listed below."
             for command in preview.run_checks:
@@ -494,11 +496,11 @@ class Workspace:
                     process = getattr(exc, "process_result", None)
                     if process is not None:
                         record.update(status="interrupted", exit_code=process.exit_code,
-                                      output=f"{exc}\n" + process.output.decode("utf-8", errors="replace"))
+                                      output=f"{exc}\n" + readable_output(process.output))
                     checks.append(record)
                     raise
                 checks.append({"name": label, "status": "passed" if result.exit_code == 0 else "failed",
-                               "exit_code": result.exit_code, "output": result.output.decode("utf-8", errors="replace")})
+                               "exit_code": result.exit_code, "output": readable_output(result.output)})
                 if result.exit_code:
                     status, detail = "check_failed", "The project check failed. Applied edits are listed below."
         except (ToolError, JarvisError, OSError, KeyboardInterrupt) as exc:

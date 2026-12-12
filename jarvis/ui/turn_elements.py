@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..runtime_events import PermissionRequestedEvent
+from ..taint import UNTRUSTED_NOTE
 
 PermissionStatus = Literal["pending", "approved", "denied", "canceled"]
 
@@ -155,6 +156,7 @@ class PermissionCard:
 
     @classmethod
     def from_event(cls, event: PermissionRequestedEvent) -> PermissionCard:
+        gate_notes = tuple(getattr(event, "gate_notes", ()) or ())
         file_changes = parse_file_changes_from_payload(event.payload, event.details)
         return cls(
             request_id=event.request_id,
@@ -166,6 +168,7 @@ class PermissionCard:
             file_changes=file_changes,
             risk_level=getattr(event, "risk_level", None),
             confidence=getattr(event, "risk_confidence", None),
-            gate_notes=tuple(getattr(event, "gate_notes", ()) or ()),
+            gate_notes=gate_notes,
+            diff_expanded=UNTRUSTED_NOTE in gate_notes,
             requires_confirmation=bool(getattr(event, "requires_confirmation", True)),
         )

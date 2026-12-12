@@ -225,6 +225,7 @@ class RetrievalTelemetry:
     vec_available: bool
     embedder_available: bool
     elapsed_ms: float = 0.0
+    code_hits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -255,6 +256,7 @@ def reciprocal_rank_fusion(
     fts_rows: Sequence[Mapping[str, Any]],
     vec_rows: Sequence[Mapping[str, Any]],
     *,
+    code_rows: Sequence[Mapping[str, Any]] = (),
     k: int = DEFAULT_RRF_K,
     limit: int = 3,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -264,13 +266,17 @@ def reciprocal_rank_fusion(
 
     Deduplicates overlapping passages while preserving exact provenance metadata
     (path, heading, first_line, last_line, location, sha256) and tagging each row
-    with `retrieval_source` ("fts", "vec", or "hybrid") and `rrf_score`.
+    with `retrieval_source` ("fts", "vec", "code", or "hybrid") and `rrf_score`.
+
+    code_rows are literal matches in source code, which has no vectors. They take the vector ranking's place for
+    code, so a code passage and a prose passage can each collect two votes.
     """
     rrf_k = max(1, int(k))
     scores: dict[int, float] = {}
     rows_by_id: dict[int, dict[str, Any]] = {}
     in_fts: set[int] = set()
     in_vec: set[int] = set()
+    in_code = {int(row["id"]) for row in code_rows}
 
     for rank, row in enumerate(fts_rows, start=1):
         doc_id = int(row["id"])
@@ -284,11 +290,16 @@ def reciprocal_rank_fusion(
         rows_by_id.setdefault(doc_id, dict(row))
         scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (rrf_k + rank))
 
+    for rank, row in enumerate(code_rows, start=1):
+        doc_id = int(row["id"])
+        rows_by_id.setdefault(doc_id, dict(row))
+        scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (rrf_k + rank))
+
     ranked_ids = sorted(
         scores.keys(),
         key=lambda doc_id: (
             -scores[doc_id],
-            0 if (doc_id in in_fts and doc_id in in_vec) else 1,
+            0 if doc_id in in_fts and (doc_id in in_vec or doc_id in in_code) else 1,
             str(rows_by_id[doc_id].get("path", "")),
             int(rows_by_id[doc_id].get("first_line", 0)),
             doc_id,
@@ -309,6 +320,8 @@ def reciprocal_rank_fusion(
             source = "hybrid"
         elif doc_id in in_vec:
             source = "vec"
+        elif doc_id in in_code:
+            source = "code"
         else:
             source = "fts"
         candidate["retrieval_source"] = source

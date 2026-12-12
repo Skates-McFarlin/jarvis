@@ -312,6 +312,8 @@ def make_runtime_failure_error(
 _TOOL_ERROR_META: dict[str, tuple[str, bool]] = {
     "permission_denied": ("permission", True),
     "explicit_required": ("permission", True),
+    "confirmation_required": ("permission", True),
+    "confirmation_denied": ("permission", True),
     "ambiguous": ("validation", True),
     "target_required": ("validation", True),
     "target_mismatch": ("validation", True),

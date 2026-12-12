@@ -16,6 +16,7 @@ from .config import JarvisError
 from .ledger import Ledger, domain_key, email_key
 from .lists import (compare, email_column, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
+from .taint import preview
 from .tool_io import utf8_bytes
 from .tool_schema import EmailDraftCreate, ToolError
 from .web_collect import COLUMNS as WEB_COLUMNS, Collector, email_type
@@ -24,6 +25,8 @@ from .web_route import public_queries
 MAIL_COLUMNS = ("email", "name", "domain", "emails", "last_email")
 EMAIL_COLUMNS = ("email", "organization", "subject", "body", "status")
 WRITTEN = "written"
+# Rows shown when a save needs approval.
+PREVIEW_ROWS = 20
 # Retrying may succeed for these, so the row is left for the next request rather than marked.
 RETRY_MESSAGES = ("did not finish", "invalid draft", "failed the", "evidence changed", "missing, repeated")
 
@@ -49,7 +52,12 @@ class ListSteps:
                 "list_write_emails": self.write_emails, "list_email_drafts": self.email_drafts}[name]
         return step(attempt, args, cancel)
 
-    def save(self, attempt, name, header, rows, *, overwrite=False):
+    def save(self, attempt, tool, name, header, rows, cancel, *, overwrite=False):
+        shown = "\n".join(" | ".join(str(row.get(field, "")) for field in header) for row in rows[:PREVIEW_ROWS])
+        self.flow.confirm_write(
+            attempt, tool, f"Save {plural(len(rows), 'row')} to {name}",
+            " | ".join(header) + "\n" + preview(shown, 4000)
+            + (f"\n[{len(rows) - PREVIEW_ROWS} more rows not shown]" if len(rows) > PREVIEW_ROWS else ""), cancel)
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         return write_table(self.root, name, header, rows, overwrite=overwrite)
@@ -75,10 +83,11 @@ class ListSteps:
         if web.provider is None:
             raise ToolError("web_unavailable", "Web search is turned off, so Jarvis cannot find organisations.")
         rows, counts = Collector(web).collect(query, args.limit, cancel)
+        attempt.taint.mark("web")
         check_turn(cancel)
         if not rows:
             raise ToolError("no_results", f"The web search for '{query}' found no organisation websites.")
-        saved = self.save(attempt, args.save_as or slug(query) + ".csv", WEB_COLUMNS, rows)
+        saved = self.save(attempt, "list_gather", args.save_as or slug(query) + ".csv", WEB_COLUMNS, rows, cancel)
         message = (f"Saved {plural(counts['sites'], 'organisation')} from the web search for '{query}' to {saved} "
                    f"({plural(len(rows), 'row')}). {counts['with_address']} have a public email address on their "
                    f"own site")
@@ -96,6 +105,7 @@ class ListSteps:
             raise ToolError("mail_unavailable", "Fastmail is not connected, so Jarvis cannot list people from mail.")
         people, scanned, more = fastmail.people(args.query, args.people, args.max_emails,
                                                 should_stop=lambda: check_turn(cancel))
+        attempt.taint.mark("email")
         check_turn(cancel)
         rows = [{"email": address, "name": info.get("name", ""), "domain": site_domain(address),
                  "emails": str(info.get("count", 0)), "last_email": (info.get("last") or "")[:10]}
@@ -103,7 +113,7 @@ class ListSteps:
         if not rows:
             raise ToolError("no_results", f"No {args.people} were found in {plural(scanned, 'email')} that matched.")
         name = args.save_as or f"mail-{args.people}-{slug(args.query) if args.query else 'all'}.csv"
-        saved = self.save(attempt, name, MAIL_COLUMNS, rows)
+        saved = self.save(attempt, "list_gather", name, MAIL_COLUMNS, rows, cancel)
         where = "sent mail" if args.people == "recipients" else "mail"
         message = (f"Saved {plural(len(rows), 'person', 'people')} from {plural(scanned, 'email')} of {where}"
                    + (f" matching '{args.query}'" if args.query else "") + f" to {saved}. "
@@ -115,13 +125,14 @@ class ListSteps:
         if args.save_as is not None:
             list_name(args.save_as)
         left, right = read_table(self.root, args.file), read_table(self.root, args.other)
+        attempt.taint.mark("list")
         if left.name.casefold() == right.name.casefold():
             raise ToolError("invalid_arguments", "Compare two different lists.")
         header, rows, counts = compare(left, right, args.match_on, args.keep)
         check_turn(cancel)
         label = {"matches": "in", "non_matches": "not-in", "all": "vs"}[args.keep]
         name = args.save_as or f"{stem(left.name)[:50]}-{label}-{stem(right.name)[:50]}.csv"
-        saved = self.save(attempt, name, header, rows)
+        saved = self.save(attempt, "list_compare", name, header, rows, cancel)
         kept = {"matches": f"Kept the {plural(len(rows), 'row')} that are in {right.name}",
                 "non_matches": f"Kept the {plural(len(rows), 'row')} that are not in {right.name}",
                 "all": f"Kept all {plural(len(rows), 'row')} with a matched column"}[args.keep]
@@ -136,6 +147,7 @@ class ListSteps:
     def write_emails(self, attempt, args, cancel):
         from .outreach import Outreach
         table = read_table(self.root, args.file)
+        attempt.taint.mark("list")
         if {"subject", "body"} <= {field.casefold() for field in table.header}:
             raise ToolError("invalid_arguments", f"{table.name} already holds emails. Name the list to write them for.")
         column = email_column(table)
@@ -158,12 +170,20 @@ class ListSteps:
             address = valid_email(row.get(column, ""))
             if address and address not in finished and address not in {item[0] for item in pending}:
                 pending.append((address, row))
+        batch = pending[:args.limit]
+        if batch:
+            # Ask before the model writes anything: the loop below also records each contact in the ledger.
+            self.flow.confirm_write(
+                attempt, "list_write_emails",
+                f"Write {plural(len(batch), 'email')} for {table.name} and save them to {output}",
+                "Contacts:\n" + "\n".join(" | ".join(part for part in (address, row.get(names, "") if names else "")
+                                                     if part) for address, row in batch), cancel)
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
         written = skipped = failed = 0
         new_rows, stop = [], None
-        for address, row in pending[:args.limit]:
+        for address, row in batch:
             try:
                 check_turn(cancel)
             except ToolError as exc:
@@ -194,7 +214,8 @@ class ListSteps:
             written += 1
         saved = None
         if new_rows:
-            saved = self.save(attempt, output, EMAIL_COLUMNS, done + new_rows, overwrite=True)
+            saved = self.save(attempt, "list_write_emails", output, EMAIL_COLUMNS, done + new_rows, cancel,
+                              overwrite=True)
         if stop is not None:
             raise ToolError(stop.code, f"{stop} {plural(written, 'email')} written before stopping"
                             + (f", saved to {saved}." if saved else "."))
@@ -232,9 +253,11 @@ class ListSteps:
 
     # Step 4: Fastmail drafts
     def email_drafts(self, attempt, args, cancel):
+        from .tool_flow import provided_intent
         if self.flow.fastmail is None:
             raise ToolError("mail_unavailable", "Fastmail is not connected, so Jarvis cannot save drafts there.")
         table = read_table(self.root, args.file)
+        attempt.taint.mark("list")
         fields = {field.casefold(): field for field in table.header}
         if not {"email", "subject", "body"} <= set(fields):
             raise ToolError("missing_column", f"{table.name} needs email, subject and body columns, as made by "
@@ -244,22 +267,38 @@ class ListSteps:
                 if valid_email(row[fields["email"]]) and row[fields["subject"]].strip() and row[fields["body"]].strip()
                 and (status is None or row[status] in {"", WRITTEN})]
         created = replayed = invalid = 0
+        drafts = []
         for row in rows:
-            if created >= args.limit:
-                break
-            check_turn(cancel)
             subject = row[fields["subject"]].removeprefix("'")
             body = row[fields["body"]].removeprefix("'")
             try:
                 draft = EmailDraftCreate.model_validate({"to": [valid_email(row[fields["email"]])], "subject": subject,
                                                          "body": body, "format": "text"})
             except ValidationError:
-                invalid += 1
+                drafts.append(None)
                 continue
             intent = hashlib.sha256(json.dumps(["list_email_drafts", table.name.casefold(), draft.to, subject, body])
                                     .encode("utf-8")).hexdigest()
+            drafts.append((draft, intent))
+        # One approval covers the batch, so list exactly the drafts this run will create.
+        fresh = [draft for draft, intent in filter(None, drafts)
+                 if not self.flow.recorded_write(attempt.task["id"], provided_intent(intent))][:args.limit]
+        if fresh:
+            self.flow.confirm_write(
+                attempt, "list_email_drafts",
+                f"Save {plural(len(fresh), 'email')} from {table.name} to Fastmail Drafts",
+                "\n\n---\n\n".join(f"To: {', '.join(draft.to)}\nSubject: {draft.subject}\n\n{preview(draft.body, 1500)}"
+                                    for draft in fresh), cancel)
+        for item in drafts:
+            if created >= args.limit:
+                break
+            check_turn(cancel)
+            if item is None:
+                invalid += 1
+                continue
+            draft, intent = item
             try:
-                result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(body), None, intent,
+                result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None, intent,
                                             cancel=cancel)
             except ToolError as exc:
                 raise ToolError(exc.code, f"{exc} {plural(created, 'draft')} created before stopping.") from None

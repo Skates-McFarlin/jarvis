@@ -1,6 +1,7 @@
 """Project-isolated full-text indexes and local source reconciliation."""
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -58,6 +59,8 @@ DATA_EXTENSIONS = frozenset({".json", ".jsonc", ".csv", ".xml", ".yaml", ".yml"}
 TEXT_EXTENSIONS = DOC_TEXT_EXTENSIONS | CODE_EXTENSIONS
 SUPPORTED = set(TEXT_EXTENSIONS | {".pdf", ".docx"})
 HTML_EXTENSIONS = frozenset({".html", ".htm"})
+# Source code is found by its text and names, so it gets no vectors. HTML is indexed by its visible prose.
+LITERAL_EXTENSIONS = CODE_EXTENSIONS - HTML_EXTENSIONS
 EXCLUDED_FILES = frozenset({
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb",
     "uv.lock", "poetry.lock", "cargo.lock", "composer.lock", "gemfile.lock",
@@ -78,6 +81,7 @@ VENV_NAME = re.compile(r"venv(?:[-_.].*)?")
 HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
+NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 STOP_WORDS = set("a an and are as at be can did do does for from how i in is it me of on or our should "
                  "that the their them these to was we were what when where which who why will with you your".split())
 SCHEMA = """
@@ -172,6 +176,37 @@ def parser_version(suffix):
 
 def query_words(text):
     return list(dict.fromkeys(word for word in WORD.findall(text.lower()) if word not in STOP_WORDS))[:32]
+
+
+def is_code(path):
+    return os.path.splitext(path)[1].lower() in LITERAL_EXTENSIONS
+
+
+def code_words(query):
+    """The query's words, plus the words inside its identifiers, without plural endings."""
+    words = set(query_words(query)) | ({part.lower() for part in NAME_PART.findall(query)} - STOP_WORDS)
+    return {word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
+            for word in words if len(word) > 2}
+
+
+def words_in(words, text):
+    """The words that text holds whole, as a plural, or as one part of an identifier such as sellThrough."""
+    lowered, found = text.lower(), set()
+    for word in words:
+        start = lowered.find(word)
+        while start >= 0:
+            end = start + len(word)
+            end += lowered.startswith("s", end)
+            opens = start == 0 or not text[start - 1].isalpha() or text[start - 1].islower() and text[start:start + 1].isupper()
+            for stop in {end, start + len(word)}:
+                after = text[stop:stop + 1]
+                if opens and (not after.isalpha() or after.isupper() and text[stop - 1].islower()):
+                    found.add(word)
+                    break
+            if word in found:
+                break
+            start = lowered.find(word, start + 1)
+    return found
 
 
 def sections(body, title, markdown):
@@ -845,14 +880,16 @@ class Knowledge:
         return [{"path": path, "code": item[0], "detail": item[1]} for path, item in sorted(issues.items())]
 
     def _embed_missing(self, db, stop=None, *, on_progress=None) -> int:
-        """Embed every passage that has no vector yet, so an interrupted sync resumes where it stopped.
+        """Embed every prose passage that has no vector yet, so an interrupted sync resumes where it stopped.
+
+        Source code gets none, and vectors that an earlier version stored for it are removed here.
 
         Each batch commits separately, without holding the SQLite write lock while embedding.
         """
         if not self.vector_search_enabled:
             return 0
         wanted = {row[0] for row in db.execute(
-            "SELECT id FROM knowledge_sections WHERE project=?", (self.state.project,))}
+            "SELECT id,path FROM knowledge_sections WHERE project=?", (self.state.project,)) if not is_code(row[1])}
         present = {row[0] for row in db.execute(f"SELECT chunk_id FROM {self.vec_table}")}
         if orphans := present - wanted:
             db.execute("BEGIN IMMEDIATE")
@@ -1037,9 +1074,34 @@ class Knowledge:
                     ORDER BY knn.distance, s.path, s.first_line, s.part, s.id""",
                 (blob, int(limit), self.state.project, self._max_vec_distance),
             )
-            return [dict(row) for row in rows]
+            return [dict(row) for row in rows if not is_code(row["path"])]
         except Exception:
             return []
+
+    def _code_search(self, db, query, limit):
+        """Search the indexed source lines for the query's words, including words inside longer identifiers.
+
+        Passages keep their line numbers, so each hit is a short line range. Rare words count for
+        more, as do words in the name of the function or class around a passage.
+        """
+        words = code_words(query)
+        if not words:
+            return []
+        db.create_function("is_code", 1, is_code, deterministic=True)
+        found, counts = [], dict.fromkeys(words, 0)
+        for row in db.execute(f"{SECTION} WHERE s.project=? AND is_code(s.path)", (self.state.project,)):
+            if present := words_in(words, row["body"]):
+                found.append((present, row))
+                for word in present:
+                    counts[word] += 1
+        weights = {word: math.log(1 + len(found) / count) for word, count in counts.items() if count}
+
+        def score(present, row):
+            named = words_in(words, row["heading"])
+            return sum(weights[word] for word in present) + sum(weights.get(word, 0) for word in named)
+
+        ranked = sorted(found, key=lambda hit: (-score(*hit), hit[1]["path"], hit[1]["first_line"], hit[1]["part"]))
+        return [dict(row) for _, row in ranked[:limit]]
 
     def _has_vectors(self, db) -> bool:
         if not self._vec_enabled:
@@ -1050,77 +1112,48 @@ class Knowledge:
             return False
 
     def search(self, db, query, limit=3):
+        """Fuse full-text matches with vector matches for prose and literal line matches for source code."""
         started = time.perf_counter()
         embedder_ok = bool(self._embedder is not None and self._embedder.is_available())
-        use_hybrid = bool(
-            query
-            and query.strip()
-            and self._vec_enabled
-            and embedder_ok
-            and self._has_vectors(db)
-        )
-        if use_hybrid:
-            candidate_k = max(DEFAULT_HYBRID_CANDIDATES, int(limit))
-            # Run CPU query embedding concurrently with FTS5 BM25 retrieval.
+        use_vectors = bool(query and query.strip() and self._vec_enabled and embedder_ok and self._has_vectors(db))
+        candidates = max(DEFAULT_HYBRID_CANDIDATES, int(limit))
+        if use_vectors:
+            # Run CPU query embedding concurrently with the text searches.
             with ThreadPoolExecutor(max_workers=1) as pool:
                 vec_future = pool.submit(self._embedder.embed_query, query)
-                fts_rows = self._fts_search(db, query, candidate_k)
+                fts_rows = self._fts_search(db, query, candidates)
+                code_rows = self._code_search(db, query, candidates)
                 query_vec = vec_future.result()
-            vec_rows = self._vec_search(db, query_vec, candidate_k) if query_vec else []
-            if vec_rows or fts_rows:
-                fused, fused_total = reciprocal_rank_fusion(
-                    fts_rows,
-                    vec_rows,
-                    k=DEFAULT_RRF_K,
-                    limit=limit,
-                )
-                sources = tuple(row["retrieval_source"] for row in fused)
-                if any(s == "hybrid" for s in sources) or (fts_rows and vec_rows):
-                    mode = "hybrid"
-                elif vec_rows:
-                    mode = "vec"
-                else:
-                    mode = "fts"
-                self.last_search_telemetry = RetrievalTelemetry(
-                    mode=mode,
-                    fts_hits=len(fts_rows),
-                    vec_hits=len(vec_rows),
-                    fused_hits=fused_total,
-                    returned_hits=len(fused),
-                    sources=sources,
-                    vec_available=self._vec_enabled,
-                    embedder_available=embedder_ok,
-                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                )
-                return fused
-            self.last_search_telemetry = RetrievalTelemetry(
-                mode="hybrid",
-                fts_hits=0,
-                vec_hits=0,
-                fused_hits=0,
-                returned_hits=0,
-                sources=(),
-                vec_available=self._vec_enabled,
-                embedder_available=embedder_ok,
-                elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-            )
-            return []
+            vec_rows = self._vec_search(db, query_vec, candidates) if query_vec else []
+        else:
+            code_rows = self._code_search(db, query, candidates)
+            fts_rows = self._fts_search(db, query, candidates if code_rows else limit)
+            vec_rows = []
 
-        fts_rows = self._fts_search(db, query, limit)
-        for row in fts_rows:
-            row["retrieval_source"] = "fts"
+        if use_vectors or code_rows:
+            hits, total = reciprocal_rank_fusion(
+                fts_rows, vec_rows, code_rows=code_rows, k=DEFAULT_RRF_K, limit=limit)
+        else:
+            hits, total = [row | {"retrieval_source": "fts"} for row in fts_rows], len(fts_rows)
+        if not use_vectors or (fts_rows or code_rows) and not vec_rows:
+            mode = "fts"
+        elif vec_rows and not fts_rows and not code_rows:
+            mode = "vec"
+        else:
+            mode = "hybrid"
         self.last_search_telemetry = RetrievalTelemetry(
-            mode="fts",
+            mode=mode,
             fts_hits=len(fts_rows),
-            vec_hits=0,
-            fused_hits=len(fts_rows),
-            returned_hits=len(fts_rows),
-            sources=tuple("fts" for _ in fts_rows),
+            vec_hits=len(vec_rows),
+            fused_hits=total,
+            returned_hits=len(hits),
+            sources=tuple(row["retrieval_source"] for row in hits),
             vec_available=self._vec_enabled,
             embedder_available=embedder_ok,
             elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+            code_hits=len(code_rows),
         )
-        return fts_rows
+        return hits
 
     def has_documents(self, db):
         row = db.execute(

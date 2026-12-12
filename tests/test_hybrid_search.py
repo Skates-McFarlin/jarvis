@@ -169,6 +169,29 @@ class HybridSearchTests(unittest.TestCase):
             assert knowledge.last_search_telemetry is not None
             self.assertEqual(knowledge.last_search_telemetry.mode, "hybrid")
 
+    def test_source_code_is_found_by_its_lines_and_gets_no_vectors(self) -> None:
+        embedder = SemanticConceptEmbedder()
+        knowledge = Knowledge(self.state, embedder=embedder)
+        (self.docs / "fees.md").write_text("# Terms\nThe subscription tariff is billed annually.\n", encoding="utf-8")
+        (self.docs / "metrics.ts").write_text(
+            "export const unrelated = 1;\n\nexport function calculateSellThrough(sold: number) {\n  return sold;\n}\n",
+            encoding="utf-8")
+        knowledge.sync(self.docs, select=True)
+        self.assertEqual(sum(map(len, embedder.batch_calls)), 1)
+        with self.state.transaction() as db:
+            code_id = db.execute("SELECT id FROM knowledge_sections WHERE path='metrics.ts'").fetchone()[0]
+            hit = knowledge.search(db, "sell through", limit=3)[0]
+            self.assertEqual((hit["path"], hit["retrieval_source"]), ("metrics.ts", "code"))
+            self.assertIn("calculateSellThrough", hit["body"])
+            self.assertLessEqual(hit["first_line"], 3)
+            # A word inside a longer word is not a match.
+            self.assertEqual([row["path"] for row in knowledge.search(db, "rough", limit=3)], [])
+            # A vector stored for code by an earlier version goes at the next sync.
+            db.execute(f"INSERT INTO {knowledge.vec_table}(chunk_id,embedding) SELECT ?,embedding FROM {knowledge.vec_table}",
+                       (code_id,))
+        knowledge.sync(self.docs)
+        self.assertEqual(knowledge.status()["hybrid_search"]["vector_count"], 1)
+
     def test_rrf_formula_deduplication_and_provenance(self) -> None:
         row_1 = {"id": 1, "path": "spec.pdf", "heading": "Pricing", "first_line": 1, "last_line": 1,
                  "part": 0, "body": "Pricing details", "sha256": "aaa", "location": "Page 3"}

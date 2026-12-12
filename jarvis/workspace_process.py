@@ -1,5 +1,6 @@
 """Bounded subprocesses for Jarvis-owned code and read-only Git plumbing."""
 
+import re
 import subprocess
 import threading
 import time
@@ -9,6 +10,25 @@ from .cancellation import check_turn
 from .tool_schema import ToolError
 
 
+ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def readable_output(data):
+    """Decode check output without color codes, overwritten progress lines or long runs of one repeated line."""
+    text = ESCAPES.sub("", data.decode("utf-8", errors="replace")).replace("\r\n", "\n")
+    lines, repeats = [], 0
+    for line in [row.rstrip("\r").rpartition("\r")[2] for row in text.split("\n")] + [None]:
+        if lines and line == lines[-1] and line.strip():
+            repeats += 1
+            continue
+        if repeats:
+            lines.append(lines[-1] if repeats == 1 else f"[previous line repeated {repeats} more times]")
+            repeats = 0
+        if line is not None:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     exit_code: int
@@ -16,16 +36,30 @@ class ProcessResult:
 
 
 def capture_process(argv, cancel=None, *, data=b"", timeout=8, limit=65536, cwd=None, env=None,
-                    allowed_exit=(0,)):
+                    allowed_exit=(0,), clip=False):
+    """Run a process and return its output, which limit bounds in bytes.
+
+    Output past the limit stops the process, or with clip its middle is dropped as it arrives: the first quarter
+    and the most recent output are kept. Use clip only for text that people and the model read.
+    """
     check_turn(cancel)
     with subprocess.Popen(argv, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
-        output = bytearray()
+        output, tail, dropped = bytearray(), bytearray(), 0
         overflow = threading.Event()
 
         def collect():
+            nonlocal dropped
             while chunk := child.stdout.read1(4096):
+                if clip:
+                    room = max(0, limit // 4 - len(output))
+                    output.extend(chunk[:room])
+                    tail.extend(chunk[room:])
+                    if (excess := len(tail) - (limit - limit // 4)) > 0:
+                        del tail[:excess]
+                        dropped += excess
+                    continue
                 if len(output) + len(chunk) > limit:
                     overflow.set()
                     return
@@ -67,7 +101,9 @@ def capture_process(argv, cancel=None, *, data=b"", timeout=8, limit=65536, cwd=
             reader.join()
             if writer:
                 writer.join()
-        result = ProcessResult(child.returncode, bytes(output))
+        if dropped:
+            output += f"\n[{dropped} bytes of output dropped]\n".encode()
+        result = ProcessResult(child.returncode, bytes(output + tail))
         if interrupted is not None:
             if isinstance(interrupted, KeyboardInterrupt):
                 interrupted = ToolError("canceled", "Turn canceled.")

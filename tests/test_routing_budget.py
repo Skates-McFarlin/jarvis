@@ -23,6 +23,7 @@ from jarvis.context_budget import (
     _hard_trim_to_tokens,
     estimate_tokens,
     fit_attachments,
+    HISTORY_SUMMARY_TOKENS,
     fit_history,
     fit_knowledge_evidence,
     fit_ocr_lines,
@@ -384,6 +385,22 @@ class DeterministicContextBudgetTests(unittest.TestCase):
         self.assertEqual([row["user_text"] for row in kept], [row["user_text"] for row in history[4:]])
         # Rounding up would drop every turn, so the turns that fit are kept.
         self.assertEqual(len(fit_history(history[:6], max_tokens=pair_tokens * 3, block=6)[0]), 3)
+
+    def test_history_summary_has_a_fixed_size_and_reserved_room(self) -> None:
+        rules = " ".join(f"You must never skip check number {n} of the release list." for n in range(40))
+        history = [{"user_text": rules, "final_text": "Understood."}]
+        history += [{"user_text": f"question {n} " + "word " * 20, "final_text": "answer " * 20} for n in range(9)]
+        notes = []
+        # The turns kept and the room left over differ, while the dropped constraints stay the same.
+        for count, budget in ((5, 400), (6, 400), (7, 500)):
+            kept, note, truncated, _ = fit_history(history[:count], max_tokens=budget)
+            self.assertTrue(truncated and kept and note)
+            self.assertLessEqual(estimate_tokens(note), HISTORY_SUMMARY_TOKENS)
+            used = sum(estimate_tokens(row["user_text"]) + estimate_tokens(row["final_text"])
+                       + 2 * MESSAGE_FRAMING_TOKENS for row in kept)
+            self.assertLessEqual(used + estimate_tokens(note), budget)
+            notes.append(note)
+        self.assertEqual(len(set(notes)), 1)
 
     def test_overflow_knowledge_tool_attachment_and_ocr_preserve_citations(self) -> None:
         evidence = {

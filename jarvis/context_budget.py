@@ -19,6 +19,8 @@ MESSAGE_FRAMING_TOKENS = 6
 REPLY_PRIMING_TOKENS = 12
 VISION_IMAGE_TOKENS = 512
 DEFAULT_EXTENDED_KNOWLEDGE_CAP_RATIO = 0.30
+# Size of the note that carries constraints and preferences from turns dropped from the prompt.
+HISTORY_SUMMARY_TOKENS = 192
 
 # Token estimate, fitted to llama-tokenize counts from MiniCPM5 and Ornith 1.0 (which uses the Qwen 3.5 tokenizer)
 # on prose, code, prompts, JSON, CSV, logs, URLs, hashes, base64, emoji and non-English text. It takes the larger of:
@@ -640,6 +642,35 @@ def block_start(count: int, first_kept: int, block: int) -> int:
     return aligned if aligned < count else first_kept
 
 
+def _pair_tokens(row: Mapping[str, Any]) -> int:
+    return (MESSAGE_FRAMING_TOKENS * 2 + estimate_tokens(str(row.get("user_text", "")))
+            + estimate_tokens(str(row.get("final_text", ""))))
+
+
+def _first_kept(sizes: Sequence[int], max_tokens: int, block: int) -> int:
+    """Index of the oldest turn to keep when the newest turns must fit max_tokens."""
+    start, used = len(sizes), 0
+    while start and used + sizes[start - 1] <= max_tokens:
+        start -= 1
+        used += sizes[start]
+    return block_start(len(sizes), start, block)
+
+
+def _carried_lines(dropped: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str]]:
+    """Constraint and preference lines from dropped turns, with the signals they raise."""
+    lines: list[str] = []
+    signals: list[str] = []
+    for item in dropped:
+        for text in (str(item.get("user_text", "")), str(item.get("final_text", ""))):
+            for seg in _split_segments(text):
+                found = [name for name, pattern in (("unresolved_constraints", _CONSTRAINT_RE),
+                                                    ("user_preferences", _PREFERENCE_RE)) if pattern.search(seg)]
+                signals.extend(found)
+                if found and seg not in lines:
+                    lines.append(seg)
+    return lines, signals
+
+
 def fit_history(
     history: Sequence[Mapping[str, Any]],
     max_tokens: int,
@@ -648,67 +679,35 @@ def fit_history(
     """Keep the most recent history turns within max_tokens; deterministically summarize dropped constraints/prefs.
 
     When turns must be dropped, the first kept turn is at a multiple of block, so the kept history changes only
-    every block turns."""
+    every block turns. The summary is built from the dropped turns' own text at a fixed size with room reserved
+    for it, so it also stays the same until another block is dropped."""
     if not history or max_tokens <= 0:
         return [], None, bool(history), ()
 
-    kept_reversed: list[dict[str, Any]] = []
-    dropped_reversed: list[dict[str, Any]] = []
-    used = 0
-    for item in reversed(history):
-        row = dict(item)
-        user_text = str(row.get("user_text", ""))
-        final_text = str(row.get("final_text", ""))
-        pair_tokens = (
-            MESSAGE_FRAMING_TOKENS * 2
-            + estimate_tokens(user_text)
-            + estimate_tokens(final_text)
-        )
-        if not dropped_reversed and used + pair_tokens <= max_tokens:
-            kept_reversed.append(row)
-            used += pair_tokens
-        else:
-            dropped_reversed.append(row)
+    rows = [dict(item) for item in history]
+    sizes = [_pair_tokens(row) for row in rows]
+    start = _first_kept(sizes, max_tokens, block)
+    if not start:
+        return rows, None, False, ()
 
-    if not dropped_reversed:
-        return list(reversed(kept_reversed)), None, False, ()
-    start = block_start(len(history), len(dropped_reversed), block)
-    extra = start - len(dropped_reversed)
-    if extra:
-        moved = kept_reversed[len(kept_reversed) - extra:]
-        del kept_reversed[len(kept_reversed) - extra:]
-        dropped_reversed[:0] = moved
-        used = sum(
-            MESSAGE_FRAMING_TOKENS * 2 + estimate_tokens(str(row.get("user_text", ""))) +
-            estimate_tokens(str(row.get("final_text", "")))
-            for row in kept_reversed
-        )
-    kept = list(reversed(kept_reversed))
-
-    # Extract any unresolved constraints or user preferences from dropped turns.
-    signals: list[str] = []
-    carry_lines: list[str] = []
-    for item in reversed(dropped_reversed):
-        for text in (str(item.get("user_text", "")), str(item.get("final_text", ""))):
-            for seg in _split_segments(text):
-                has_constraint = bool(_CONSTRAINT_RE.search(seg))
-                has_pref = bool(_PREFERENCE_RE.search(seg))
-                if has_constraint:
-                    signals.append("unresolved_constraints")
-                if has_pref:
-                    signals.append("user_preferences")
-                if (has_constraint or has_pref) and seg not in carry_lines:
-                    carry_lines.append(seg)
+    cap = min(HISTORY_SUMMARY_TOKENS, max_tokens // 2)
+    carried, signals = _carried_lines(rows[:start])
+    if carried and sum(sizes[start:]) + cap > max_tokens:
+        reserved = _first_kept(sizes, max_tokens - cap, block)
+        # Recent turns matter more than the summary, so the last one that fits is never given up for it.
+        if reserved < len(rows):
+            start = reserved
+            carried, signals = _carried_lines(rows[:start])
 
     summary_note: str | None = None
-    remaining = max_tokens - used
-    if carry_lines and remaining >= 24:
+    room = min(cap, max_tokens - sum(sizes[start:]))
+    if carried and room >= 24:
         header = "Earlier conversation constraints & preferences (summarized):\n"
-        body, _ = extract_priority_lines("\n".join(f"- {line}" for line in carry_lines), max_tokens=remaining - estimate_tokens(header) - 2)
+        body, _ = extract_priority_lines("\n".join(f"- {line}" for line in carried), max_tokens=room - estimate_tokens(header) - 2)
         if body:
             summary_note = header + body
 
-    return kept, summary_note, True, tuple(dict.fromkeys(signals))
+    return rows[start:], summary_note, True, tuple(dict.fromkeys(signals))
 
 
 def fit_knowledge_evidence(

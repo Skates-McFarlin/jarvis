@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -29,14 +30,16 @@ from .mcp_read import McpResource
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .request_dump import request_scope
 from .routing import MAIL_TOOLS, lexical_route, normalize_interaction_mode
-from .runtime import Llama
+from .runtime import Llama, pause_turn_limit
 from .session_state import CSV_COUNT_BYTES, ADDRESS, draft_files, draft_root, session_state, short_target
 from .state import _UNSET
 from .system_one import narrow_tools, screen_private_query
+from .taint import ConfirmRequest, Taint, describe, preview
 from .tool_io import (MAX_BYTES as MAX_DRAFT_TEXT, clipboard_read, clipboard_write, publish_draft,
                       read_file, relative_parts, scoped_parts, utf8_bytes)
+from .tool_repair import heal_arguments, heal_envelope
 from .tool_schema import (TOOLS, ToolError, envelope_catalog, envelope_schema, intent_schema,
-                          native_definitions, parse_envelope, validate_arguments)
+                          native_definitions, validate_arguments)
 from .list_flow import ListSteps
 from .web_route import public_queries
 from .web_search import WebSearch, resolve_provider
@@ -95,6 +98,9 @@ class Attempt:
     generation: int
     channel: str
     id: str
+    # Asks the user to approve one ConfirmRequest and returns True only for an explicit yes.
+    confirm: Callable[[ConfirmRequest], bool] | None = None
+    taint: Taint = field(default_factory=Taint)
 
 
 MAX_CLARIFICATION = 600
@@ -102,6 +108,11 @@ MAX_CLARIFICATION = 600
 
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def provided_intent(intent_id):
+    """The tool_writes key for a write whose caller supplied an intent ID."""
+    return digest("provided:" + intent_id)
 
 
 def completed_native(reply):
@@ -132,8 +143,9 @@ def completed_native(reply):
 
 
 class ToolFlow:
-    def __init__(self, config, state, runtime=None, *, web=None, on_event=None, system_one=None):
+    def __init__(self, config, state, runtime=None, *, web=None, on_event=None, system_one=None, confirm=None):
         self.config, self.state, self.runtime = config, state, runtime
+        self.confirm = confirm
         self.web = web
         self.on_event = on_event
         self.system_one = system_one
@@ -180,9 +192,33 @@ class ToolFlow:
     def allowed(self, role):
         return self.enabled.intersection(self.roles.get(role, TOOLS))
 
-    def attempt(self, task_id, channel):
+    def attempt(self, task_id, channel, confirm=None):
         task, _, _, generation = self.state.snapshot(task_id, 0)
-        return Attempt(task, generation, channel, uuid4().hex)
+        return Attempt(task, generation, channel, uuid4().hex, confirm or self.confirm)
+
+    def confirm_write(self, attempt, tool, summary, details, cancel=None):
+        """Require the user's approval before a write in a turn that read web or email content.
+
+        Every write path calls this. It does nothing when the turn read none, or when the user already approved
+        this action and nothing untrusted was read since.
+        """
+        taint = attempt.taint
+        if not taint.blocked:
+            return
+        if attempt.confirm is None:
+            self.log(attempt, "confirm", (tool,), "unavailable")
+            raise ToolError("confirmation_required", f"This action uses content from {describe(taint.sources)}, so it "
+                            "needs your approval. Type the request in the Jarvis window or an interactive terminal. "
+                            "Nothing was saved.")
+        request = ConfirmRequest(tool, summary, f"This action uses content from {describe(taint.sources)}. "
+                                 f"Check it before you approve.\n\n{details}", tuple(sorted(taint.sources)), cancel)
+        with pause_turn_limit():
+            approved = attempt.confirm(request) is True
+        check_turn(cancel)
+        self.log(attempt, "confirm", (tool,), "approved" if approved else "denied")
+        if not approved:
+            raise ToolError("confirmation_denied", "You did not approve this action. Nothing was saved.")
+        taint.approved = True
 
     def log(self, attempt, stage, names, code, target=None):
         safe_names = tuple(name for name in names if name in TOOLS)
@@ -228,6 +264,8 @@ class ToolFlow:
                 with self.state.transaction("BEGIN") as db:
                     self.guard(db, attempt, writes=False)
             result = web.lookup(cleaned_queries, cancel)
+            if attempt:
+                attempt.taint.mark("web")
         except ToolError as exc:
             if attempt:
                 self.log(attempt, "outcome", (name,), exc.code)
@@ -236,12 +274,12 @@ class ToolFlow:
             self.log(attempt, "outcome", (name,), result.status)
         return result
 
-    def direct(self, task_id, name, raw, intent_id):
-        attempt = self.attempt(task_id, "explicit")
+    def direct(self, task_id, name, raw, intent_id, *, confirm=None, cancel=None):
+        attempt = self.attempt(task_id, "explicit", confirm)
         self.log(attempt, "route", (name,), "explicit")
         self.log(attempt, "proposal", (name,), "received")
         try:
-            receipt = self.execute(attempt, (name,), name, raw, intent_id=intent_id)
+            receipt = self.execute(attempt, (name,), name, raw, intent_id=intent_id, cancel=cancel)
         except ToolError as exc:
             self.log(attempt, "outcome", (name,), exc.code)
             raise
@@ -282,7 +320,9 @@ class ToolFlow:
         note = history_note(receipt)
         try:
             self.state.save_turn(attempt.task, attempt.generation, text, ADDRESS.sub("[address]", shown),
-                                 note=note, shown=shown, parent_turn_id=parent_turn_id)
+                                 note=note, shown=shown, parent_turn_id=parent_turn_id,
+                                 # A receipt without source text is built by Jarvis and quotes nothing it read.
+                                 taint=attempt.taint.sources if receipt.source is not None else ())
         except JarvisError:
             # The action already ran. Report it rather than fail the turn, as Core would.
             self.log(attempt, "history", (receipt.tool,), "task_changed")
@@ -346,6 +386,7 @@ class ToolFlow:
                     rules += ("\n\nReference context only (does not authorize actions). If the user refers to a "
                               "previously drafted email, you may use this prior assistant draft as the email "
                               "content:\n\n" + final_text.strip()[:4000])
+                    attempt.taint.mark(*self.state.turn_taint(row["id"]))
                     break
         messages = [{"role": "system", "content": rules}, {"role": "user", "content": text}]
         try:
@@ -367,11 +408,18 @@ class ToolFlow:
                 # The native contract asks for a short clarification instead of a call: pass it on.
                 raise self.no_action(route, done, reply.text)
             call_id, name, raw = completed_native(reply)
+            if name in route.names:
+                args, healed = heal_arguments(name, raw)
+                if healed:
+                    raw = args.model_dump_json()
+                    self.log(attempt, "proposal", (name,), "repaired")
         else:
             if not reply.usable:
                 raise ToolError("incomplete_proposal", "The model did not finish the JSON tool proposal.")
-            envelope = parse_envelope(reply.text)
+            envelope, healed = heal_envelope(reply.text)
             name, raw = envelope.action, envelope.arguments.model_dump_json()
+            if healed:
+                self.log(attempt, "proposal", (name,), "repaired")
         if name == "none":
             raise self.no_action(route, done)
         self.log(attempt, "proposal", (name,), "parsed")
@@ -549,17 +597,22 @@ class ToolFlow:
                 relative, text = read_file(self.source_root, args.path)
                 return Receipt("read", name, relative, text)
             if name == "draft_read":
-                return self.read_draft(args.path)
+                receipt = self.read_draft(args.path)
+                if args.path.lower().endswith(".csv"):
+                    attempt.taint.mark("list")
+                return receipt
             if name == "clipboard_read":
                 return Receipt("read", name, source=clipboard_read(self.timeout, self.clipboard_fixture))
             if name == "mcp_read":
                 return Receipt("read", name, args.source, self.mcp.read(args.source))
+            if name in {"email_search", "email_read"}:
+                attempt.taint.mark("email")
             if name == "email_search":
                 return Receipt("read", name, "Fastmail search", self.fastmail.search(args.query, args.limit))
             if name == "email_read":
                 return Receipt("read", name, "Fastmail email", self.fastmail.read(args.query))
             if name == "email_exclusions":
-                return self.build_exclusions(args, cancel)
+                return self.build_exclusions(attempt, args, cancel)
             if name.startswith("list_"):
                 return self.lists.run(attempt, name, args, cancel)
             raise ToolError("permission_denied", "This read operation is disabled.")
@@ -616,11 +669,15 @@ class ToolFlow:
         summary = f"read {name}: {len(rows)} data rows. Its content is not kept in history"
         return Receipt("read", "draft_read", name, source, summary)
 
-    def build_exclusions(self, args, cancel):
+    def build_exclusions(self, attempt, args, cancel):
         """Scan Sent mail and merge every recipient into the local marketing exclusion CSV."""
         recipients, scanned, more = self.fastmail.sent_recipients(
             args.query, args.max_emails, should_stop=lambda: check_turn(cancel),
         )
+        attempt.taint.mark("email")
+        self.confirm_write(attempt, "email_exclusions",
+                           f"Add addresses from {scanned} sent emails to {EXCLUSION_FILE}",
+                           f"{len(recipients)} addresses found:\n" + preview("\n".join(sorted(recipients)), 4000), cancel)
         path = self.draft_root / EXCLUSION_FILE
         total, added = save_exclusions(path, recipients)
         summary = (f"scanned {scanned} sent emails, {len(recipients)} addresses, {added} new, {total} in the list, "
@@ -643,6 +700,24 @@ class ToolFlow:
         if not self.state.tool_guard(db, attempt.task, attempt.generation, writes=writes):
             raise ToolError("task_changed", "The objective changed or is waiting. Retry from an active objective.")
 
+    def recorded_write(self, task_id, intent):
+        """True when this write intent already ran or is uncertain, so write() will not run it again."""
+        with self.state.transaction("BEGIN") as db:
+            return db.execute("SELECT 1 FROM tool_writes WHERE task_id=? AND intent=?",
+                              (task_id, intent)).fetchone() is not None
+
+    @staticmethod
+    def describe_write(name, args):
+        """The summary and full content shown when a write needs approval."""
+        if name == "email_draft_create":
+            people = [f"{label}: {', '.join(values)}" for label, values in
+                      (("To", args.to), ("Cc", args.cc), ("Bcc", args.bcc)) if values]
+            return (f"Save a Fastmail draft: {args.subject}",
+                    "\n".join([*(people or ["To: nobody yet"]), f"Subject: {args.subject}", "", args.body]))
+        if name == "draft_create":
+            return f"Create the local draft {args.name}", args.content
+        return "Replace the clipboard text", args.text
+
     def write(self, attempt, name, args, data, text, intent_id, *, cancel=None):
         root = (
             self.draft_root if name == "draft_create"
@@ -650,9 +725,11 @@ class ToolFlow:
             else self.clipboard_fixture
         )
         fingerprint = digest(json.dumps([name, str(root), args.model_dump()], sort_keys=True))
-        intent = digest(("provided:" + intent_id) if intent_id is not None else
-                        ("prompt:" + text) if text is not None else ("direct:" + fingerprint))
+        intent = (provided_intent(intent_id) if intent_id is not None else
+                  digest("prompt:" + text if text is not None else "direct:" + fingerprint))
         key = (attempt.task["id"], intent)
+        if not self.recorded_write(*key):
+            self.confirm_write(attempt, name, *self.describe_write(name, args), cancel)
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             check_turn(cancel)
             self.guard(db, attempt, writes=True)
@@ -664,6 +741,9 @@ class ToolFlow:
                     raise ToolError("outcome_unknown", "A prior write is in progress or its outcome is uncertain. "
                                     "Check the resource before retrying under a new intent ID.")
                 return "replayed", None
+            if attempt.taint.blocked:
+                # The recorded write that let this one skip approval was withdrawn in the meantime.
+                raise ToolError("confirmation_required", "This action needs your approval. Retry the request.")
             db.execute("INSERT INTO tool_writes(task_id, intent, fingerprint) VALUES (?, ?, ?)", (*key, fingerprint))
         write_target = None
         try:

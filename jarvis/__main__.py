@@ -171,6 +171,17 @@ def show_source_answer(chunk):
     show_text(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", chunk))
 
 
+def confirm_untrusted(request):
+    """Ask in the terminal before a turn that read web or email content writes anything."""
+    # Keep standard output for the receipt, and drop terminal controls that the content may contain.
+    text = f"\n{request.summary}\n\n{request.details}\n\nType approve to continue: "
+    print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text), end="", file=sys.stderr, flush=True)
+    try:
+        return input().strip().lower() == "approve"
+    except EOFError:
+        return False
+
+
 def task_command(args, state):
     match args.action:
         case "list":
@@ -291,7 +302,8 @@ def main(argv=None):
                     raise JarvisError("Tool mode, online controls and evidence options apply to text requests.")
                 raw = (args.arguments_file.read_text(encoding="utf-8-sig") if args.arguments_file
                        else args.arguments if args.arguments is not None else "{}")
-                receipt = ToolFlow(config, state).direct(args.id, args.tool, raw, args.intent_id)
+                receipt = ToolFlow(config, state).direct(args.id, args.tool, raw, args.intent_id,
+                                                         confirm=confirm_untrusted)
                 print(json.dumps(receipt.as_dict(), indent=2))
                 return 0
             if any(value is not None for value in (args.arguments, args.arguments_file, args.intent_id)):
@@ -304,7 +316,7 @@ def main(argv=None):
                 result = Turns(config, state, runtime).ask(
                     args.id, text, args.mode, show_source_answer, tool_mode=args.tool_mode,
                     evidence_query=args.evidence_query, online=args.online, public_queries=args.public_query,
-                    local_input=args.file is not None,
+                    local_input=args.file is not None, confirm=confirm_untrusted,
                 )
                 if isinstance(result, Receipt):
                     print(json.dumps(result.as_dict(), indent=2), end="")

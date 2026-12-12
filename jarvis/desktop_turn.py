@@ -57,7 +57,7 @@ def serialize_links(links):
 class DesktopTurn:
     def __init__(self, turns, task_id, prompt, *, online=None, evidence_query=None,
                  mode="fast", tool_mode=None, on_event=None, turn_id=None, run_id=None,
-                 emitter=None, parent_turn_id=_UNSET):
+                 emitter=None, parent_turn_id=_UNSET, confirm=None):
         self.cancel = Event()
         self.changed = Lock()
         self.phase = "Preparing"
@@ -73,6 +73,7 @@ class DesktopTurn:
         self.mode = mode
         self.tool_mode = tool_mode
         self.parent_turn_id = parent_turn_id
+        self.confirm = confirm
         if emitter is not None:
             self._emitter = emitter
             self.turn_id = emitter.turn_id
@@ -156,6 +157,8 @@ class DesktopTurn:
                 kwargs["tool_mode"] = self.tool_mode
             if self._emitter is not None:
                 kwargs["on_event"] = self._emitter
+            if self.confirm is not None:
+                kwargs["confirm"] = self.confirm
             if self.parent_turn_id is not _UNSET:
                 kwargs["parent_turn_id"] = self.parent_turn_id
             self.result = turns.ask(self.task_id, self.prompt, self.mode, **kwargs)

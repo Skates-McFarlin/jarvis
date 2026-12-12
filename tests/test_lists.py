@@ -221,7 +221,10 @@ class ListTurnTests(unittest.TestCase):
         config = Config.load(tmp / "jarvis.toml")
         state = State(config.state_dir / "state.db", config.project)
         task = state.create("admin", "Outreach")
-        return config, state, task, ToolFlow(config, state, runtime, web=web)
+        # Each list step reads web, mail or list content, so it needs an approval before it saves.
+        self.asked = []
+        return config, state, task, ToolFlow(config, state, runtime, web=web,
+                                             confirm=lambda request: self.asked.append(request) or True)
 
     def serve(self, mock_state):
         server, url = _start_mock_mcp(mock_state)
@@ -237,7 +240,9 @@ class ListTurnTests(unittest.TestCase):
         turns = Turns(config, state, stub)
         from unittest.mock import patch
         with patch("jarvis.tool_flow.WebSearch", return_value=web):
-            result = turns.ask(task, "Find all the donut shops in Leeds", "fast")
+            result = turns.ask(task, "Find all the donut shops in Leeds", "fast",
+                               confirm=lambda request: self.asked.append(request) or True)
+        self.assertEqual([(item.tool, item.sources) for item in self.asked], [("list_gather", ("web",))])
         self.assertIsInstance(result, Receipt)
         self.assertEqual(result.target, "donut-shops-in-leeds.csv")
         self.assertIn("Saved 3 organisations", result.display_text())
@@ -319,6 +324,11 @@ class ListTurnTests(unittest.TestCase):
 
         saved = flow.direct(task, "list_email_drafts", json.dumps({"file": "clinics-emails.csv"}), None)
         self.assertIn("Created 2 drafts", saved.display_text())
+        # One approval covers the batch and names every draft.
+        self.assertEqual([item.tool for item in self.asked],
+                         ["list_write_emails", "list_write_emails", "list_email_drafts"])
+        self.assertIn("info@alder.example", self.asked[-1].details)
+        self.assertIn("hello@birch.example", self.asked[-1].details)
         drafts = [c["body"]["params"]["arguments"] for c in mock.calls
                   if c["body"]["method"] == "tools/call" and c["body"]["params"]["name"] == "draft_email"]
         self.assertEqual(len(drafts), 2)
@@ -326,6 +336,7 @@ class ListTurnTests(unittest.TestCase):
         self.assertIn("info@alder.example", json.dumps(drafts))
         again = flow.direct(task, "list_email_drafts", json.dumps({"file": "clinics-emails.csv"}), None)
         self.assertIn("Created 0 drafts", again.display_text())
+        self.assertEqual(len(self.asked), 3)
         self.assertIn("2 emails were already saved as drafts", again.display_text())
         self.assertEqual(len([c for c in mock.calls if c["body"]["method"] == "tools/call"
                               and c["body"]["params"]["name"] == "draft_email"]), 2)
