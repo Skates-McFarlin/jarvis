@@ -63,6 +63,11 @@ def slug(text, limit=40):
     return SLUG.sub("-", ascii_text).strip("-")[:limit].strip("-") or "list"
 
 
+def emails_file(name):
+    """The file that holds the emails written for a list."""
+    return PureWindowsPath(name).stem[:100] + "-emails.csv"
+
+
 def list_name(value):
     """Check a drafts-folder CSV name and return its single relative part."""
     return relative_parts(value, draft=True, extensions=CSV_EXTENSIONS)[0]

@@ -2,6 +2,7 @@
 
 import base64
 import codecs
+import importlib.util
 import json
 import os
 import re
@@ -15,12 +16,13 @@ from itertools import dropwhile
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from . import artifacts
+from . import artifacts, stop_hooks
 from .cancellation import check_turn
 from .config import JarvisError
 from .core import message
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .run_store import LocalSteps
+from .stop_hooks import CodeChecks
 from .tool_io import pinned_directory, win_open
 from .tool_repair import heal_arguments, load
 from .tool_schema import TOOLS, ToolError
@@ -60,6 +62,7 @@ python_source_check:true,run_checks:[["pytest","-q"]],manual_checks:[]}.
 Inspect each changed or deleted line first. Use small exact replacements and preserve unrelated edits.
 Use creates only for brand-new files. Propose python_source_check for Python changes, and run_checks
 for safe test/lint commands to execute after approval. Other commands go in manual_checks.
+Jarvis also runs the project's own tests and linter after approval. The work is complete only when they pass.
 If previous_check_failure is present, inspect the failing code and propose a targeted fix.
 If user_updates is present, the user sent those directions while you worked. Follow them over the goal, newest first.
 If no grounded fix is possible, return empty edits/creates/deletes and explain. Never say checks have run."""
@@ -116,6 +119,73 @@ def _resolve_run_check(command):
     return [program, *args]
 
 
+def _required_argv(config, root, command):
+    """The program for a command that must pass, or None when it cannot run here."""
+    if command in stop_hooks.configured_checks(config, root):
+        # The user set this command, so it may also be a path, such as a virtual environment's Python.
+        name = command[0]
+        if "/" in name or "\\" in name:
+            program = os.path.join(root, name)
+            return [program, *command[1:]] if os.path.isfile(program) else None
+        program = sys.executable if name in {"python", "python3"} else _installed_program(name)
+        return [program, *command[1:]] if program else None
+    argv = _resolve_run_check(command)
+    if argv is not None and argv[:3] == [sys.executable, "-m", "pytest"] and importlib.util.find_spec("pytest") is None:
+        return None
+    return argv
+
+
+def run_required(config, root, command, cancel):
+    """Run one command that must pass. Raises ToolError when it cannot run or does not finish."""
+    argv = _required_argv(config, root, command)
+    if argv is None:
+        raise ToolError("check_unavailable", f"{command[0]} is not installed, so this check could not run.")
+    return capture_process(argv, cancel, cwd=root, timeout=config.hooks.get("timeout_seconds", 300), limit=32768,
+                           allowed_exit=None, clip=True)
+
+
+def source_check(folder, cancel):
+    sources = {}
+    total = 0
+    for name in folder.walk(".", cancel):
+        check_turn(cancel)
+        if name is None:
+            raise ToolError("scope_limit", "The folder exceeds the automatic source check scan limit.")
+        if not name.endswith(".py"):
+            continue
+        data = folder.read(name)
+        total += len(data)
+        if total > 512 * 1024 or len(sources) >= 100:
+            raise ToolError("scope_limit", "The automatic source check exceeds its snapshot limit.")
+        sources[name] = decode(data)
+    if not sources:
+        raise ToolError("no_sources", "No Python source files were found.")
+    python = getattr(sys, "_base_executable", sys.executable)
+    return capture_process([python, "-I", "-S", str(CHECKER)], cancel,
+                           data=json.dumps(sources).encode(), cwd=CHECKER.parent,
+                           timeout=12, limit=12288, allowed_exit=None, clip=True)
+
+
+def recheck_code(config, root, required, cancel=None):
+    """Run the checks a folder needs, without an edit. Returns whether all passed and what to tell the user."""
+    cancel = cancel if cancel is not None else threading.Event()
+    failed = [required.problem] if required.problem else []
+    work = ([(CHECK_DESCRIPTION, lambda: source_check(Folder(root), cancel))] if required.source_check else []) + [
+        (subprocess.list2cmdline(command), lambda command=command: run_required(config, root, command, cancel))
+        for command in required.commands]
+    for label, check in work:
+        try:
+            result = check()
+        except (ToolError, OSError) as exc:
+            if getattr(exc, "code", None) == "canceled":
+                raise
+            failed.append(f"{label}: {exc}")
+        else:
+            if result.exit_code:
+                failed.append(f"{label} failed (exit {result.exit_code}).")
+    return not failed, " ".join(failed) or "The required checks passed."
+
+
 @dataclass(frozen=True)
 class Preview:
     summary: str
@@ -125,6 +195,8 @@ class Preview:
     creates: tuple = ()
     deletes: tuple = ()
     run_checks: tuple = ()
+    # What Jarvis itself requires before the edit counts as complete.
+    required: CodeChecks = CodeChecks()
 
     @property
     def diff(self):
@@ -133,8 +205,11 @@ class Preview:
     @property
     def checks_text(self):
         checks = (
-            ([CHECK_DESCRIPTION] if self.source_check else [])
+            ([CHECK_DESCRIPTION + ("  [must pass]" if self.required.source_check else "")] if self.source_check else [])
+            + [subprocess.list2cmdline(command) + "  [runs on approval, must pass]"
+               for command in self.required.commands]
             + [subprocess.list2cmdline(command) + "  [runs on approval]" for command in self.run_checks]
+            + ([f"Not checkable: {self.required.problem}"] if self.required.problem else [])
             + [subprocess.list2cmdline(command) + "  [manual]" for command in self.manual]
         )
         return "Project checks\n" + ("\n".join(checks) if checks else "No checks proposed.")
@@ -182,7 +257,7 @@ class Preview:
                      for name in item.__dataclass_fields__] for item in items]
         return {"summary": self.summary, "edits": files(self.edits), "source_check": self.source_check,
                 "manual": self.manual, "creates": files(self.creates), "deletes": files(self.deletes),
-                "run_checks": self.run_checks}
+                "run_checks": self.run_checks, "required": self.required.pack()}
 
     @classmethod
     def unpack(cls, saved):
@@ -190,7 +265,8 @@ class Preview:
             return tuple(kind(path, *map(base64.b64decode, data)) for path, *data in rows)
         return cls(saved["summary"], files(Edit, saved["edits"]), saved["source_check"],
                    tuple(map(tuple, saved["manual"])), files(Create, saved["creates"]),
-                   files(Delete, saved["deletes"]), tuple(map(tuple, saved["run_checks"])))
+                   files(Delete, saved["deletes"]), tuple(map(tuple, saved["run_checks"])),
+                   CodeChecks.unpack(saved.get("required")))
 
 
 def interrupted_write(current, base, patched):
@@ -206,6 +282,8 @@ class Outcome:
     landed: list = field(default_factory=list)
     checks: list = field(default_factory=list)
     diff: str = ""
+    # False while files are changed but the required checks have not passed. The work is then not complete.
+    verified: bool = True
 
     def display(self, *, diff=True):
         checks = []
@@ -252,6 +330,9 @@ class Workspace:
         # The inspection step where the current step budget began. A message from the user starts a new one.
         self.budget_from = saved.get("budget_from", 0) if saved else 0
         self.preview = Preview.unpack(saved["preview"]) if saved and saved["preview"] else None
+        # Every check an applied proposal of this run needed, and whether the approved files are all written.
+        self.required = CodeChecks.unpack(saved.get("required") if saved else None)
+        self.applied = bool(saved and saved.get("applied"))
         if saved:
             self.task = saved["task"]
             self.folder.observed = {name: (digest, set(lines)) for name, (digest, lines) in saved["observed"].items()}
@@ -266,6 +347,7 @@ class Workspace:
             "failure": self._last_failure, "applying": self.applying, "budget_from": self.budget_from,
             "observed": {name: [digest, sorted(lines)] for name, (digest, lines) in self.folder.observed.items()},
             "preview": self.preview.pack() if self.preview is not None else None,
+            "required": self.required.pack(), "applied": self.applied,
         })
 
     def _budgets(self):
@@ -372,7 +454,7 @@ class Workspace:
         self.outcome = None
         self.history = []
         self.budget_from = 0
-        self.applying = False
+        self.applying = self.applied = False
         self.folder.observed.clear()
         self._record(f"Inspecting workspace for fix round {self.fix_round}.", status="active")
         self._save()
@@ -440,21 +522,46 @@ class Workspace:
         creates = self.folder.creates(args.creates, reserved=reserved)
         reserved.extend(item.path for item in creates)
         deletes = self.folder.deletes(args.deletes, reserved=reserved)
+        # Chosen from the files as they are now, so an edit cannot remove the checks that judge it.
+        required = self.required.merge(stop_hooks.code_checks(
+            self.config, self.folder.root, [item.path for item in (*edits, *creates, *deletes)],
+            [item.path for item in creates]))
         return Preview(
             args.summary,
             edits,
-            args.python_source_check,
+            args.python_source_check or required.source_check,
             tuple(manual),
             creates=creates,
             deletes=deletes,
-            run_checks=tuple(approved_runs),
+            run_checks=tuple(command for command in approved_runs if command not in required.commands),
+            required=required,
         )
 
     def reject(self):
         if self.preview is None or self.outcome is not None:
             raise ToolError("no_preview", "There is no pending proposal to reject.")
+        if self.fix_round and self.required:
+            # The earlier edits are still there and their checks still fail, so the work is not complete.
+            self.outcome = Outcome("unverified", "Fix declined. The earlier edits stay applied, and the task stays open "
+                                   "until the required checks pass.", verified=False)
+            self._record(self.outcome.detail, status="active")
+            self.preview = None
+            self._save()
+            return self.outcome
         self.outcome = Outcome("rejected", "Workspace proposal declined.")
         self._record(self.outcome.detail, status="canceled")
+        return self.outcome
+
+    def recheck(self):
+        """Between two fixes, look whether the user has fixed it by hand. Returns the outcome if the checks pass."""
+        if not self.fix_round or not self.required or self.preview is not None:
+            return None
+        passed, detail = recheck_code(self.config, self.folder.root, self.required, self.cancel)
+        self._gate(passed, f"{self.folder.root}: {detail}")
+        if not passed:
+            return None
+        self.outcome = Outcome("applied", detail)
+        self._record(detail, status="active")
         return self.outcome
 
     def _apply_edits(self, edits, landed, *, creates=(), deletes=(), resumed=False):
@@ -553,25 +660,11 @@ class Workspace:
         os.fsync(handle.fileno())
 
     def source_check(self):
-        sources = {}
-        total = 0
-        for name in self.folder.walk(".", self.cancel):
-            check_turn(self.cancel)
-            if name is None:
-                raise ToolError("scope_limit", "The folder exceeds the automatic source check scan limit.")
-            if not name.endswith(".py"):
-                continue
-            data = self.folder.read(name)
-            total += len(data)
-            if total > 512 * 1024 or len(sources) >= 100:
-                raise ToolError("scope_limit", "The automatic source check exceeds its snapshot limit.")
-            sources[name] = decode(data)
-        if not sources:
-            raise ToolError("no_sources", "No Python source files were found.")
-        python = getattr(sys, "_base_executable", sys.executable)
-        return capture_process([python, "-I", "-S", str(CHECKER)], self.cancel,
-                               data=json.dumps(sources).encode(), cwd=CHECKER.parent,
-                               timeout=12, limit=12288, allowed_exit=None, clip=True)
+        return source_check(self.folder, self.cancel)
+
+    def _gate(self, passed, detail):
+        """Keep whether this edit is verified. State.complete refuses the task until it is."""
+        self.state.save_stop_check(self.task, "code", str(self.folder.root), self.required.pack(), passed, detail)
 
     def _run_project_check(self, command):
         argv = _resolve_run_check(command)
@@ -595,16 +688,26 @@ class Workspace:
             raise ToolError("no_preview", "There is no pending workspace proposal to apply.")
         preview = self.preview.revised(changes)
         self._record("Workspace proposal approved.", status="active")
-        self.applying = True
+        self.applying, self.required = True, preview.required
         self._save()
         landed = []
+        if self.required:
+            self._gate(False, "The edit has not been checked yet.")
+        commands = (*preview.required.commands, *preview.run_checks)
+        unavailable = [preview.required.problem] if preview.required.problem else []
         checks = [{"name": subprocess.list2cmdline(command), "status": "manual",
                    "output": "Execution scope could not be enforced."} for command in preview.manual]
         status, detail = "applied", "Workspace review finished."
         try:
-            on_progress("Applying approved edits")
-            self._apply_edits(preview.edits, landed, creates=preview.creates, deletes=preview.deletes,
-                              resumed=resumed)
+            if self.applied:
+                # Only the checks are left. Files changed by hand since then are what they should look at.
+                landed.extend((*preview.edits, *preview.creates, *preview.deletes))
+            else:
+                on_progress("Applying approved edits")
+                self._apply_edits(preview.edits, landed, creates=preview.creates, deletes=preview.deletes,
+                                  resumed=resumed)
+                self.applied = True
+                self._save()
             check_turn(self.cancel)
             if preview.source_check:
                 on_progress("Running the Python source check")
@@ -622,14 +725,19 @@ class Workspace:
                                "exit_code": result.exit_code, "output": readable_output(result.output)})
                 if result.exit_code:
                     status, detail = "check_failed", "The project check failed. Applied edits are listed below."
-            for command in preview.run_checks:
+            for command in commands:
                 check_turn(self.cancel)
                 label = subprocess.list2cmdline(command)
                 on_progress(f"Running {label}")
                 try:
-                    result = self._run_project_check(command)
+                    result = (run_required(self.config, self.folder.root, command, self.cancel)
+                              if command in preview.required.commands else self._run_project_check(command))
                 except (ToolError, OSError) as exc:
                     record = {"name": label, "status": "not run", "output": str(exc)}
+                    if getattr(exc, "code", None) == "check_unavailable":
+                        checks.append(record)
+                        unavailable.append(str(exc))
+                        continue
                     process = getattr(exc, "process_result", None)
                     if process is not None:
                         record.update(status="interrupted", exit_code=process.exit_code,
@@ -647,10 +755,12 @@ class Workspace:
             detail = "Workspace stopped." if status == "canceled" else str(exc)
             if preview.source_check and not any(item["name"] == CHECK_DESCRIPTION for item in checks):
                 checks.append({"name": CHECK_DESCRIPTION, "status": "not run", "output": detail})
-            for command in preview.run_checks:
+            for command in commands:
                 label = subprocess.list2cmdline(command)
                 if not any(item["name"] == label for item in checks):
                     checks.append({"name": label, "status": "not run", "output": detail})
+        if status == "applied" and unavailable:
+            status, detail = "unverified", "The edits are applied, but not verified. " + " ".join(unavailable)
         if status == "check_failed":
             failed = [
                 {
@@ -668,8 +778,18 @@ class Workspace:
             }
         else:
             self._last_failure = None
+        verified = not self.required or status == "applied"
+        if self.required and not landed and not self.fix_round:
+            # Nothing was changed, so there is nothing to verify.
+            verified = True
+            self.state.drop_stop_check(self.task, "code", str(self.folder.root))
+        elif self.required:
+            self._gate(verified, f"{self.folder.root}: {detail}")
+        if not verified:
+            detail += " The task stays open until the required checks pass."
         self.outcome = Outcome(status, detail, [item.path for item in landed], checks,
-                               "".join(item.diff() for item in landed))
+                               "".join(item.diff() for item in landed), verified)
+        self._save()
         if self.state.status(self.task)["status"] == "active" and not (status == "canceled" and self.closing()):
             self._record(detail, self.outcome.landed, checks, status="canceled" if status == "canceled" else None)
         return self.outcome

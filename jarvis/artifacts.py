@@ -1,4 +1,4 @@
-"""Content waiting for approval, as objects the user can edit: code diffs, email drafts and CSV rows.
+"""Content waiting for approval, as objects the user can edit: code diffs, email drafts, CSV rows and plans.
 
 An artifact is JSON: {"kind", "name", "items", ...}. Every item holds text fields, and FIELDS names the ones the user
 may change. A "note" says what else happens on approval. The answer to an approval carries only the difference:
@@ -11,15 +11,17 @@ that stops after the answer applies the same changes when it resumes.
 Strict import boundary: this module must never import PySide6 or any GUI toolkit.
 """
 
+import json
 import re
 
 from pydantic import ValidationError
 
-from .tool_schema import EmailDraftCreate, ToolError
+from .tool_schema import EmailDraftCreate, ToolError, validate_arguments
 
-FIELDS = {"diff": ("after",), "emails": ("to", "cc", "bcc", "subject", "body")}
+FIELDS = {"diff": ("after",), "emails": ("to", "cc", "bcc", "subject", "body"), "plan": ("arguments",)}
 MAX_CELL = 12288
-NAMES = {"diff": ("file", "files"), "emails": ("email", "emails"), "table": ("row", "rows")}
+NAMES = {"diff": ("file", "files"), "emails": ("email", "emails"), "table": ("row", "rows"),
+         "plan": ("step", "steps")}
 
 
 def emails(drafts):
@@ -33,6 +35,13 @@ def table(name, columns, rows, *, editable=True):
     """CSV rows. With editable=False the user can only leave rows out."""
     return {"kind": "table", "name": name, "columns": list(columns), "editable": editable,
             "items": [{column: str(row.get(column, "") or "") for column in columns} for row in rows]}
+
+
+def plan(summary, steps):
+    """The steps Jarvis wants to run, each with the exact arguments its tool gets."""
+    return {"kind": "plan", "name": "Plan", "note": summary + "\n\nJarvis only reads until you approve this plan.",
+            "items": [{"purpose": step["purpose"], "tool": step["tool"],
+                       "arguments": json.dumps(step["arguments"], ensure_ascii=False, indent=2)} for step in steps]}
 
 
 def editable_fields(artifact):
@@ -85,6 +94,11 @@ def revise(artifact, changes):
                 raise ToolError("invalid_changes", f"{item['path']} is being deleted, so it has no text to change.")
             if len(fields["after"].encode("utf-8")) > 128 * 1024:
                 raise ToolError("invalid_changes", f"{item['path']} is larger than 128 KiB.")
+        elif artifact["kind"] == "plan":
+            try:
+                validate_arguments(item["tool"], fields["arguments"])
+            except ToolError as exc:
+                raise ToolError("invalid_changes", f"Step {index + 1}: {exc}") from None
         elif any(len(value) > MAX_CELL for value in fields.values()):
             raise ToolError("invalid_changes", f"Row {index + 1} has a value that is too long.")
     return kept

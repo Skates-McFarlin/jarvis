@@ -16,6 +16,8 @@ Item {
 
     Rectangle {
         id: container
+        // Beside an open panel there is no room for every control, so the mode selector shows one mode at a time.
+        readonly property bool narrow: width < 420
         width: Math.min(Theme.streamMaxWidth, parent.width - 28)
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
@@ -168,7 +170,7 @@ Item {
             // Unified bottom control bar inside the floating dock
             RowLayout {
                 Layout.fillWidth: true
-                spacing: container.width < 420 ? 3 : 6
+                spacing: container.narrow ? 3 : 6
 
                 // Left media / capture actions
                 IconButton {
@@ -239,10 +241,12 @@ Item {
                             delegate: AbstractButton {
                                 id: mBtn
                                 readonly property bool selected: ComposerVM.mode === modelData.id
+                                visible: selected || !container.narrow
                                 implicitHeight: 20
                                 implicitWidth: mLabel.implicitWidth + 14
                                 hoverEnabled: true
-                                onClicked: ComposerVM.setMode(modelData.id)
+                                onClicked: ComposerVM.setMode(!container.narrow ? modelData.id
+                                    : ({ auto: "quick", quick: "deep", deep: "auto" })[modelData.id])
 
                                 background: Rectangle {
                                     radius: Theme.radiusPill
@@ -267,8 +271,22 @@ Item {
                     }
                 }
 
+                // Plan mode: only read until a plan is approved
+                PillBadge {
+                    objectName: "planModePill"
+                    text: "Plan"
+                    iconName: ComposerVM.planMode ? "check" : ""
+                    tone: ComposerVM.planMode ? "accent" : "neutral"
+                    clickable: true
+                    tooltipText: ComposerVM.planMode
+                                 ? "Plan mode is on: Jarvis only reads until you approve a plan. Click to turn it off."
+                                 : "Turn on plan mode: Jarvis only reads until you approve a plan"
+                    onClicked: ComposerVM.setPlanMode(!ComposerVM.planMode)
+                }
+
                 // Clickable Role Preset Badge
                 PillBadge {
+                    visible: !container.narrow
                     text: ComposerVM.roleTag
                     tone: "accent"
                     clickable: true

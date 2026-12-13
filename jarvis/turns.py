@@ -21,6 +21,7 @@ from .context_budget import (
 )
 from .core import Core, make_system, message
 from .knowledge import Knowledge
+from .plan_mode import PlanRun
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .public_http import check_cancel
 from .request_dump import request_scope
@@ -391,9 +392,20 @@ class Turns:
             if self.state is not None and task_id is not None:
                 try:
                     task_row, _, _, _ = self.state.snapshot(task_id, 0)
+                    tool_flow.restrict(task_id)
                     allowed_tools = tool_flow.allowed(task_row["role"])
                 except Exception:
                     allowed_tools = tool_flow.enabled
+
+        # Pictures, attached text, stored evidence and an explicit lookup are only read, so they need no plan.
+        if tool_flow is not None and self.state is not None and not (
+                attachments or evidence_query is not None or online is True or public_queries
+                or EXPLICIT.match(text.strip())) and (
+                run is not None and "approved" in run or self.state.plan_mode(task_id)):
+            reply = PlanRun(tool_flow, task_id, text, run=run, cancel=cancel, online=online, on_status=on_status,
+                            parent={} if parent_turn_id is _UNSET else {"parent_turn_id": parent_turn_id}).start()
+            if reply is not None:
+                return reply
 
         knowledge_available, knowledge_matches = (
             (True, True) if evidence_query is not None else self._knowledge_state(text)

@@ -443,6 +443,79 @@ Item {
             }
         }
 
+        // Plan steps
+        ListView {
+            objectName: "artifactPlan"
+            visible: pane.kind === "plan"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            spacing: 8
+            cacheBuffer: 1200
+            boundsBehavior: Flickable.StopAtBounds
+            model: pane.kind === "plan" ? ArtifactVM.items : null
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            delegate: Rectangle {
+                id: stepCard
+                required property int index
+                required property var model
+                readonly property var fields: model.fields || ({})
+                readonly property bool included: Boolean(model.included)
+                width: ListView.view.width
+                height: stepCol.implicitHeight + 16
+                radius: Theme.radiusSm
+                color: Theme.bgElevated
+                border.width: 1
+                border.color: model.edited ? Qt.alpha(Theme.accent, 0.6) : Theme.borderSubtle
+
+                ColumnLayout {
+                    id: stepCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        PanelCheckBox {
+                            on: stepCard.included
+                            enabled: pane.canEdit
+                            tooltipText: on ? "Leave this step out" : "Include this step"
+                            onClicked: ArtifactVM.setIncluded(stepCard.index, !on)
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: (stepCard.index + 1) + ". " + (stepCard.fields.purpose || "")
+                            color: stepCard.included ? Theme.textPrimary : Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        visible: stepCard.included
+                        text: (stepCard.fields.tool || "").replace(/_/g, " ") + (stepCard.model.edited ? " · edited" : "")
+                        color: Theme.textMuted
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeXs
+                        Layout.fillWidth: true
+                    }
+                    PanelTextArea {
+                        visible: stepCard.included
+                        text: stepCard.fields.arguments || ""
+                        readOnly: !pane.canEditText
+                        Layout.fillWidth: true
+                        onTextEdited: ArtifactVM.editField(stepCard.index, "arguments", text)
+                    }
+                }
+            }
+        }
+
         // CSV rows
         Flickable {
             id: sheet

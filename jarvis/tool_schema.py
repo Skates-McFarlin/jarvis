@@ -168,6 +168,12 @@ class ToolSpec:
     managed: bool = False
 
 
+# Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
+READ_ONLY_TOOLS = frozenset({
+    "file_read", "draft_read", "clipboard_read", "mcp_read", "email_search", "email_read", "web_search",
+    "workspace_list", "workspace_search", "workspace_read", "workspace_status", "workspace_diff",
+})
+
 MAIL_QUERY_HELP = (
     "query holds only search terms and these filters: from:name to:name subject:word in:inbox in:sent is:unread "
     "has:attachment after:7d before:2026-01-31. Example: from:alice subject:invoice after:1m. "

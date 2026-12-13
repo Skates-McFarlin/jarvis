@@ -248,6 +248,33 @@ class LocalSteps:
         return [text for _, text in taken]
 
 
+class ScopedSteps(LocalSteps):
+    """One part of a run, such as a step of a plan. Its keys cannot clash with those of the other parts."""
+
+    def __init__(self, run: LocalSteps, scope: str) -> None:
+        self.run, self.scope = run, scope + ":"
+        self.steering, self.resumed = run.steering, run.resumed
+
+    def __contains__(self, key: str) -> bool:
+        return self.scope + key in self.run
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.run.get(self.scope + key, default)
+
+    def put(self, key: str, value: Any) -> Any:
+        return self.run.put(self.scope + key, value)
+
+    def memo(self, key: str, work: Callable[[], Any]) -> Any:
+        return self.run.memo(self.scope + key, work)
+
+    @property
+    def steered(self) -> list[str]:
+        return self.run.steered
+
+    def take_steering(self, accept: Callable[[str], bool] | None = None) -> list[str]:
+        return self.run.take_steering(accept)
+
+
 class RunSteps(LocalSteps):
     """Finished steps of one run in SQLite, so a resumed run does not repeat them."""
 

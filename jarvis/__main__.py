@@ -17,6 +17,7 @@ from .runtime import make_runtime
 from .screen_capture import Capture, DesktopCapture, Rect
 from .screen_review import ScreenResult
 from .state import State
+from .stop_hooks import recheck
 from .suite import Jsonl, bench, cancellation, lifecycle, load_fixture, probe
 from .tool_flow import Receipt, ToolFlow
 from .tool_schema import TOOLS, ToolError
@@ -76,6 +77,9 @@ def parser():
     start.add_argument("--from-task", type=int, help="Reuse explicit state from a completed objective")
     for action in ("show", "complete", "cancel"):
         task.add_parser(action).add_argument("id", type=int)
+    plan = task.add_parser("plan", help="Turn plan mode on or off. Jarvis only reads until you approve a plan")
+    plan.add_argument("id", type=int)
+    plan.add_argument("mode", choices=("on", "off"))
     update = task.add_parser("update", help="Patch explicit state and mark a task active or waiting")
     update.add_argument("id", type=int)
     update.add_argument("--file", type=Path, help="UTF-8 JSON state patch")
@@ -185,7 +189,7 @@ def confirm_untrusted(request):
         return False
 
 
-def task_command(args, state):
+def task_command(args, config, state):
     match args.action:
         case "list":
             output(state.list_tasks())
@@ -202,7 +206,12 @@ def task_command(args, state):
         case "cancel":
             state.update(args.id, {}, "canceled")
             output(state.status(args.id))
+        case "plan":
+            state.set_plan_mode(args.id, args.mode == "on")
+            output(state.status(args.id) | {"plan_mode": state.plan_mode(args.id)})
         case "complete":
+            if state.status(args.id)["status"] == "active":
+                recheck(config, state, args.id)
             output(state.complete(args.id))
 
 
@@ -232,8 +241,9 @@ def main(argv=None):
                     show_source_answer(agent.reject().display() + "\n")
                     return 130
                 if approval.strip() != "apply":
-                    show_source_answer(agent.reject().display() + "\n")
-                    return 0
+                    result = agent.reject()
+                    show_source_answer(result.display() + "\n")
+                    return int(not result.verified)
                 result = agent.apply(lambda step: print(step, file=sys.stderr))
                 show_source_answer(result.display() + "\n")
                 if result.status == "canceled":
@@ -298,7 +308,7 @@ def main(argv=None):
                 project_cli.run(args, config, state, backend, output)
                 return 0
             if args.command == "task":
-                task_command(args, state)
+                task_command(args, config, state)
                 return 0
             if args.command == "sprint":
                 output(state.status())

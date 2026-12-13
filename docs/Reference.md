@@ -51,6 +51,7 @@ Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `loca
 Open **Artifacts**, choose the project folder, describe the change and press **Propose edits**. Nothing is written until you approve the diff. You can [edit the proposed files](#the-artifacts-pane) or leave some out first. **Stop** ends the run. The result stays in the pane and in the task's chat.
 
 The same review is available from a terminal with a local text model running. Jarvis reads small source ranges, shows the proposed diff and project checks, and asks before it changes anything. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
+Jarvis also requires the [project's own tests and linter](#checks-before-work-is-complete) to pass.
 
 ```powershell
 py -3.11 -X utf8 -m jarvis workspace 'C:\Projects\sample' 'Fix the mismatch between the config and the UI'
@@ -135,12 +136,62 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 
 `tool_events` records each answer with stage `confirm`.
 
+## Plan mode
+
+Press **Plan** under the text box to make Jarvis read-only in that chat. It can then read files in its allowed folders, drafts, email and the web, but every tool that saves something is refused. The check is in code and also covers voice requests and tools started from a terminal.
+
+A request that needs a change produces a plan, which opens in the Artifacts pane. It lists up to 8 steps with the exact details each tool will get. You can edit those details, leave steps out, approve or reject.
+
+- **Approve** turns plan mode off and runs the steps in order. The model is not asked again about what a step does. Steps that save content the plan could not show, such as rows found on the web or emails written later, still ask before they save.
+- **Reject** changes nothing and leaves plan mode on.
+- A message sent while the plan waits replaces it with a new plan.
+
+A question gets a normal answer. After reading files or email, the planner cannot search the web, so their content cannot end up in a search. A plan that stopped part-way can be [resumed](#resume-a-run) and does not repeat finished steps. Code edits do not use a plan, because they already only read until you approve the diff.
+
+In a terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m jarvis exec --plan "Write emails for each row in clinics.csv"
+.\.venv\Scripts\python.exe -m jarvis task plan 1 on
+```
+
+## Checks before work is complete
+
+Some work counts as complete only when a check in Jarvis's own code passes. The model is never asked. The result is kept on the task. `jarvis task complete ID` runs the checks again and refuses while one fails.
+
+**Code.** After an approved edit, the project's tests and linter must pass. Jarvis picks them from the project's files before the edit and shows them with the diff, marked "must pass":
+
+| Project has | Must pass |
+| --- | --- |
+| `test_*.py` or `*_test.py` files | `pytest -q` |
+| Ruff or Flake8 settings | `ruff check .` or `flake8` |
+| `test` or `lint` scripts in `package.json` | `npm test`, `npm run lint` |
+| `Cargo.toml` | `cargo test` |
+| `go.mod` | `go vet ./...`, `go test ./...` |
+| A .NET solution or project | `dotnet test` |
+| Only Python files | The built-in source check |
+
+Edits to documentation alone need no check. To choose the commands yourself, list them for the folder in `jarvis.local.toml`. They replace the ones above:
+
+```toml
+[hooks]
+timeout_seconds = 300
+
+[hooks.code]
+"C:/Projects/sample" = [[".venv/Scripts/python.exe", "-m", "pytest", "-q"], ["ruff", "check", "."]]
+```
+
+If a check fails, or its program is not installed, the edits stay in place but the run is marked as failed and can be resumed. Resuming runs the checks again. A later fix cannot drop a check that an earlier edit needed.
+
+**Outreach.** After **Write emails** or **Save Fastmail drafts**, every row of the list must match exactly one draft that passes the same rules as when it was written, such as the product name, word limit and links setting. After saving to Fastmail, each draft must also have been saved there. Rows that the outreach ledger blocks, and rows you left out when approving, count as done. A row without a valid email address does not. In a chat the reply ends with "Not complete" and the rows that are missing. In a plan, writing continues until the whole list is done, and the plan fails if rows are still missing.
+
 ## The Artifacts pane
 
-Code diffs, batches of Fastmail drafts and CSV lists open in a pane beside the chat when they need your approval. The chat shows a card that links to the pane.
+Plans, code diffs, batches of Fastmail drafts and CSV lists open in a pane beside the chat when they need your approval. The chat shows a card that links to the pane.
 
 | Artifact | What you can change before you approve |
 | --- | --- |
+| Plan | The details of each step. Clear a step to leave it out. |
 | Code diff | The new text of each file. Clear a file's check box to leave it out. |
 | Email drafts | To, Cc, Bcc, subject and body. Clear an email to leave it out. |
 | CSV list | Any cell. Clear a row to leave it out. |
@@ -179,7 +230,7 @@ A message that a run finishes without using is sent as your next request, in the
 .\.venv\Scripts\python.exe -m jarvis exec --job mail-triage --limit 20
 ```
 
-A request starts a new chat unless you add `--task ID`. `--mode`, `--online` and `--offline` work as in `ask`. `--json` prints one event per line. The exit code is 0 when the run is done, 1 when it failed, 3 when it waits for your approval and 130 when it was stopped.
+A request starts a new chat unless you add `--task ID`. `--mode`, `--online` and `--offline` work as in `ask`. `--plan` turns on [plan mode](#plan-mode) first. `--json` prints one event per line. The exit code is 0 when the run is done, 1 when it failed, 3 when it waits for your approval and 130 when it was stopped.
 
 `jarvis exec` never approves anything. When a run reaches an action that needs approval, it saves the request and exits with code 3. An open window shows the request within about a second, and otherwise the next time it starts, under **Artifacts**. Approving it there continues the run in the window. You can also answer in a terminal:
 

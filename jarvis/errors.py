@@ -324,6 +324,8 @@ _TOOL_ERROR_META: dict[str, tuple[str, bool]] = {
     "size_limit": ("validation", True),
     "outcome_unknown": ("recovery", False),
     "stale_file": ("recovery", True),
+    "stop_hook_failed": ("recovery", True),
+    "plan_mode": ("permission", True),
     "model_timeout": ("model", True),
     "model_stream": ("model", True),
     "incomplete_proposal": ("model", True),

@@ -41,7 +41,7 @@ from .taint import Approval, ConfirmRequest, Taint, describe, preview
 from .tool_io import (MAX_BYTES as MAX_DRAFT_TEXT, clipboard_read, clipboard_write, publish_draft,
                       read_file, relative_parts, scoped_parts, utf8_bytes)
 from .tool_repair import heal_arguments, heal_envelope
-from .tool_schema import (TOOLS, ToolError, envelope_catalog, envelope_schema, intent_schema,
+from .tool_schema import (READ_ONLY_TOOLS, TOOLS, ToolError, envelope_catalog, envelope_schema, intent_schema,
                           native_definitions, validate_arguments)
 from .list_flow import ListSteps
 from .web_route import public_queries
@@ -109,6 +109,11 @@ class Attempt:
 
 
 MAX_CLARIFICATION = 600
+
+
+def plan_mode_error():
+    return ToolError("plan_mode", "Plan mode is on, so Jarvis can only read in this chat. Approve a plan, or turn "
+                     "plan mode off. Nothing was changed.")
 
 
 def digest(value):
@@ -191,15 +196,27 @@ class ToolFlow:
         if self.fastmail is not None:
             self.enabled.add("list_email_drafts")
         self.lists = ListSteps(self)
+        # In plan mode, the only tools this flow may run. None means no extra limit.
+        self.only: frozenset[str] | None = None
 
     def absolute(self, value):
         # Preserve the entry names for the executor's handle-based reparse-point checks.
         return Path(os.path.abspath(self.config.config_dir / value))
 
-    def allowed(self, role):
+    def permitted(self, role):
+        """The tools a role can use once no plan is pending."""
         return self.enabled.intersection(self.roles.get(role, TOOLS))
 
+    def allowed(self, role):
+        names = self.permitted(role)
+        return names if self.only is None else names & self.only
+
+    def restrict(self, task_id):
+        """Follow the chat's plan mode, which allows only the tools that change nothing."""
+        self.only = READ_ONLY_TOOLS if self.state.plan_mode(task_id) else None
+
     def attempt(self, task_id, channel, confirm=None):
+        self.restrict(task_id)
         task, _, _, generation = self.state.snapshot(task_id, 0)
         return Attempt(task, generation, channel, uuid4().hex, confirm or self.confirm,
                        run=self.run if self.run is not None else LocalSteps())
@@ -394,6 +411,9 @@ class ToolFlow:
             "target_required": ("target_required", "Specify the .md or .txt filename for the tool action."),
         }
         if route.decision in problems:
+            if self.only is not None and route.decision in {"denied", "mail_unavailable"} and (
+                    route.decision == "denied" or self.fastmail is not None):
+                raise plan_mode_error()
             raise ToolError(*problems[route.decision])
         if route.target is not None:
             self.scope(route.names[0], route.target)
@@ -625,6 +645,8 @@ class ToolFlow:
 
     def execute(self, attempt, shortlist, name, raw, *, text=None, target=None, intent_id=None, cancel=None):
         check_turn(cancel)
+        if self.only is not None and name in self.permitted(attempt.task["role"]) - self.only:
+            raise plan_mode_error()
         if name not in shortlist or name not in self.allowed(attempt.task["role"]):
             raise ToolError("permission_denied", "The proposed operation is outside this request's tool scope.")
         spec = TOOLS[name]
@@ -747,6 +769,8 @@ class ToolFlow:
                                      cancel, content="\n".join(found), artifact=artifact)
         if changes:
             recipients = {found[index]: recipients[found[index]] for index in artifacts.revise(artifact, changes)}
+        with self.state.transaction("BEGIN") as db:
+            self.refuse_in_plan_mode(db, attempt)
         path = self.draft_root / EXCLUSION_FILE
         total, added = save_exclusions(path, recipients)
         summary = (f"scanned {scanned} sent emails, {len(recipients)} addresses, {added} new, {total} in the list, "
@@ -767,7 +791,15 @@ class ToolFlow:
             lines.append("Most recently emailed: " + ", ".join(address for address, _ in recent))
         return Receipt("read", "email_exclusions", str(path), "\n".join(lines), summary)
 
+    @staticmethod
+    def refuse_in_plan_mode(db, attempt):
+        # Read again at the write itself, so turning plan mode on also stops work that had already started.
+        if db.execute("SELECT 1 FROM plan_mode WHERE task_id=?", (attempt.task["id"],)).fetchone() is not None:
+            raise plan_mode_error()
+
     def guard(self, db, attempt, *, writes):
+        if writes:
+            self.refuse_in_plan_mode(db, attempt)
         if not self.state.tool_guard(db, attempt.task, attempt.generation, writes=writes):
             raise ToolError("task_changed", "The objective changed or is waiting. Retry from an active objective.")
 

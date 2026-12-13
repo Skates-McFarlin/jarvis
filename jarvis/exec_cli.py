@@ -55,6 +55,7 @@ def register(commands):
     online = run.add_mutually_exclusive_group()
     online.add_argument("--online", dest="online", action="store_const", const=True, help="Force a public lookup")
     online.add_argument("--offline", dest="online", action="store_const", const=False, help="Disable web search")
+    run.add_argument("--plan", action="store_true", help="Only read, and wait for approval of a plan before any change")
     run.add_argument("--json", action="store_true", help="Print one JSON event per line")
 
     runs = commands.add_parser("runs", help="List, approve and resume stored runs")
@@ -165,6 +166,8 @@ def run_headless(config, state, start, *, as_json=False, model=True):
 
 def run_exec(args, config, state):
     text = args.file.read_text(encoding="utf-8-sig") if args.file else args.prompt
+    if args.plan and (args.job or args.workspace):
+        raise JarvisError("Use --plan with a request. A code edit always waits for approval of its changes.")
     if args.job:
         if text or args.workspace or args.task:
             raise JarvisError("Use --job without a request, --workspace or --task.")
@@ -184,6 +187,8 @@ def run_exec(args, config, state):
         task = args.task
     else:
         task = state.create("admin", " ".join(text.split())[:60])
+    if args.plan:
+        state.set_plan_mode(task, True)
     return run_headless(config, state, as_json=args.json, start=lambda controller, context:
                         controller.submit_turn(context.turns, task, text, mode=args.mode, online=args.online))
 

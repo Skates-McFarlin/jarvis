@@ -5,29 +5,28 @@ result. Jarvis does the matching, fetching and saving; the model only fills in e
 emails, writes one email per call.
 """
 
-import hashlib
 import json
 from pathlib import PureWindowsPath
 
 from pydantic import ValidationError
 
-from . import artifacts
+from . import artifacts, stop_hooks
 from .cancellation import check_turn
 from .config import JarvisError
 from .ledger import Ledger, domain_key, email_key
-from .lists import (compare, email_column, list_name, name_column, read_table, site_domain, slug, valid_email,
+from .lists import (compare, email_column, emails_file, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
 from .runtime import pause_turn_limit
 from .steering import needs_new_turn
+from .stop_hooks import OUTREACH_TOOLS, WRITTEN, draft_intent, row_draft
 from .taint import preview
 from .tool_io import utf8_bytes
-from .tool_schema import EmailDraftCreate, ToolError
+from .tool_schema import ToolError
 from .web_collect import COLUMNS as WEB_COLUMNS, Collector, email_type
 from .web_route import public_queries
 
 MAIL_COLUMNS = ("email", "name", "domain", "emails", "last_email")
 EMAIL_COLUMNS = ("email", "organization", "subject", "body", "status")
-WRITTEN = "written"
 # Rows shown when a save needs approval.
 PREVIEW_ROWS = 20
 # Retrying may succeed for these, so the row is left for the next request rather than marked.
@@ -53,7 +52,25 @@ class ListSteps:
     def run(self, attempt, name, args, cancel):
         step = {"list_gather": self.gather, "list_compare": self.compare,
                 "list_write_emails": self.write_emails, "list_email_drafts": self.email_drafts}[name]
-        return step(attempt, args, cancel)
+        if name not in OUTREACH_TOOLS:
+            return step(attempt, args, cancel)
+        try:
+            receipt = step(attempt, args, cancel)
+        except ToolError:
+            self.stop_check(attempt, name, args)
+            raise
+        verdict = self.stop_check(attempt, name, args)
+        if verdict is None or verdict.passed:
+            return receipt
+        return self.receipt(name, receipt.target, f"{receipt.message} Not complete: {verdict.detail}")
+
+    def stop_check(self, attempt, name, args):
+        """Match every row of the list to a validated draft and keep the result on the task."""
+        try:
+            return stop_hooks.check_outreach(self.root, self.flow.state, attempt.task["id"], args.file,
+                                             saved=name == "list_email_drafts")
+        except (ToolError, OSError):
+            return None  # The list cannot be read, which the step itself has reported.
 
     def save(self, attempt, tool, name, header, rows, cancel, *, overwrite=False):
         """Save rows once the user agrees. Returns the file name and, when the user changed them, what to report."""
@@ -177,7 +194,7 @@ class ListSteps:
                             + ", ".join(table.header) + ".")
         if self.flow.runtime is None:
             raise ToolError("model_unavailable", "Writing emails needs the local model.")
-        output = stem(table.name)[:100] + "-emails.csv"
+        output = emails_file(table.name)
         try:
             done = read_table(self.root, output).rows
         except ToolError as exc:
@@ -209,7 +226,10 @@ class ListSteps:
                 "Contacts:\n" + "\n".join(" | ".join(part for part in (address, row.get(names, "") if names else "")
                                                      if part) for address, row in batch), cancel, artifact=artifact)
             if changes:
-                batch = [batch[index] for index in artifacts.revise(artifact, changes)]
+                kept = artifacts.revise(artifact, changes)
+                stop_hooks.waive(self.root, self.flow.state, attempt.task["id"], table.name,
+                                 [address for index, (address, _) in enumerate(batch) if index not in kept])
+                batch = [batch[index] for index in kept]
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
@@ -315,17 +335,12 @@ class ListSteps:
         created = replayed = invalid = uncertain = 0
         drafts = []
         for row in rows:
-            subject = row[fields["subject"]].removeprefix("'")
-            body = row[fields["body"]].removeprefix("'")
             try:
-                draft = EmailDraftCreate.model_validate({"to": [valid_email(row[fields["email"]])], "subject": subject,
-                                                         "body": body, "format": "text"})
+                draft = row_draft(table, row)
             except ValidationError:
                 drafts.append(None)
                 continue
-            intent = hashlib.sha256(json.dumps(["list_email_drafts", table.name.casefold(), draft.to, subject, body])
-                                    .encode("utf-8")).hexdigest()
-            drafts.append((draft, intent))
+            drafts.append((draft, draft_intent(table, draft)))
         # One approval covers the batch, so list exactly the drafts this run will create. A resumed run keeps its
         # batch, including the drafts it already saved, so the approval still covers the same content.
         batch = attempt.run.memo("batch", lambda: [
@@ -344,6 +359,8 @@ class ListSteps:
             if changes:
                 approved = {waiting[index][1]: draft
                             for index, draft in artifacts.revise_drafts(fresh, changes).items()}
+                stop_hooks.waive(self.root, self.flow.state, attempt.task["id"], table.name,
+                                 [draft.to[0] for draft, intent in waiting if intent not in approved])
                 batch = [intent for intent in batch if intent in approved]
         for item in drafts:
             if created >= args.limit:

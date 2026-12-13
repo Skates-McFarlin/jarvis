@@ -50,6 +50,7 @@ class ComposerVM(QObject):
     isBusyChanged = Signal()
     editingChanged = Signal()
     queueChanged = Signal()
+    planModeChanged = Signal()
     voiceRequested = Signal()
     screenshotRequested = Signal()
     attachFileRequested = Signal()
@@ -80,6 +81,8 @@ class ComposerVM(QObject):
         self._elsewhere: set[str] = set()
         # Starts another code edit in the folder of the last one. Set by the window.
         self.follow_code_edit: Callable[[str], bool] | None = None
+        # Plan mode belongs to the open chat. For a chat that is not saved yet, it is kept here until the first send.
+        self._plan_mode = False
         self._drain_timer = QTimer(self)
         self._drain_timer.setSingleShot(True)
         self._drain_timer.timeout.connect(self._send_next)
@@ -98,6 +101,8 @@ class ComposerVM(QObject):
             adapter.run_completed.connect(self._on_run_completed)
             adapter.run_canceled.connect(self._on_run_stopped)
             adapter.run_error.connect(self._on_run_error)
+            # Approving a plan turns plan mode off.
+            adapter.phase_changed.connect(self._on_phase_changed)
 
     # -- Properties --------------------------------------------------------
 
@@ -142,6 +147,11 @@ class ComposerVM(QObject):
     def isEditing(self) -> bool:
         return self._editing_turn >= 0
 
+    @Property(bool, notify=planModeChanged)
+    def planMode(self) -> bool:
+        """True while Jarvis can only read in this chat, until the user approves a plan."""
+        return self._plan_mode
+
     @Property("QVariantList", notify=queueChanged)
     def queue(self) -> list[dict[str, str]]:
         """Messages that wait for the current run."""
@@ -163,6 +173,34 @@ class ComposerVM(QObject):
             return
         self._mode = normalized
         self.modeChanged.emit()
+
+    @Slot(bool)
+    def setPlanMode(self, on: bool) -> None:
+        if on == self._plan_mode:
+            return
+        if on and self._working_runs():
+            self._app_state.showBanner("Wait for the current work to finish, or stop it, then turn on plan mode.",
+                                       "warning")
+            return
+        task = self._chat_vm.activeTaskId if self._chat_vm is not None else -1
+        if task >= 0:
+            self._context.state.set_plan_mode(task, on)
+        self._plan_mode = on
+        self.planModeChanged.emit()
+
+    @Slot(object)
+    def _on_phase_changed(self, _event: Any) -> None:
+        # Other work must not undo the choice made for a chat that is not saved yet.
+        if self._chat_vm is not None and self._chat_vm.activeTaskId >= 0:
+            self._load_plan_mode()
+
+    @Slot()
+    def _load_plan_mode(self) -> None:
+        task = self._chat_vm.activeTaskId if self._chat_vm is not None else -1
+        on = task >= 0 and self._context is not None and self._context.state.plan_mode(task)
+        if on != self._plan_mode:
+            self._plan_mode = on
+            self.planModeChanged.emit()
 
     @Slot(str)
     def setRolePreset(self, role: str) -> None:
@@ -381,7 +419,11 @@ class ComposerVM(QObject):
                 return
 
         if self._chat_vm is not None:
+            plan_first = self._plan_mode  # Opening the new chat below loads its own setting.
             task_id = self._chat_vm.ensure_active_task(prompt, role=self._role_preset)
+            if plan_first and task_id is not None and not self._context.state.plan_mode(task_id):
+                self._context.state.set_plan_mode(task_id, True)
+                self._load_plan_mode()
             self._chat_vm.append_user_message(prompt, turn_id=turn_id)
         else:
             task_id = None
@@ -426,6 +468,7 @@ class ComposerVM(QObject):
     def _on_chat_changed(self) -> None:
         if self._chat_vm.activeTaskId != self._editing_task:
             self._stop_editing()
+        self._load_plan_mode()
 
     @Slot(str, int)
     def _on_edit_failed(self, text: str, replaces: int) -> None:

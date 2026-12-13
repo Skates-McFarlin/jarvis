@@ -65,6 +65,27 @@ SELECT later.id, 'email' FROM turns AS later WHERE EXISTS (
         OR source.final_text LIKE '[Jarvis ran draft_read: read %.csv:%'))
 """
 
+# Chats in plan mode, which can only read until the user approves a plan.
+_PLAN_MODE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS plan_mode (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id)
+);
+"""
+
+# The latest result of each check that must pass before a task is complete. See stop_hooks.py.
+_STOP_CHECKS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS stop_checks (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    hook TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    data TEXT NOT NULL,
+    passed INTEGER NOT NULL CHECK(passed IN (0, 1)),
+    detail TEXT NOT NULL,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (task_id, hook, subject)
+);
+"""
+
 _MODEL_REGISTRY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS model_profiles (
     id TEXT PRIMARY KEY,
@@ -122,6 +143,8 @@ class State:
             db.executescript(_TURN_BRANCHES_SCHEMA)
             db.executescript(_TOOL_TURNS_SCHEMA)
             db.executescript(_TOOL_TARGETS_SCHEMA)
+            db.executescript(_PLAN_MODE_SCHEMA)
+            db.executescript(_STOP_CHECKS_SCHEMA)
             db.executescript(_MODEL_REGISTRY_SCHEMA)
             db.executescript(_SYSTEM_ONE_AUDIT_SCHEMA)
             db.executescript(SUGGESTIONS_SCHEMA)
@@ -398,6 +421,10 @@ class State:
                 return sprint | {"reset": False, "counted": False}
             if task["status"] != "active":
                 raise JarvisError("Only an active objective can be completed.")
+            failing = db.execute("SELECT detail FROM stop_checks WHERE task_id=? AND passed=0 ORDER BY rowid",
+                                 (task_id,)).fetchall()
+            if failing:
+                raise JarvisError(f"Task {task_id} is not complete. " + " ".join(row["detail"] for row in failing))
             complete_count = sprint["completed"] + 1
             reset = complete_count == OBJECTIVES_PER_SPRINT
             db.execute(
@@ -411,6 +438,33 @@ class State:
                 db.execute("INSERT INTO sprint_memory_jobs(project,generation) VALUES (?,?)",
                            (self.project, sprint["generation"]))
             return self._sprint(db) | {"reset": reset, "counted": True}
+
+    def plan_mode(self, task_id) -> bool:
+        with self.transaction("BEGIN") as db:
+            return db.execute("SELECT 1 FROM plan_mode WHERE task_id=?", (task_id,)).fetchone() is not None
+
+    def set_plan_mode(self, task_id, on) -> None:
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._task(db, task_id)
+            db.execute("INSERT OR IGNORE INTO plan_mode VALUES (?)" if on else "DELETE FROM plan_mode WHERE task_id=?",
+                       (task_id,))
+
+    def stop_checks(self, task_id) -> list[dict]:
+        with self.transaction("BEGIN") as db:
+            rows = db.execute("SELECT hook, subject, data, passed, detail FROM stop_checks WHERE task_id=? "
+                              "ORDER BY rowid", (task_id,)).fetchall()
+            return [dict(row) | {"data": json.loads(row["data"]), "passed": bool(row["passed"])} for row in rows]
+
+    def save_stop_check(self, task_id, hook, subject, data, passed, detail) -> None:
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            db.execute("""INSERT INTO stop_checks(task_id, hook, subject, data, passed, detail) VALUES (?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(task_id, hook, subject) DO UPDATE SET data=excluded.data, passed=excluded.passed,
+                          detail=excluded.detail, checked_at=CURRENT_TIMESTAMP""",
+                       (task_id, hook, subject, json.dumps(data, ensure_ascii=False), int(passed), detail))
+
+    def drop_stop_check(self, task_id, hook, subject) -> None:
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            db.execute("DELETE FROM stop_checks WHERE task_id=? AND hook=? AND subject=?", (task_id, hook, subject))
 
     def status(self, task_id=None):
         with self.transaction("BEGIN") as db:
@@ -439,7 +493,7 @@ class State:
                            (task_id,))
             # One statement removes every branch row, so parent links never point at a missing turn.
             for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
-                          "permission_records", "workflow_runs", "system_one_audit"):
+                          "permission_records", "workflow_runs", "system_one_audit", "plan_mode", "stop_checks"):
                 db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             db.execute("UPDATE tasks SET source_id=NULL WHERE source_id=?", (task_id,))
             db.execute("DELETE FROM tasks WHERE id=?", (task_id,))

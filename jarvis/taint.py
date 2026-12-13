@@ -5,6 +5,7 @@ clipboard until the user approves that action. ToolFlow.confirm_write enforces t
 and refuses when the caller has no way to ask the user.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +27,8 @@ class ConfirmRequest:
     content: str = ""
     # The same content as an object the user can edit. See artifacts.py.
     artifact: dict | None = None
+    # When this returns True the request is taken back, because the user sent new directions instead of an answer.
+    withdraw: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)

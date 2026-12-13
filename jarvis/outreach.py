@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Annotated
 
 from pydantic import Field, StringConstraints, ValidationError
@@ -35,6 +35,47 @@ CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 LINK = re.compile(r"\b(?:https?://|mailto:|www\.)|\b[\w-]+\.[a-z]{2,63}\b", re.I)
 
 
+@dataclass(frozen=True)
+class DraftRules:
+    product: str
+    max_words: int
+    allow_links: bool
+
+
+def draft_rules(records):
+    """The checks every draft must pass, from project memory."""
+    records = {key: item for key, item in records.items() if key.startswith(("product.", "outreach."))}
+    conflicts = [key for key, item in records.items() if item.get("status") == "conflict"]
+    if conflicts:
+        raise JarvisError("Resolve project memory before drafting: " + ", ".join(conflicts))
+    if "product.name" not in records:
+        raise JarvisError("Set current product.name in project memory before drafting.")
+    policy = {key: item["value"] for key, item in records.items()}
+    try:
+        max_words = int(policy.get("outreach.max_words", "140"))
+    except ValueError:
+        max_words = 0
+    if not 20 <= max_words <= 250:
+        raise JarvisError("Set outreach.max_words to a whole number between 20 and 250.")
+    allow_links = policy.get("outreach.allow_links", "false")
+    if allow_links not in {"true", "false"}:
+        raise JarvisError("Set outreach.allow_links to true or false.")
+    return DraftRules(policy["product.name"], max_words, allow_links == "true")
+
+
+def draft_problem(subject, body, rules):
+    """Why a draft fails the product name, formatting, length or link checks, or None."""
+    if not re.search(r"(?<!\w)" + re.escape(rules.product) + r"(?!\w)", body):
+        return "the body does not name the product"
+    if "\n" in subject or CONTROL.search(subject + body):
+        return "it has characters an email should not have"
+    if len(body.split()) > rules.max_words:
+        return f"it is longer than {rules.max_words} words"
+    if not rules.allow_links and LINK.search(subject + "\n" + body):
+        return "it has a link"
+    return None
+
+
 class Outreach:
     def __init__(self, config, state):
         self.config, self.state = config, state
@@ -50,23 +91,9 @@ class Outreach:
             records = {key: item for key, item in self.memory.prompt_records(db).items()
                        if key.startswith(("product.", "outreach."))}
             docs = section_evidence(knowledge.search(db, query)) if knowledge else {}
-        conflicts = [key for key, item in records.items() if item.get("status") == "conflict"]
-        if conflicts:
-            raise JarvisError("Resolve project memory before drafting: " + ", ".join(conflicts))
-        if "product.name" not in records:
-            raise JarvisError("Set current product.name in project memory before drafting.")
+        rules = draft_rules(records)
         if len(records) > 12:
             raise JarvisError("This draft supports up to 12 current product and outreach memory records.")
-        mail_policy = {key: item["value"] for key, item in records.items()}
-        try:
-            max_words = int(mail_policy.get("outreach.max_words", "140"))
-        except ValueError:
-            max_words = 0
-        if not 20 <= max_words <= 250:
-            raise JarvisError("Set outreach.max_words to a whole number between 20 and 250.")
-        allow_links = mail_policy.get("outreach.allow_links", "false")
-        if allow_links not in {"true", "false"}:
-            raise JarvisError("Set outreach.allow_links to true or false.")
         evidence = {
             "C1": lookup["contact"],
             "C2": {"status": lookup["status"], "event": lookup["status_source"],
@@ -78,15 +105,15 @@ class Outreach:
         required = list(evidence)
         evidence.update(docs)
         context = {"objective": task["goal"], "disposition": disposition, "required_citations": required,
-                   "max_body_words": max_words, "allow_links": allow_links == "true", "evidence": evidence}
-        return context, mail_policy["product.name"], generation, task["revision"]
+                   "max_body_words": rules.max_words, "allow_links": rules.allow_links, "evidence": evidence}
+        return context, rules, generation, task["revision"]
 
     def draft(self, runtime, task_id, email, query=None, mode="fast", directions=()):
         """directions are the user's own words about how to write, such as "make them shorter"."""
         knowledge = Knowledge(self.state) if query is not None else None
         self.memory.run()
         snapshot = self._snapshot(task_id, email, knowledge, query)
-        context, product, generation, _ = snapshot
+        context, rules, generation, _ = snapshot
         bounded = sanitize_untrusted_payload(context)
         bounded["untrusted_boundary"] = {"source": "document", "trust": "untrusted"}
         payload = json.dumps(bounded, ensure_ascii=True)
@@ -113,10 +140,7 @@ class Outreach:
         if (len(citations) != len(draft.citations) or not set(context["required_citations"]) <= citations
                 or citations - context["evidence"].keys()):
             raise JarvisError("The draft has missing, repeated or unknown evidence citations. Retry the request.")
-        if (not re.search(r"(?<!\w)" + re.escape(product) + r"(?!\w)", draft.body)
-                or "\n" in draft.subject or CONTROL.search(draft.subject + draft.body)
-                or len(draft.body.split()) > context["max_body_words"]
-                or (not context["allow_links"] and LINK.search(draft.subject + "\n" + draft.body))):
+        if draft_problem(draft.subject, draft.body, rules):
             raise JarvisError("The draft failed the product name, formatting, length or link checks. Retry the request.")
         if self._snapshot(task_id, email, knowledge, query) != snapshot:
             raise JarvisError("Draft evidence changed during generation. Retry for a fresh draft.")

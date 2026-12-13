@@ -60,6 +60,7 @@ class Config:
     diagnostics: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     overlay: dict = field(default_factory=dict)
+    hooks: dict = field(default_factory=dict)
 
     @cached_property
     def credentials(self):
@@ -71,6 +72,7 @@ class Config:
     @classmethod
     def load(cls, path: Path):
         from .credentials import seal_tools
+        from .stop_hooks import validate_config
 
         if sys.version_info[:2] != (3, 11):
             raise JarvisError("Run this project with Python 3.11 (py -3.11 -m jarvis).")
@@ -92,6 +94,7 @@ class Config:
             local.get("diagnostics", {}),
             local.get("memory", {}),
             local.get("overlay", {}),
+            local.get("hooks", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
@@ -103,6 +106,7 @@ class Config:
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
         if not isinstance(config.overlay.get("hotkey", ""), str):
             raise JarvisError('Set [overlay] hotkey to a key combination such as "Ctrl+Alt+J", or "off", in TOML.')
+        validate_config(config.hooks)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")
         return config

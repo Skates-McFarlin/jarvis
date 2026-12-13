@@ -633,7 +633,8 @@ class RuntimeController:
             decision = self._ask_approval(
                 emitter, tool=request.tool, summary=request.summary, details=request.details,
                 content=request.content, task_id=task_id, durable=durable, cancel=request.cancel,
-                tool_call_id=tool_call_id, gate_notes=(UNTRUSTED_NOTE,), artifact=request.artifact,
+                tool_call_id=tool_call_id, gate_notes=(UNTRUSTED_NOTE,) if request.sources else (),
+                artifact=request.artifact, withdraw=request.withdraw,
             )
             if decision.approved:
                 emitter.phase_changed("Working", tool_call_id=tool_call_id)
@@ -793,6 +794,15 @@ class RuntimeController:
                     handle.run_id, kind="workspace", turn_id=handle.turn_id, durable=True, resumable=True,
                     checkpoint={"request": {"root": str(root), "goal": goal, "max_fix_rounds": max_fix_rounds}},
                 )
+
+            def finish_checked(outcome: Any) -> None:
+                if outcome.verified:
+                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                else:
+                    # Not complete: the run keeps its steps, so resuming it runs the checks again.
+                    self._finish(handle.run_id, "failed", checkpoint={"outcome": outcome.status},
+                                 error_code="stop_hook_failed", error_message=outcome.detail)
+
             emitter.run_started(kind="workspace", prompt=goal, tool_call_id=tool_call_id)
             try:
                 emitter.phase_changed("Inspecting workspace", tool_call_id=tool_call_id)
@@ -801,6 +811,12 @@ class RuntimeController:
                                   closing=lambda: self.shutting_down)
                 if handle.run_id in self._stored:
                     self.journal.set_task(handle.run_id, agent.task)
+                outcome = agent.recheck() if resumed is not None else None
+                if outcome is not None:
+                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                    emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
+                                          tool_call_id=tool_call_id)
+                    return
                 preview = agent.preview or agent.propose(
                     on_progress=lambda detail: emitter.tool_progress(
                         "workspace_plan", "progress", "running", detail, tool_call_id=tool_call_id
@@ -865,7 +881,7 @@ class RuntimeController:
                         return
                     if not decision.approved:
                         outcome = agent.reject()
-                        self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                        finish_checked(outcome)
                         emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                               tool_call_id=tool_call_id)
                         return
@@ -900,7 +916,7 @@ class RuntimeController:
                         agent.task, with_steering(goal, agent.run.steered), outcome.display(diff=False),
                         [{"label": "Applied changes", "target": "", "location": "", "local": False,
                           "diff": outcome.diff}] if outcome.diff else [])
-                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                    finish_checked(outcome)
                     emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                           tool_call_id=tool_call_id)
                     return
