@@ -1,6 +1,7 @@
 import sys
 import tomllib
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 
@@ -60,8 +61,17 @@ class Config:
     memory: dict = field(default_factory=dict)
     overlay: dict = field(default_factory=dict)
 
+    @cached_property
+    def credentials(self):
+        """Which credentials are set, and the process that uses them. No secret is readable from here."""
+        from .credentials import Credentials
+
+        return Credentials(self.tools, self.state_dir)
+
     @classmethod
     def load(cls, path: Path):
+        from .credentials import seal_tools
+
         if sys.version_info[:2] != (3, 11):
             raise JarvisError("Run this project with Python 3.11 (py -3.11 -m jarvis).")
         path = path.resolve()
@@ -73,7 +83,7 @@ class Config:
             scope["max_history_pairs"], scope["max_prompt_bytes"],
             {name: Endpoint(**local[name]) for name in ("llama", "ollama")},
             {name: Mode(**local["modes"][name]) for name in ("fast", "thinking")},
-            local["hardware"], local.get("tools", {}), path.parent,
+            local["hardware"], seal_tools(local.get("tools", {})), path.parent,
             path.parent / local["knowledge"]["source_root"] if "knowledge" in local else None,
             local.get("search", {}),
             local.get("vision", {}),

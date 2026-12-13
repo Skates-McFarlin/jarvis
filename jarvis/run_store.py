@@ -30,6 +30,7 @@ from .runtime_events import (
     RuntimeEvent,
     ToolProgressEvent,
 )
+from .steering import Steering
 from .tool_schema import ToolError
 
 # What each stored event keeps, with a length limit for text. Tokens are left out, the full reply is in the chat,
@@ -215,6 +216,7 @@ class LocalSteps:
 
     def __init__(self) -> None:
         self._values: dict[str, Any] = {}
+        self.steering = Steering()
 
     def __contains__(self, key: str) -> bool:
         return key in self._values
@@ -231,12 +233,27 @@ class LocalSteps:
         """Return the stored result of a step, or run it once and store it."""
         return self._values[key] if key in self._values else self.put(key, work())
 
+    @property
+    def steered(self) -> list[str]:
+        """What the user added while this run worked, oldest first."""
+        return self.get("steered", [])
+
+    def take_steering(self, accept: Callable[[str], bool] | None = None) -> list[str]:
+        """Take the user's waiting messages and store them, so a resumed run still follows them."""
+        taken = self.steering.take(accept)
+        if taken:
+            self.put("steered", [*self.steered, *(text for _, text in taken)])
+            if self.steering.on_taken is not None:
+                self.steering.on_taken(taken)
+        return [text for _, text in taken]
+
 
 class RunSteps(LocalSteps):
     """Finished steps of one run in SQLite, so a resumed run does not repeat them."""
 
     def __init__(self, state: Any, run_id: str, *, resumed: bool = False) -> None:
         self.state, self.run_id, self.resumed = state, run_id, resumed
+        self.steering = Steering()
         with state.transaction("BEGIN") as db:
             self._values = {row["key"]: json.loads(row["value"]) for row in
                             db.execute("SELECT key, value FROM run_steps WHERE run_id=? ORDER BY rowid", (run_id,))}

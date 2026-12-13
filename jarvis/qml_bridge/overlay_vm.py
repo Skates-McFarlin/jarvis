@@ -222,7 +222,7 @@ class OverlayVM(QObject):
             PaletteItem("tab:knowledge", "Open Knowledge & Citations", "Browse indexed project docs and FTS search", "Workspace", "knowledge", "open_tab", payload="knowledge", priority=25, keywords=("knowledge", "docs", "search")),
             PaletteItem("tab:memory", "Open Persistent Memory", "Inspect and filter stored memories", "Workspace", "memory", "open_tab", payload="memory", priority=24, keywords=("memory", "preferences")),
             PaletteItem("tab:tasks", "Open Tasks", "View objectives and agent runs", "Workspace", "tasks", "open_tab", payload="tasks", priority=23, keywords=("tasks", "runs", "agent")),
-            PaletteItem("tab:diffs", "Open Diffs & Approvals", "Review file changes and pending approvals", "Workspace", "diffs", "open_tab", payload="diffs", priority=22, keywords=("diffs", "approvals", "permissions")),
+            PaletteItem("tab:artifacts", "Open Artifacts", "Review code diffs, email drafts and CSV rows", "Workspace", "artifacts", "open_tab", payload="artifacts", priority=22, keywords=("artifacts", "diffs", "approvals", "permissions")),
             PaletteItem("tab:diagnostics", "Open Hardware & Diagnostics", "Inspect GPU VRAM, quantization, and governor profile", "Workspace", "diagnostics", "open_tab", payload="diagnostics", priority=21, keywords=("diagnostics", "vram", "gpu", "model")),
             # Actions
             PaletteItem("action:new", "New Conversation", "Start a fresh conversation", "Action", "plus", "new_chat", shortcut="Ctrl+N", priority=35, keywords=("new", "chat", "conversation")),

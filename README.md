@@ -12,7 +12,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Ask from any app.** Press Ctrl+Alt+J and a small overlay opens with your selected text, the clipboard or the active window ready to ask about.
 - **Work by voice.** Push to talk or say "Hey Jarvis", with speech recognition and speech output running locally. Talk over an answer to interrupt it.
 - **Read your screen.** Ask about a window and Jarvis reads its buttons, fields and text directly from Windows, so any chat model can answer. Text recognition or a local vision model covers monitors and apps that draw their own content.
-- **Ask before acting.** Describe a code change and Jarvis shows it as a diff for approval before it touches a file. Tools are limited to folders you choose.
+- **Ask before acting.** Code diffs, email drafts and CSV lists open in the **Artifacts** pane, where you can edit them or leave parts out before you approve. Tools are limited to folders you choose.
 - **Pick up where it stopped.** Replies, email batches, code edits and approvals are saved step by step, so a crash or restart does not lose finished work. Scheduled jobs such as a morning mail triage can run without the window.
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
@@ -55,7 +55,7 @@ Models with image support also download a vision file of about 1 GB. The model p
 
 ## Use it
 
-Type a message and press **Enter**. **Shift+Enter** starts a new line.
+Type a message and press **Enter**. **Shift+Enter** starts a new line. While Jarvis is working, **Enter** redirects it after the current step and **Alt+Enter** sends your message when it is done.
 
 | Shortcut | Action |
 | --- | --- |
@@ -67,19 +67,19 @@ Type a message and press **Enter**. **Shift+Enter** starts a new line.
 
 Point to a message to edit it, or to a reply to regenerate it. The old version is kept, and the arrows under the reply switch between versions.
 
-The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, open **Diffs**, choose a project folder and describe the change.
+The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, open **Artifacts**, choose a project folder and describe the change.
 
 To delete a chat, point to it in the history list and click the bin icon. Deleted chats cannot be restored.
 
-**Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Diffs and Diagnostics.
+**Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Artifacts and Diagnostics.
 
 To ask about your own files, open **Knowledge** and add a folder. Jarvis reads Markdown, text, PDF, Word, HTML and most source code. It skips dependency folders, build output and large data files. The first folder also downloads a small search model.
 
 ### Optional features
 
 - **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#voice).
-- **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
-- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail. It can also [sort your unread mail on a schedule](docs/Reference.md#run-jobs-without-the-window) and have reply drafts waiting for your approval.
+- **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, run `.\.venv\Scripts\python.exe -m jarvis credentials set brave` and paste your key. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
+- **Fastmail:** create a Fastmail API token with MCP access, run `.\.venv\Scripts\python.exe -m jarvis credentials set fastmail` and paste it. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail. It can also [sort your unread mail on a schedule](docs/Reference.md#run-jobs-without-the-window) and have reply drafts waiting for your approval.
 
 ## Privacy and security
 
@@ -88,7 +88,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 - Jarvis connects to the internet to download models, for web search and list building, and to search mail, read mail and save drafts if you set up Fastmail. Building a list from the web opens each organisation's home page and one contact page, and follows its `robots.txt`. Web search sends your search terms to Exa, or to Brave if you set a key, and opens the result pages. Jarvis sends no analytics.
 - Text from documents, web pages and tools is marked as untrusted, so the model is told to ignore instructions inside it. This lowers the risk of prompt injection but cannot remove it. After a turn reads web pages, email or a saved list, Jarvis cannot save files or drafts until you approve what it will save. Read a diff or preview before you approve it.
 - Web lookups refuse private network addresses. Answers never load remote images. Source links open scripts as text instead of running them.
-- Keep API keys in environment variables, not in `jarvis.toml`.
+- API keys are stored encrypted for your Windows account and used by a [separate credential process](docs/Reference.md#credentials). The model and its tools can ask that process for a few fixed actions but never receive a key. Other programs running under your Windows account could still decrypt them.
 - After a chat reply, Jarvis may suggest up to three facts to remember, using the local model. Suggestions wait in the **Memory** panel until you approve, edit or dismiss them. Jarvis never saves one on its own, and an approved fact enters prompts from the next session. Facts found only in emails, web pages, documents or tool results are not suggested. To turn suggestions off, set `suggestions = false` under `[memory]` in `jarvis.toml`.
 
 The conversation database is not encrypted, so anyone with access to your Windows account can read it. While a run is unfinished, the database also holds its saved steps, which can include list rows, email summaries and reply drafts. They are removed when the run completes or you cancel it, and 30 days after a run failed.

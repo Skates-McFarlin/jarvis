@@ -20,6 +20,8 @@ class CitationItem:
     target: str
     location: str = ""
     is_local: bool = False
+    # The applied diff of a finished code edit, which opens in the Artifacts pane.
+    diff: str = ""
 
     @classmethod
     def from_any(cls, raw: Any) -> CitationItem | None:
@@ -35,6 +37,7 @@ class CitationItem:
                 target=target,
                 location=str(raw.get("location") or ""),
                 is_local=bool(raw.get("local", False)),
+                diff=str(raw.get("diff") or ""),
             )
         # DesktopTurn.SourceLink duck-typing
         label = str(getattr(raw, "label", "") or "").strip()
@@ -153,11 +156,14 @@ class PermissionCard:
     confidence: float | None = None
     gate_notes: tuple[str, ...] = ()
     requires_confirmation: bool = True
+    # The content is an artifact, so the card only links to the Artifacts pane.
+    has_artifact: bool = False
 
     @classmethod
     def from_event(cls, event: PermissionRequestedEvent) -> PermissionCard:
         gate_notes = tuple(getattr(event, "gate_notes", ()) or ())
-        file_changes = parse_file_changes_from_payload(event.payload, event.details)
+        has_artifact = getattr(event, "artifact", None) is not None
+        file_changes = [] if has_artifact else parse_file_changes_from_payload(event.payload, event.details)
         return cls(
             request_id=event.request_id,
             tool=event.tool,
@@ -171,4 +177,5 @@ class PermissionCard:
             gate_notes=gate_notes,
             diff_expanded=UNTRUSTED_NOTE in gate_notes,
             requires_confirmation=bool(getattr(event, "requires_confirmation", True)),
+            has_artifact=has_artifact,
         )

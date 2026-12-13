@@ -57,6 +57,48 @@ Item {
                 }
             }
 
+            // Messages that wait for the current run
+            Repeater {
+                model: ComposerVM.queue
+                delegate: RowLayout {
+                    id: queued
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    PillBadge {
+                        text: queued.modelData.kind === "redirect" ? "Redirect" : "After this"
+                        tone: queued.modelData.kind === "redirect" ? "accent" : "neutral"
+                        tooltipText: queued.modelData.kind === "redirect"
+                                     ? "Used after the current step, or sent next if the run ends first"
+                                     : "Sent when the run has finished"
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: queued.modelData.text.replace(/\s+/g, " ")
+                        color: Theme.textSecondary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeSm
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    IconButton {
+                        iconName: "edit"
+                        iconSize: 12
+                        buttonSize: 22
+                        tooltipText: "Edit"
+                        onClicked: ComposerVM.editQueued(queued.modelData.id)
+                    }
+                    IconButton {
+                        iconName: "close"
+                        iconSize: 12
+                        buttonSize: 22
+                        tooltipText: "Remove"
+                        onClicked: ComposerVM.removeQueued(queued.modelData.id)
+                    }
+                }
+            }
+
             // Shown while the next send replaces an earlier message
             RowLayout {
                 visible: ComposerVM.isEditing
@@ -95,9 +137,11 @@ Item {
 
                 TextArea {
                     id: inputField
+                    objectName: "composerInput"
                     width: parent.width
                     text: ComposerVM.text
-                    placeholderText: "Message Jarvis… (Ctrl+K for commands)"
+                    placeholderText: ComposerVM.isBusy ? "Enter redirects this run · Alt+Enter sends after it"
+                                                       : "Message Jarvis… (Ctrl+K for commands)"
                     placeholderTextColor: Theme.textMuted
                     color: Theme.textPrimary
                     selectionColor: Theme.accentSoft
@@ -114,7 +158,8 @@ Item {
                             event.accepted = false
                         } else {
                             event.accepted = true
-                            ComposerVM.send()
+                            if (event.modifiers & Qt.AltModifier) ComposerVM.sendAfter()
+                            else ComposerVM.send()
                         }
                     }
                 }

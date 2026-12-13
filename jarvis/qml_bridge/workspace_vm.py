@@ -1,4 +1,4 @@
-"""Workspace drawer view-model (Knowledge, Memory, Tasks, Diffs/Approvals, Diagnostics)."""
+"""Workspace drawer view-model (Knowledge, Memory, Tasks, approvals, Diagnostics)."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ class WorkspaceVM(QObject):
     memorySuggestionsReady = Signal()  # Emitted from the suggestion worker thread; delivered queued.
     tasksChanged = Signal()
     approvalsChanged = Signal()
+    requestArrived = Signal(str, str)  # request_id and turn_id of a run in this window
     diagnosticsChanged = Signal()
     selectKnowledgeFolderRequested = Signal()
     codeEditChanged = Signal()
@@ -113,15 +114,18 @@ class WorkspaceVM(QObject):
         self._memory_suggestions: list[dict[str, Any]] = []
         self.memorySuggestionsReady.connect(self.refreshMemory)
 
-        # Tasks & Diffs/Approvals lists
         self._tasks: list[dict[str, Any]] = []
         self._approvals: list[dict[str, Any]] = []
+        # The editable content of each listed request, by request_id.
+        self.request_artifacts: dict[str, dict[str, Any]] = {}
         self._interrupted: list[dict[str, Any]] = []
 
         # Code edits: the folder is remembered, and one edit runs at a time
         saved = app_state.window_layout.get("code_folder") if app_state is not None else None
         self._code_folder: str = saved if isinstance(saved, str) else ""
         self._code_run_id: str = ""
+        # The folder of the current or last run, which a resumed run may have chosen instead of the user.
+        self._code_run_folder: str = ""
         self._code_stage: str = ""
         self._code_result: str = ""
         self._triage_run_id: str = ""
@@ -852,12 +856,22 @@ class WorkspaceVM(QObject):
         if problem:
             self._show_banner(problem, "warning")
             return False
+        self._submit_code_edit(goal.strip(), self._code_folder)
+        return True
+
+    def _submit_code_edit(self, goal: str, folder: str) -> None:
         self._code_stage, self._code_result = "Starting", ""
-        self._code_run_id = uuid4().hex
+        self._code_run_id, self._code_run_folder = uuid4().hex, folder
         self._context.adapter.submit_workspace_flow(
-            self._context.config, self._context.state, self._context.runtime,
-            Path(self._code_folder), goal.strip(), run_id=self._code_run_id)
+            self._context.config, self._context.state, self._context.runtime, Path(folder), goal,
+            run_id=self._code_run_id)
         self.codeEditChanged.emit()
+
+    def follow_code_edit(self, goal: str) -> bool:
+        """Start another edit in the folder of the last one, for a message that run did not take."""
+        if self._code_run_id or not Path(self._code_run_folder).is_dir() or self._busy_reason():
+            return False
+        self._submit_code_edit(goal, self._code_run_folder)
         return True
 
     def _busy_reason(self) -> str:
@@ -920,6 +934,16 @@ class WorkspaceVM(QObject):
                 self._approvals.insert(0, {
                     "requestId": request_id, "tool": item["tool"], "title": item["summary"],
                     "details": item["details"], "status": "pending", "expanded": True, "runId": item["run_id"]})
+                if item["artifact"]:
+                    self.request_artifacts[request_id] = json.loads(item["artifact"])
+        self._approvals_updated()
+
+    def _approvals_updated(self) -> None:
+        """Keep every open request and the last answered ones."""
+        answered = [item["requestId"] for item in self._approvals if item["status"] != "pending"][20:]
+        self._approvals = [item for item in self._approvals if item["requestId"] not in answered]
+        listed = {item["requestId"] for item in self._approvals}
+        self.request_artifacts = {key: value for key, value in self.request_artifacts.items() if key in listed}
         self.approvalsChanged.emit()
 
     def _refresh_chat(self, run_id: str) -> None:
@@ -935,7 +959,7 @@ class WorkspaceVM(QObject):
         elif isinstance(event, PermissionRequestedEvent):
             self._load_saved_runs()
             if any(item["requestId"] == event.request_id for item in self._approvals):
-                self._show_banner(f"Waiting for your approval in Diffs & Approvals: {event.summary}", "warning")
+                self._show_banner(f"Waiting for your approval in Artifacts: {event.summary}", "warning")
         elif isinstance(event, PermissionResolvedEvent):
             self._on_permission_resolved(event)
             self._load_saved_runs()
@@ -946,13 +970,13 @@ class WorkspaceVM(QObject):
             if isinstance(event, RunErrorEvent):
                 self._show_banner(f"A run outside this window stopped: {event.user_message}", "warning")
 
-    def _answer_saved_request(self, item: dict[str, Any], approved: bool) -> None:
+    def _answer_saved_request(self, item: dict[str, Any], approved: bool, changes: dict[str, Any] | None) -> None:
         """Record the answer to a request whose process has ended, then continue that run here."""
         problem = self._busy_reason()
         if problem:
             self._show_banner(problem, "warning")
             return
-        if self._context.adapter.decide_waiting(item["requestId"], approved) is None:
+        if self._context.adapter.decide_waiting(item["requestId"], approved, changes) is None:
             self._show_banner("This request was already answered.", "warning")
             self._load_saved_runs()
             return
@@ -967,6 +991,7 @@ class WorkspaceVM(QObject):
         chat = self._chat_vm if run["kind"] == "turn" else None
         if run["kind"] == "workspace":
             self._code_run_id, self._code_stage, self._code_result = run_id, "Resuming", ""
+            self._code_run_folder = run["checkpoint"]["request"]["root"]
             self.codeEditChanged.emit()
         elif run["kind"] == "mail_triage":
             self._triage_run_id = run_id
@@ -1195,7 +1220,10 @@ class WorkspaceVM(QObject):
         }
         self._approvals = [a for a in self._approvals if a["requestId"] != req_id]
         self._approvals.insert(0, entry)
-        self.approvalsChanged.emit()
+        if getattr(event, "artifact", None):
+            self.request_artifacts[req_id] = event.artifact
+        self._approvals_updated()
+        self.requestArrived.emit(req_id, str(getattr(event, "turn_id", "") or ""))
 
     @Slot(object)
     def _on_permission_resolved(self, event: Any) -> None:
@@ -1210,27 +1238,25 @@ class WorkspaceVM(QObject):
         if changed:
             self.approvalsChanged.emit()
 
-    @Slot(str)
-    def toggleApprovalDetails(self, request_id: str) -> None:
-        for item in self._approvals:
-            if item["requestId"] == request_id:
-                item["expanded"] = not item["expanded"]
-        self.approvalsChanged.emit()
-
     def _saved_request(self, request_id: str) -> dict[str, Any] | None:
         return next((item for item in self._approvals if item["requestId"] == request_id and item.get("runId")
                      and item["status"] == "pending"), None)
 
+    def answer_request(self, request_id: str, approved: bool, changes: dict[str, Any] | None = None) -> None:
+        """changes is what the user edited or left out of the request's artifact."""
+        if (saved := self._saved_request(request_id)) is not None:
+            self._answer_saved_request(saved, approved, changes)
+        elif self._context is None or not request_id:
+            return
+        elif approved:
+            self._context.adapter.approve_permission(request_id, "", changes)
+        else:
+            self._context.adapter.deny_permission(request_id)
+
     @Slot(str)
     def approveRequest(self, request_id: str) -> None:
-        if (saved := self._saved_request(request_id)) is not None:
-            self._answer_saved_request(saved, True)
-        elif self._context is not None and request_id:
-            self._context.adapter.approve_permission(request_id)
+        self.answer_request(request_id, True)
 
     @Slot(str)
     def rejectRequest(self, request_id: str) -> None:
-        if (saved := self._saved_request(request_id)) is not None:
-            self._answer_saved_request(saved, False)
-        elif self._context is not None and request_id:
-            self._context.adapter.deny_permission(request_id)
+        self.answer_request(request_id, False)

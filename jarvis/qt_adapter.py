@@ -27,6 +27,7 @@ from .runtime_events import (
     RunErrorEvent,
     RunStartedEvent,
     RuntimeEvent,
+    SteeringAppliedEvent,
     TokenDeltaEvent,
     ToolProgressEvent,
     VoiceDeviceEvent,
@@ -66,6 +67,7 @@ class QtRuntimeAdapter(QObject):
     voice_turn_completed = Signal(object)
     voice_device_changed = Signal(object)
     context_budget_updated = Signal(object)
+    steering_applied = Signal(object)
     # Events of runs in other Jarvis processes. They never reach the signals above, which describe this window's runs.
     remote_event = Signal(object)
 
@@ -162,6 +164,8 @@ class QtRuntimeAdapter(QObject):
             self.voice_device_changed.emit(event)
         elif isinstance(event, ContextBudgetEvent):
             self.context_budget_updated.emit(event)
+        elif isinstance(event, SteeringAppliedEvent):
+            self.steering_applied.emit(event)
 
     @Slot()
     def _on_about_to_quit(self) -> None:
@@ -261,8 +265,8 @@ class QtRuntimeAdapter(QObject):
     def follow_events(self, interval: float = 1.0) -> None:
         self.controller.follow_events(interval)
 
-    def decide_waiting(self, request_id: str, approved: bool) -> Any:
-        return self.controller.decide_waiting(request_id, approved)
+    def decide_waiting(self, request_id: str, approved: bool, changes: Any = None) -> Any:
+        return self.controller.decide_waiting(request_id, approved, changes=changes)
 
     def continue_run(self, run_id: str, *, config: Any, turns: Any, runtime: Any) -> RunHandle:
         return self.controller.continue_run(run_id, config=config, turns=turns, runtime=runtime)
@@ -409,13 +413,19 @@ class QtRuntimeAdapter(QObject):
 
     @Slot(str)
     @Slot(str, str)
-    def approve_permission(self, request_id: str, reason: str = "") -> bool:
-        return self.controller.approve_permission(request_id, reason=reason)
+    def approve_permission(self, request_id: str, reason: str = "", changes: Any = None) -> bool:
+        return self.controller.approve_permission(request_id, reason=reason, changes=changes)
 
     @Slot(str)
     @Slot(str, str)
     def deny_permission(self, request_id: str, reason: str = "") -> bool:
         return self.controller.deny_permission(request_id, reason=reason)
+
+    def steer(self, run_id: str, message_id: str, text: str) -> bool:
+        return self.controller.steer(run_id, message_id, text)
+
+    def unsteer(self, run_id: str, message_id: str) -> bool:
+        return self.controller.unsteer(run_id, message_id)
 
     @Slot(str)
     def cancel_run(self, run_id: str) -> bool:

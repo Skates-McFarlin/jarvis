@@ -81,7 +81,8 @@ class Outreach:
                    "max_body_words": max_words, "allow_links": allow_links == "true", "evidence": evidence}
         return context, mail_policy["product.name"], generation, task["revision"]
 
-    def draft(self, runtime, task_id, email, query=None, mode="fast"):
+    def draft(self, runtime, task_id, email, query=None, mode="fast", directions=()):
+        """directions are the user's own words about how to write, such as "make them shorter"."""
         knowledge = Knowledge(self.state) if query is not None else None
         self.memory.run()
         snapshot = self._snapshot(task_id, email, knowledge, query)
@@ -90,7 +91,9 @@ class Outreach:
         bounded["untrusted_boundary"] = {"source": "document", "trust": "untrusted"}
         payload = json.dumps(bounded, ensure_ascii=True)
         messages = [
-            message("system", ensure_untrusted_policy(INSTRUCTIONS)),
+            message("system", ensure_untrusted_policy(INSTRUCTIONS + (
+                "\nThe user added these directions. Follow them, and the newest one when they disagree:\n- "
+                + "\n- ".join(directions) if directions else ""))),
             message("user", "Draft request and evidence (JSON data):\n" + payload),
         ]
         assert_messages_isolated(messages)

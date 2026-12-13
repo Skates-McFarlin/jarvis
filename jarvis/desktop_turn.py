@@ -12,6 +12,7 @@ from .runtime import cut_off_text
 from .run_store import ApprovalPending
 from .runtime_events import EventEmitter
 from .state import _UNSET
+from .steering import Redirected, with_steering
 from .tool_flow import Receipt
 from .tool_schema import ToolError
 
@@ -97,6 +98,11 @@ class DesktopTurn:
         self.thread = Thread(target=self._run, args=(turns, online, evidence_query),
                              name="jarvis-desktop-turn", daemon=True)
         self.thread.start()
+
+    @property
+    def full_prompt(self):
+        """The request with everything the user added while it ran."""
+        return with_steering(self.prompt, self.run.steered) if self.run is not None else self.prompt
 
     def _chunk(self, value):
         with self.changed:
@@ -184,7 +190,7 @@ class DesktopTurn:
                          else cut_off_text(self.result.text) if getattr(self.result, "cut_off", False)
                          else None)
                 if saved is not None:
-                    turns.state.save_reference_turn(self.task_id, self.prompt, saved,
+                    turns.state.save_reference_turn(self.task_id, self.full_prompt, saved,
                                                     serialize_links(self.links),
                                                     parent_turn_id=self.parent_turn_id)
             if isinstance(self.result, Receipt):
@@ -231,6 +237,12 @@ class DesktopTurn:
                     )
         except ApprovalPending as exc:
             self.pending = exc
+        except Redirected as exc:
+            if not exc.saved:
+                turns.state.save_reference_turn(self.task_id, self.full_prompt, str(exc), [],
+                                                parent_turn_id=self.parent_turn_id)
+            if self._emitter is not None:
+                self._emitter.run_completed(status="redirected", text=str(exc))
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
             self.denied = getattr(exc, "code", None) == "confirmation_denied"

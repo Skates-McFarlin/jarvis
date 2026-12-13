@@ -20,7 +20,7 @@ from .errors import PersistenceError
 from .memory import SCHEMA as MEMORY_SCHEMA
 
 
-CURRENT_SQLITE_SCHEMA_VERSION = 3
+CURRENT_SQLITE_SCHEMA_VERSION = 4
 
 
 PHASE1_CORE_SCHEMA = """
@@ -159,6 +159,13 @@ UPDATE project_metadata SET schema_version=3, updated_at=CURRENT_TIMESTAMP;
 """
 
 
+V4_EDITABLE_APPROVALS_SCHEMA = """
+ALTER TABLE permission_records ADD COLUMN artifact TEXT;
+ALTER TABLE permission_records ADD COLUMN changes TEXT;
+UPDATE project_metadata SET schema_version=4, updated_at=CURRENT_TIMESTAMP;
+"""
+
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
@@ -245,10 +252,15 @@ def _apply_v3_durable_runs(db: sqlite3.Connection) -> None:
     _exec_sql_script(db, V3_DURABLE_RUNS_SCHEMA)
 
 
+def _apply_v4_editable_approvals(db: sqlite3.Connection) -> None:
+    _exec_sql_script(db, V4_EDITABLE_APPROVALS_SCHEMA)
+
+
 DEFAULT_SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(1, "v1_phase1_baseline", _apply_v1_phase1_baseline),
     MigrationStep(2, "v2_hardening_metadata_permissions_recovery", _apply_v2_hardening),
     MigrationStep(3, "v3_durable_runs_events_steps", _apply_v3_durable_runs),
+    MigrationStep(4, "v4_editable_approvals", _apply_v4_editable_approvals),
 )
 
 

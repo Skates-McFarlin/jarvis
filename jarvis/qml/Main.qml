@@ -359,7 +359,10 @@ ApplicationWindow {
                     visible: AppState.drawerOpen || width > 0
                     Layout.minimumWidth: 0
                     // The width the user chose, narrowed when the window cannot fit it beside the chat.
-                    Layout.preferredWidth: AppState.drawerOpen
+                    // In a narrow window the Artifacts pane takes the chat's place instead of sharing the space.
+                    Layout.preferredWidth: AppState.drawerOpen && AppState.activeWorkspaceTab === "artifacts" && root.isCompactWidth
+                                           ? root.width - Theme.railWidth
+                                           : AppState.drawerOpen
                                            ? Math.max(240, Math.min(AppState.drawerWidth,
                                                                     root.width - dockedSidebar.width - Theme.railWidth - 360))
                                            : 0

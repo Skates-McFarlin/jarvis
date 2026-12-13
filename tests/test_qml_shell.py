@@ -208,7 +208,7 @@ def test_responsive_breakpoints_and_theme_modes(qml_session, qapp: QApplication)
         qapp.processEvents()
         assert qml_session.app_state.themeMode == theme
 
-    for tab in ("knowledge", "memory", "tasks", "diffs", "diagnostics"):
+    for tab in ("knowledge", "memory", "tasks", "artifacts", "diagnostics"):
         qml_session.app_state.openWorkspaceTab(tab)
         qapp.processEvents()
         assert qml_session.app_state.activeWorkspaceTab == tab
@@ -394,7 +394,7 @@ def test_right_drawer_and_sidebar_actually_open_and_reopen(qml_session, qapp: QA
     assert qml_session.app_state.drawerOpen is False
 
     # Clicking every right-hand menu tab must actually make rightDrawer visible with width > 0
-    for tab in ("knowledge", "memory", "tasks", "diffs", "diagnostics"):
+    for tab in ("knowledge", "memory", "tasks", "artifacts", "diagnostics"):
         qml_session.app_state.openWorkspaceTab(tab)
         assert _wait_until(lambda: bool(right_drawer.property("visible")) and float(right_drawer.property("width")) > 100.0)
         assert qml_session.app_state.activeWorkspaceTab == tab

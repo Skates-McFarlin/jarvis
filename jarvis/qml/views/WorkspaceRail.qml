@@ -31,7 +31,7 @@ Rectangle {
                 { id: "knowledge", icon: "knowledge", tip: "Knowledge & Citations" },
                 { id: "memory", icon: "memory", tip: "Persistent Memory" },
                 { id: "tasks", icon: "tasks", tip: "Tasks & Agent Runs" },
-                { id: "diffs", icon: "diffs", tip: "Diffs & Approvals" },
+                { id: "artifacts", icon: "artifacts", tip: "Artifacts: Diffs, Drafts & Lists" },
                 { id: "diagnostics", icon: "diagnostics", tip: "Hardware & Diagnostics" }
             ]
 
@@ -64,9 +64,9 @@ Rectangle {
                     onClicked: AppState.openWorkspaceTab(modelData.id)
                 }
 
-                // Pending approvals badge dot on Diffs icon
+                // Pending approvals badge dot on the Artifacts icon
                 Rectangle {
-                    visible: modelData.id === "diffs" && WorkspaceVM.pendingApprovalCount > 0
+                    visible: modelData.id === "artifacts" && WorkspaceVM.pendingApprovalCount > 0
                     width: 8
                     height: 8
                     radius: 4

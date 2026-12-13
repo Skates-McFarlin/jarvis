@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 from .app_context import ShellContext
 from .qml_bridge.app_state import AppState
+from .qml_bridge.artifact_vm import ArtifactVM
 from .qml_bridge.chat_vm import ChatVM
 from .qml_bridge.composer_vm import ComposerVM
 from .qml_bridge.knowledge_auto_sync import KnowledgeAutoSync
@@ -118,6 +119,7 @@ class QmlShellSession:
     chat_vm: ChatVM
     composer_vm: ComposerVM
     workspace_vm: WorkspaceVM
+    artifact_vm: ArtifactVM
     overlay_vm: OverlayVM
     quick_vm: QuickVM
     tray: JarvisSystemTray | None = None
@@ -230,6 +232,8 @@ def create_qml_shell(
     composer_vm = ComposerVM(context=context, app_state=app_state, chat_vm=chat_vm)
 
     workspace_vm = WorkspaceVM(context=context, app_state=app_state, chat_vm=chat_vm)
+    composer_vm.follow_code_edit = workspace_vm.follow_code_edit
+    artifact_vm = ArtifactVM(context=context, app_state=app_state, chat_vm=chat_vm, workspace_vm=workspace_vm)
     overlay_vm = OverlayVM(context=context, app_state=app_state, chat_vm=chat_vm, composer_vm=composer_vm)
     quick_vm = QuickVM(context=context, app_state=app_state, chat_vm=chat_vm, overlay_vm=overlay_vm)
 
@@ -238,6 +242,7 @@ def create_qml_shell(
     engine.setExternalSingletonInstance("Jarvis.Bridge", "ChatVM", chat_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "ComposerVM", composer_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "WorkspaceVM", workspace_vm)
+    engine.setExternalSingletonInstance("Jarvis.Bridge", "ArtifactVM", artifact_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "OverlayVM", overlay_vm)
     engine.setExternalSingletonInstance("Jarvis.Bridge", "QuickVM", quick_vm)
 
@@ -375,6 +380,7 @@ def create_qml_shell(
         chat_vm=chat_vm,
         composer_vm=composer_vm,
         workspace_vm=workspace_vm,
+        artifact_vm=artifact_vm,
         overlay_vm=overlay_vm,
         quick_vm=quick_vm,
         tray=tray,

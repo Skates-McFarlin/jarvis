@@ -77,6 +77,16 @@ class PermissionRequestedEvent(RuntimeEvent):
     risk_confidence: float | None = None
     gate_notes: tuple[str, ...] = ()
     requires_confirmation: bool = True
+    # The content as an object the user can edit before approving. See artifacts.py.
+    artifact: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SteeringAppliedEvent(RuntimeEvent):
+    """The run took messages the user sent while it worked."""
+
+    message_ids: tuple[str, ...] = ()
+    texts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -303,7 +313,8 @@ class EventEmitter:
                              risk_level: str | None = None,
                              risk_confidence: float | None = None,
                              gate_notes: tuple[str, ...] = (),
-                             requires_confirmation: bool = True) -> PermissionRequestedEvent:
+                             requires_confirmation: bool = True,
+                             artifact: dict[str, Any] | None = None) -> PermissionRequestedEvent:
         return self.emit(PermissionRequestedEvent(
             turn_id=self.turn_id,
             run_id=self.run_id,
@@ -319,6 +330,16 @@ class EventEmitter:
             risk_confidence=risk_confidence,
             gate_notes=tuple(gate_notes),
             requires_confirmation=bool(requires_confirmation),
+            artifact=artifact,
+        ))
+
+    def steering_applied(self, taken: list[tuple[str, str]]) -> SteeringAppliedEvent:
+        return self.emit(SteeringAppliedEvent(
+            turn_id=self.turn_id,
+            run_id=self.run_id,
+            sequence=self.next_sequence(),
+            message_ids=tuple(message_id for message_id, _ in taken),
+            texts=tuple(text for _, text in taken),
         ))
 
     def gate_audit(
@@ -471,6 +492,8 @@ class PermissionDecision:
     request_id: str
     decision: PermissionChoice
     reason: str = ""
+    # What the user changed in the artifact before approving it.
+    changes: dict[str, Any] | None = None
 
     @property
     def approved(self) -> bool:
@@ -517,7 +540,10 @@ class PermissionGate:
         cancel: threading.Event | None = None,
         timeout: float | None = None,
         request_id: str | None = None,
+        artifact: dict[str, Any] | None = None,
+        withdraw: Callable[[], bool] | None = None,
     ) -> PermissionDecision:
+        """withdraw ends the wait without an answer once it returns True, as when the user redirects the run."""
         request_id = request_id or uuid4().hex
         with self._cond:
             if idempotency_key is not None and idempotency_key in self._idempotency:
@@ -543,6 +569,7 @@ class PermissionGate:
             risk_confidence=risk_confidence,
             gate_notes=tuple(gate_notes),
             requires_confirmation=bool(requires_confirmation),
+            artifact=artifact,
         )
 
         deadline = None if timeout is None else (time.monotonic() + timeout)
@@ -553,6 +580,9 @@ class PermissionGate:
                     break
                 if cancel is not None and cancel.is_set():
                     pending.decision = PermissionDecision(request_id, "canceled", "Run canceled.")
+                    break
+                if withdraw is not None and withdraw():
+                    pending.decision = PermissionDecision(request_id, "canceled", "Replaced after your message.")
                     break
                 wait_for = 0.05
                 if deadline is not None:
@@ -571,14 +601,15 @@ class PermissionGate:
         emitter.permission_resolved(request_id, decision.decision, decision.reason, tool_call_id=tool_call_id)
         return decision
 
-    def resolve(self, request_id: str, *, approved: bool, reason: str = "") -> bool:
+    def resolve(self, request_id: str, *, approved: bool, reason: str = "",
+                changes: dict[str, Any] | None = None) -> bool:
         """Resolve a pending permission request once. Duplicate calls are safe no-ops."""
         with self._cond:
             pending = self._pending.get(request_id)
             if pending is None or pending.decision is not None:
                 return False
             choice: PermissionChoice = "approved" if approved else "denied"
-            pending.decision = PermissionDecision(request_id, choice, reason)
+            pending.decision = PermissionDecision(request_id, choice, reason, changes if approved else None)
             self._cond.notify_all()
             return True
 

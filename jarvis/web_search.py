@@ -1,7 +1,6 @@
 """Read-only search providers, page extraction, and per-turn evidence collection."""
 
 import json
-import os
 import re
 import time
 import unicodedata
@@ -21,7 +20,6 @@ from .public_http import HttpReply, PublicHTTP, check_cancel, denied, public_url
 from .tool_schema import Strict, ToolError
 
 
-BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 EXA_ENDPOINT = "https://mcp.exa.ai/mcp"
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain")
 REDIRECTS = {301, 302, 303, 307, 308}
@@ -95,37 +93,29 @@ def safe_date(value):
     return None
 
 
-def brave_token():
-    return (os.environ.get("BRAVE_SEARCH_API_KEY") or os.environ.get("BRAVE_API_KEY") or "").strip()
-
-
-def resolve_provider(name):
+def resolve_provider(name, brave=False):
     """Use Brave when a key is set, otherwise Exa's keyless endpoint."""
-    return ("brave" if brave_token() else "exa") if name == "auto" else name
+    return ("brave" if brave else "exa") if name == "auto" else name
 
 
 class BraveSearch:
-    def __init__(self, transport):
-        self.transport = transport
+    """Brave Search, sent by the credential process that holds the key."""
+
+    def __init__(self, credentials):
+        self.credentials = credentials
 
     def search(self, query, *, count, deadline, cancel):
-        token = brave_token()
-        if not token:
-            raise ToolError("missing_credentials", "Set BRAVE_SEARCH_API_KEY in the environment.")
-        if token in query:
-            raise ToolError("private_query", "Use a public query without credentials.")
-        response = self.transport.request(
-            BRAVE_ENDPOINT, deadline=deadline, cancel=cancel, limit=262144, method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json", "X-Subscription-Token": token},
-            body=json.dumps({"q": query, "count": count, "safesearch": "strict", "result_filter": ["web"],
-                             "text_decorations": False, "spellcheck": False}).encode(), media=("application/json",),
-        )
-        if response.status != 200:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ToolError("timeout", "The web request budget expired.")
+        reply = self.credentials.call("brave", "search", {"query": query, "count": count, "seconds": min(seconds, 60.0)},
+                                      deadline=deadline, cancel=cancel)
+        if reply["status"] != 200:
             code = {401: "provider_auth", 403: "provider_auth", 422: "provider_rejected",
-                    429: "provider_rate_limit"}.get(response.status, "provider_failed")
+                    429: "provider_rate_limit"}.get(reply["status"], "provider_failed")
             raise ToolError(code, "Brave Search did not return results.")
         try:
-            data = json.loads(response.body)
+            data = json.loads(reply["body"])
             web = data.get("web")
             rows = [] if web is None else web["results"]
             if not isinstance(rows, list):
@@ -361,13 +351,13 @@ class WebSearch:
             self.settings = SearchSettings.model_validate(config.search)
         except ValidationError:
             raise JarvisError("Check the [search] provider and budget settings in TOML.") from None
-        self.name = resolve_provider(self.settings.provider)
+        self.name = resolve_provider(self.settings.provider, config.credentials.source("brave") is not None)
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.transport = transport or PublicHTTP()
         self.provider = provider
         self.system_one = system_one
         if provider is None and self.name == "brave":
-            self.provider = BraveSearch(self.transport)
+            self.provider = BraveSearch(config.credentials)
         elif provider is None and self.name == "exa":
             self.provider = ExaSearch(self.transport)
         elif provider is None and self.name == "fixture":

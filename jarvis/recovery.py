@@ -244,7 +244,7 @@ class RunJournal:
 
     def _drop_resume_data(self, db: Any, run_id: str) -> None:
         db.execute("DELETE FROM run_steps WHERE run_id=?", (run_id,))
-        db.execute("UPDATE permission_records SET details='' WHERE run_id=? AND project=?",
+        db.execute("UPDATE permission_records SET details='', artifact=NULL, changes=NULL WHERE run_id=? AND project=?",
                    (run_id, self.state.project))
         db.execute("""UPDATE permission_records SET decision='canceled', reason='The run ended.',
                       resolved_at=CURRENT_TIMESTAMP WHERE run_id=? AND project=? AND decision='pending'""",
@@ -279,32 +279,35 @@ class RunJournal:
         details: str = "",
         fingerprint: str | None = None,
         parked: bool = False,
+        artifact: dict[str, Any] | None = None,
     ) -> None:
         """Store a request before anyone is asked. A parked run gives up its owner and waits for a decision."""
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             db.execute(
                 """INSERT OR REPLACE INTO permission_records(
                        request_id, project, task_id, run_id, tool, summary, decision, reason, idempotency_key,
-                       details, fingerprint
-                   ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)""",
+                       details, fingerprint, artifact
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?)""",
                 (request_id, self.state.project, task_id, run_id, tool, summary, idempotency_key, details,
-                 fingerprint),
+                 fingerprint, json.dumps(artifact, ensure_ascii=False) if artifact is not None else None),
             )
             db.execute("""UPDATE workflow_runs SET status='awaiting_approval', updated_at=CURRENT_TIMESTAMP,
                           owner=CASE WHEN ? THEN NULL ELSE owner END
                           WHERE run_id=? AND project=? AND status IN ('running', 'awaiting_approval')""",
                        (int(parked), run_id, self.state.project))
 
-    def record_permission_resolved(self, request_id: str, decision: str, reason: str = "") -> dict[str, Any] | None:
+    def record_permission_resolved(self, request_id: str, decision: str, reason: str = "",
+                                   changes: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Record the first decision for a request. Return the request, or None when it was already decided."""
         if decision not in {"approved", "denied", "canceled"}:
             decision = "canceled"
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             changed = db.execute(
                 """UPDATE permission_records
-                   SET decision=?, reason=?, resolved_at=CURRENT_TIMESTAMP
+                   SET decision=?, reason=?, changes=?, resolved_at=CURRENT_TIMESTAMP
                    WHERE request_id=? AND project=? AND decision='pending'""",
-                (decision, reason, request_id, self.state.project),
+                (decision, reason, json.dumps(changes, ensure_ascii=False) if changes else None, request_id,
+                 self.state.project),
             ).rowcount
             row = db.execute("SELECT * FROM permission_records WHERE request_id=? AND project=?",
                              (request_id, self.state.project)).fetchone()

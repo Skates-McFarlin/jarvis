@@ -12,14 +12,14 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..model_registry import ModelTuningConfig, infer_model_source
 from ..model_switcher import NoOpBackendLifecycle
-from .window_layout import DRAWER_RANGE, SIDEBAR_RANGE, WindowLayoutStore, clamp_width
+from .window_layout import ARTIFACTS_RANGE, DRAWER_RANGE, SIDEBAR_RANGE, WindowLayoutStore, clamp_width
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
 
 _LAYOUT_MODES = ("compact", "standard", "expanded")
 _THEME_MODES = ("dark", "light", "high_contrast")
-_WORKSPACE_TABS = ("knowledge", "memory", "tasks", "diffs", "diagnostics")
+_WORKSPACE_TABS = ("knowledge", "memory", "tasks", "artifacts", "diagnostics")
 
 
 def format_relative_time(iso_ts: str) -> str:
@@ -138,6 +138,8 @@ class AppState(QObject):
         self.window_layout = WindowLayoutStore(state_dir)
         self._sidebar_width = clamp_width(self.window_layout.get("sidebar_width"), SIDEBAR_RANGE, 264)
         self._drawer_width = clamp_width(self.window_layout.get("drawer_width"), DRAWER_RANGE, 340)
+        # Diffs and tables need more room than the other panels, so that pane keeps its own width.
+        self._artifacts_width = clamp_width(self.window_layout.get("artifacts_width"), ARTIFACTS_RANGE, 560)
 
         self._banner_timer = QTimer(self)
         self._banner_timer.setSingleShot(True)
@@ -670,7 +672,7 @@ class AppState(QObject):
 
     @Property(int, notify=panelWidthsChanged)
     def drawerWidth(self) -> int:
-        return self._drawer_width
+        return self._artifacts_width if self._active_workspace_tab == "artifacts" else self._drawer_width
 
     @Property(int, constant=True)
     def sidebarMaxWidth(self) -> int:
@@ -689,15 +691,21 @@ class AppState(QObject):
 
     @Slot(int)
     def setDrawerWidth(self, width: int) -> None:
-        value = clamp_width(width, DRAWER_RANGE, self._drawer_width)
-        if value != self._drawer_width:
+        artifacts = self._active_workspace_tab == "artifacts"
+        value = clamp_width(width, ARTIFACTS_RANGE if artifacts else DRAWER_RANGE, self.drawerWidth)
+        if value == self.drawerWidth:
+            return
+        if artifacts:
+            self._artifacts_width = value
+        else:
             self._drawer_width = value
-            self.panelWidthsChanged.emit()
+        self.panelWidthsChanged.emit()
 
     @Slot()
     def savePanelWidths(self) -> None:
         """Called when a drag ends, so the file is written once per drag."""
-        self.window_layout.update({"sidebar_width": self._sidebar_width, "drawer_width": self._drawer_width})
+        self.window_layout.update({"sidebar_width": self._sidebar_width, "drawer_width": self._drawer_width,
+                                   "artifacts_width": self._artifacts_width})
 
     @Slot()
     def toggleSidebar(self) -> None:
@@ -714,14 +722,20 @@ class AppState(QObject):
     @Slot(str)
     def openWorkspaceTab(self, tab: str) -> None:
         normalized = tab.strip().lower()
-        if normalized not in _WORKSPACE_TABS:
-            return
         if self._drawer_open and self._active_workspace_tab == normalized:
             self.setDrawerOpen(False)
+        else:
+            self.showWorkspaceTab(normalized)
+
+    @Slot(str)
+    def showWorkspaceTab(self, tab: str) -> None:
+        """Open a panel, or leave it open when it already is."""
+        if tab not in _WORKSPACE_TABS:
             return
-        if self._active_workspace_tab != normalized:
-            self._active_workspace_tab = normalized
+        if self._active_workspace_tab != tab:
+            self._active_workspace_tab = tab
             self.activeWorkspaceTabChanged.emit()
+            self.panelWidthsChanged.emit()
         self.setDrawerOpen(True)
 
     @Slot(str)

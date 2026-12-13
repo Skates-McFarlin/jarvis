@@ -1,6 +1,7 @@
 """The workspace objective's inspect, review, apply, and verification workflow."""
 
 import base64
+import codecs
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from itertools import dropwhile
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
+from . import artifacts
 from .cancellation import check_turn
 from .config import JarvisError
 from .core import message
@@ -59,6 +61,7 @@ Inspect each changed or deleted line first. Use small exact replacements and pre
 Use creates only for brand-new files. Propose python_source_check for Python changes, and run_checks
 for safe test/lint commands to execute after approval. Other commands go in manual_checks.
 If previous_check_failure is present, inspect the failing code and propose a targeted fix.
+If user_updates is present, the user sent those directions while you worked. Follow them over the goal, newest first.
 If no grounded fix is possible, return empty edits/creates/deletes and explain. Never say checks have run."""
 
 
@@ -127,14 +130,50 @@ class Preview:
     def diff(self):
         return "".join(item.diff() for item in (*self.edits, *self.creates, *self.deletes))
 
-    def display(self):
+    @property
+    def checks_text(self):
         checks = (
             ([CHECK_DESCRIPTION] if self.source_check else [])
             + [subprocess.list2cmdline(command) + "  [runs on approval]" for command in self.run_checks]
             + [subprocess.list2cmdline(command) + "  [manual]" for command in self.manual]
         )
-        return f"{self.summary}\n\n{self.diff or 'No edits proposed.'}\n\nProject checks\n" + (
-            "\n".join(checks) if checks else "No checks proposed.")
+        return "Project checks\n" + ("\n".join(checks) if checks else "No checks proposed.")
+
+    def display(self):
+        return f"{self.summary}\n\n{self.diff or 'No edits proposed.'}\n\n{self.checks_text}"
+
+    def artifact(self, folder):
+        """The proposal as an object the user can edit."""
+        def text(data):
+            return decode(data).replace("\r\n", "\n")
+        return {"kind": "diff", "name": str(folder), "note": self.checks_text, "items": [
+            *({"path": item.path, "change": "edit", "before": text(item.base), "after": text(item.patched)}
+              for item in self.edits),
+            *({"path": item.path, "change": "create", "before": "", "after": text(item.content)}
+              for item in self.creates),
+            *({"path": item.path, "change": "delete", "before": text(item.base), "after": ""}
+              for item in self.deletes)]}
+
+    def revised(self, changes):
+        """The proposal with the files the user left out removed and their edits applied."""
+        if not changes:
+            return self
+        edits, creates, deletes = [], [], []
+        files = (*self.edits, *self.creates, *self.deletes)
+        for index, fields in artifacts.revise(self.artifact(""), changes).items():
+            item, after = files[index], fields.get("after")
+            if isinstance(item, Edit):
+                if after is not None:
+                    newline = "\r\n" if b"\r\n" in item.base else "\n"
+                    encoding = "utf-8-sig" if item.base.startswith(codecs.BOM_UTF8) else "utf-8"
+                    item = replace(item, patched=after.replace("\n", newline).encode(encoding))
+                if item.patched != item.base:
+                    edits.append(item)
+            elif isinstance(item, Create):
+                creates.append(item if after is None else replace(item, content=after.encode("utf-8")))
+            else:
+                deletes.append(item)
+        return replace(self, edits=tuple(edits), creates=tuple(creates), deletes=tuple(deletes))
 
     def pack(self):
         """The whole proposal as JSON values, with exact file bytes."""
@@ -168,14 +207,14 @@ class Outcome:
     checks: list = field(default_factory=list)
     diff: str = ""
 
-    def display(self):
+    def display(self, *, diff=True):
         checks = []
         for item in self.checks:
             code = f" (exit {item['exit_code']})" if "exit_code" in item else ""
             checks.append(f"{item['name']} — {item['status']}{code}\n{item.get('output', '')}".rstrip())
         return (f"{self.detail}\n\nFiles edited\n" + ("\n".join(self.landed) or "None")
                 + "\n\nProject checks\n" + ("\n".join(checks) or "None ran.")
-                + ("\n\nApplied diff\n" + self.diff if self.diff else ""))
+                + ("\n\nApplied diff\n" + self.diff if diff and self.diff else ""))
 
 
 class InspectionDeadline:
@@ -210,6 +249,8 @@ class Workspace:
         self.fix_round = saved["fix_round"] if saved else 0
         self._last_failure = saved["failure"] if saved else None
         self.attempt = saved["attempt"] if saved else uuid4().hex
+        # The inspection step where the current step budget began. A message from the user starts a new one.
+        self.budget_from = saved.get("budget_from", 0) if saved else 0
         self.preview = Preview.unpack(saved["preview"]) if saved and saved["preview"] else None
         if saved:
             self.task = saved["task"]
@@ -222,7 +263,7 @@ class Workspace:
     def _save(self):
         self.run.put("workspace", {
             "task": self.task, "attempt": self.attempt, "fix_round": self.fix_round, "history": self.history,
-            "failure": self._last_failure, "applying": self.applying,
+            "failure": self._last_failure, "applying": self.applying, "budget_from": self.budget_from,
             "observed": {name: [digest, sorted(lines)] for name, (digest, lines) in self.folder.observed.items()},
             "preview": self.preview.pack() if self.preview is not None else None,
         })
@@ -252,12 +293,16 @@ class Workspace:
         details = f"No reviewable proposal was produced within {max_steps} inspection steps."
         prefix = f"Fixing workspace (round {self.fix_round})" if failure_context else "Inspecting workspace"
         try:
-            for step in range(len(history) + 1, max_steps + 1):
+            while len(history) < self.budget_from + max_steps or self.run.steering.pending():
                 check_turn(self.cancel)
                 if deadline.expired():
                     raise ToolError("timeout", "Workspace inspection exceeded its time budget.")
+                if self.run.take_steering():
+                    self.budget_from = len(history)
+                    deadline = InspectionDeadline(self.cancel, timeout_s)
+                    self._save()
                 context = self.context(history, failure_context=failure_context, max_bytes=history_bytes)
-                on_progress(f"{prefix} · step {step} of {max_steps}")
+                on_progress(f"{prefix} · step {len(history) + 1 - self.budget_from} of {max_steps}")
                 messages = [message("system", ensure_untrusted_policy(INSTRUCTIONS)), message("user", context)]
                 assert_messages_isolated(messages)
                 result = self.runtime.generate(
@@ -285,6 +330,9 @@ class Workspace:
                     args, _ = heal_arguments(name, json.dumps(arguments))
                     answer = self.dispatch(name, args)
                     self.state.log_tool(self.task, self.attempt, "outcome", "workspace", (name,), "ok")
+                    if isinstance(answer, Preview) and self.run.steering.pending():
+                        answer = {"detail": "Not shown to the user, who sent new directions first. Propose again.",
+                                  "summary": answer.summary}
                     if isinstance(answer, Preview):
                         self.preview = answer
                         self._record("Awaiting workspace approval.", status="waiting")
@@ -323,11 +371,25 @@ class Workspace:
         self.preview = None
         self.outcome = None
         self.history = []
+        self.budget_from = 0
         self.applying = False
         self.folder.observed.clear()
         self._record(f"Inspecting workspace for fix round {self.fix_round}.", status="active")
         self._save()
         return self.propose(on_progress, failure_context=self._last_failure)
+
+    def propose_again(self, on_progress=lambda _: None):
+        """Replace a proposal that waits for approval after the user sent new directions."""
+        if self.preview is None or self.outcome is not None:
+            raise ToolError("no_preview", "There is no pending proposal to replace.")
+        self.history.append({"action": "workspace_plan", "arguments": {}, "result": {
+            "detail": "The user saw this proposal and sent new directions instead of approving it.",
+            "diff": self.preview.diff[:1600], "summary": self.preview.summary}})
+        self.preview = None
+        self.attempt = uuid4().hex
+        self._record("Changing the proposal after a message from the user.", status="active")
+        self._save()
+        return self.propose(on_progress, failure_context=self._last_failure if self.fix_round else None)
 
     def context(self, history, *, failure_context=None, max_bytes=4400):
         used = 0
@@ -344,6 +406,8 @@ class Workspace:
             "untrusted_boundary": {"source": "tool_output", "trust": "untrusted"},
             "recent_tool_results": evidence[::-1],
         }
+        if self.run.steered:
+            payload["user_updates"] = self.run.steered[::-1][:4]
         if failure_context:
             payload["previous_check_failure"] = sanitize_untrusted_payload(failure_context)
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -523,12 +587,13 @@ class Workspace:
             clip=True,
         )
 
-    def apply(self, on_progress=lambda _: None):
+    def apply(self, on_progress=lambda _: None, *, changes=None):
+        """Apply the approved proposal with the user's changes to it. An interrupted apply needs the same changes."""
         resumed = self.applying
         if (self.preview is None or self.outcome is not None
                 or self.state.status(self.task)["status"] not in ({"waiting", "active"} if resumed else {"waiting"})):
             raise ToolError("no_preview", "There is no pending workspace proposal to apply.")
-        preview = self.preview
+        preview = self.preview.revised(changes)
         self._record("Workspace proposal approved.", status="active")
         self.applying = True
         self._save()

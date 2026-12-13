@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
 from ..app_context import ShellContext
 from ..config import JarvisError
+from ..steering import with_steering
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
@@ -28,12 +29,19 @@ _ROLES = (
     {"id": "spec_prep", "label": "Spec Prep", "tag": "@spec_prep"},
 )
 _ROLE_IDS = tuple(r["id"] for r in _ROLES)
+# Runs that go on while the user chats.
+_BACKGROUND_KINDS = ("knowledge_sync", "model_switch")
 
 
 @QmlElement
 @QmlSingleton
 class ComposerVM(QObject):
-    """View-model for the unified floating composer dock."""
+    """View-model for the unified floating composer dock.
+
+    A message sent while a run works waits in a queue. "redirect" messages also go to that run, which takes them
+    between its steps. The queue keeps every message until the run reports that it took it, so anything the run ends
+    without is sent as the next message.
+    """
 
     textChanged = Signal()
     modeChanged = Signal()
@@ -41,6 +49,7 @@ class ComposerVM(QObject):
     attachmentsChanged = Signal()
     isBusyChanged = Signal()
     editingChanged = Signal()
+    queueChanged = Signal()
     voiceRequested = Signal()
     screenshotRequested = Signal()
     attachFileRequested = Signal()
@@ -64,6 +73,16 @@ class ComposerVM(QObject):
         self._active_turn_id: str | None = None
         self._editing_turn: int = -1  # saved turn the next send replaces
         self._editing_task: int = -1
+        # Messages waiting for the current run, oldest first.
+        self._queue: list[dict[str, Any]] = []
+        # The chat each typed turn belongs to, and the turns sent to a chat that is not open.
+        self._turn_tasks: dict[str, int] = {}
+        self._elsewhere: set[str] = set()
+        # Starts another code edit in the folder of the last one. Set by the window.
+        self.follow_code_edit: Callable[[str], bool] | None = None
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.timeout.connect(self._send_next)
 
         if self._app_state is not None:
             self._app_state.runtimeStatusChanged.connect(self.isBusyChanged.emit)
@@ -72,6 +91,13 @@ class ComposerVM(QObject):
             self._chat_vm.editFailed.connect(self._on_edit_failed)
             self._chat_vm.activeTaskIdChanged.connect(self._on_chat_changed)
             self._chat_vm.regenerateRequested.connect(self._on_regenerate_requested)
+            self._chat_vm.conversationDeleted.connect(self._on_conversation_deleted)
+        adapter = getattr(context, "adapter", None)
+        if adapter is not None:
+            adapter.steering_applied.connect(self._on_steering_applied)
+            adapter.run_completed.connect(self._on_run_completed)
+            adapter.run_canceled.connect(self._on_run_stopped)
+            adapter.run_error.connect(self._on_run_error)
 
     # -- Properties --------------------------------------------------------
 
@@ -115,6 +141,11 @@ class ComposerVM(QObject):
     @Property(bool, notify=editingChanged)
     def isEditing(self) -> bool:
         return self._editing_turn >= 0
+
+    @Property("QVariantList", notify=queueChanged)
+    def queue(self) -> list[dict[str, str]]:
+        """Messages that wait for the current run."""
+        return [{"id": item["id"], "text": item["text"], "kind": item["kind"]} for item in self._queue]
 
     # -- Slots -------------------------------------------------------------
 
@@ -167,6 +198,15 @@ class ComposerVM(QObject):
 
     @Slot()
     def send(self) -> None:
+        """Send the message, or redirect the run that is working."""
+        self._send("redirect")
+
+    @Slot()
+    def sendAfter(self) -> None:
+        """Send the message, or keep it until the run that is working has finished."""
+        self._send("follow_up")
+
+    def _send(self, kind: str) -> None:
         prompt = self._text.strip()
         if not prompt and not self._attachments:
             return
@@ -185,7 +225,134 @@ class ComposerVM(QObject):
         self.textChanged.emit()
         self.attachmentsChanged.emit()
         self._stop_editing()
-        self._submit(prompt, replaces, edited=True)
+        if replaces < 0 and (self._queue or self._working_runs()):
+            self._enqueue(prompt, kind)
+        else:
+            self._submit(prompt, replaces, edited=True)
+
+    # -- Messages sent while a run works -----------------------------------
+
+    def _working_runs(self) -> list[Any]:
+        if self._context is None or self._context.adapter is None:
+            return []
+        return [run for run in self._context.adapter.active_runs() if run.kind not in _BACKGROUND_KINDS]
+
+    def _run_to_steer(self) -> Any | None:
+        """The run the user is looking at: the reply in the open chat, or the code edit in the Artifacts pane."""
+        runs = self._working_runs()
+        for run in runs:
+            task = self._turn_tasks.get(run.turn_id)
+            shown = self._chat_vm is not None and self._chat_vm.transcriptModel.row_for_turn(run.turn_id) >= 0
+            if run.kind in ("turn", "screen_review") and (
+                    shown if task is None else task == self._chat_vm.activeTaskId):
+                return run
+        return next((run for run in runs if run.kind == "workspace"), None)
+
+    def _enqueue(self, text: str, kind: str) -> None:
+        run = self._run_to_steer()
+        item = {"id": uuid4().hex, "text": text, "kind": kind, "run_id": run.run_id if run is not None else "",
+                "code_edit": run is not None and run.kind == "workspace" and kind == "redirect",
+                "task": self._chat_vm.activeTaskId if self._chat_vm is not None else -1,
+                "mode": _MODE_TO_RUNTIME.get(self._mode, "fast")}
+        self._queue.append(item)
+        # A run that cannot take it leaves it here, so it is sent when the run ends.
+        item["offered"] = (kind == "redirect" and run is not None
+                           and self._context.adapter.steer(run.run_id, item["id"], text))
+        self.queueChanged.emit()
+        self._drain_timer.start(0)
+
+    def _take_back(self, message_id: str) -> str | None:
+        """Remove a waiting message, unless its run just took it."""
+        item = next((item for item in self._queue if item["id"] == message_id), None)
+        if item is None or item["offered"] and not self._context.adapter.unsteer(item["run_id"], message_id):
+            return None
+        self._queue.remove(item)
+        self.queueChanged.emit()
+        return item["text"]
+
+    @Slot(str)
+    def removeQueued(self, message_id: str) -> None:
+        self._take_back(message_id)
+
+    @Slot(str)
+    def editQueued(self, message_id: str) -> None:
+        text = self._take_back(message_id)
+        if text is not None:
+            self.setText(with_steering(text, [self._text] if self._text.strip() else []))
+
+    @Slot(object)
+    def _on_steering_applied(self, event: Any) -> None:
+        self._queue = [item for item in self._queue if item["id"] not in event.message_ids]
+        self.queueChanged.emit()
+        if self._chat_vm is not None:
+            self._chat_vm.add_to_user_message(event.turn_id, event.texts)
+
+    @Slot(object)
+    def _on_run_completed(self, event: Any) -> None:
+        self._turn_ended(event.turn_id)
+        self._drain_timer.start(0)
+
+    @Slot(object)
+    def _on_run_error(self, event: Any) -> None:
+        # Refusing an action ends the run the way the user wanted, so what they typed next still goes out.
+        if event.code == "confirmation_denied":
+            self._on_run_completed(event)
+        else:
+            self._on_run_stopped(event)
+
+    @Slot(object)
+    def _on_run_stopped(self, event: Any) -> None:
+        """Put the messages that waited for a stopped run back into the composer."""
+        self._turn_ended(event.turn_id)
+        waiting = [item["text"] for item in self._queue if item["run_id"] == event.run_id]
+        if waiting:
+            self._queue = [item for item in self._queue if item["run_id"] != event.run_id]
+            self.queueChanged.emit()
+            draft = [self._text] if self._text.strip() else []
+            # A failed edit has just brought its own text back, and that comes first.
+            parts = draft + waiting if self.isEditing else waiting + draft
+            self.setText("\n\n".join(parts))
+        self._drain_timer.start(0)
+
+    def _turn_ended(self, turn_id: str) -> None:
+        task = self._turn_tasks.pop(turn_id, None)
+        if turn_id in self._elsewhere:
+            self._elsewhere.discard(turn_id)
+            self._chat_vm.refresh_after(task)
+
+    @Slot(int)
+    def _on_conversation_deleted(self, task_id: int) -> None:
+        self._queue = [item for item in self._queue if item["task"] != task_id]
+        self.queueChanged.emit()
+
+    @Slot()
+    def _send_next(self) -> None:
+        """Send the oldest waiting message once nothing runs. Messages meant for the last run go first."""
+        if not self._queue:
+            return
+        if self.isBusy or self._working_runs() or getattr(self._app_state, "modelSwitching", False):
+            self._drain_timer.start(50)
+            return
+        item = next((item for item in self._queue if item["kind"] == "redirect"), self._queue[0])
+        self._queue.remove(item)
+        self.queueChanged.emit()
+        if item["code_edit"]:
+            if self.follow_code_edit is None or not self.follow_code_edit(item["text"]):
+                self.setText(with_steering(item["text"], [self._text] if self._text.strip() else []))
+        elif item["task"] in (-1, self._chat_vm.activeTaskId):
+            self._submit(item["text"], mode=item["mode"])
+        else:
+            self._submit_elsewhere(item)
+
+    def _submit_elsewhere(self, item: dict[str, Any]) -> None:
+        """Send a message to the chat it was typed in, which is no longer open."""
+        turn_id = uuid4().hex
+        self._active_turn_id = turn_id
+        self._turn_tasks[turn_id] = item["task"]
+        self._elsewhere.add(turn_id)
+        self._chat_vm.show_elsewhere(turn_id)
+        self._context.adapter.submit_turn(self._context.turns, item["task"], item["text"], mode=item["mode"],
+                                          turn_id=turn_id)
 
     def _refuse_while_loading(self) -> bool:
         # The model server is down while it loads; keep the draft so the user can send it after.
@@ -200,7 +367,7 @@ class ComposerVM(QObject):
         self._app_state.showBanner("Wait for the current reply to finish, or stop it, then try again.", "warning")
         return True
 
-    def _submit(self, prompt: str, replaces: int = -1, *, edited: bool = False) -> None:
+    def _submit(self, prompt: str, replaces: int = -1, *, edited: bool = False, mode: str | None = None) -> None:
         """Send a prompt, as a new version of the saved turn *replaces* when one is given."""
         turn_id = uuid4().hex
         self._active_turn_id = turn_id
@@ -224,7 +391,8 @@ class ComposerVM(QObject):
                 self._app_state.showBanner("Local runtime backend is not configured.", "warning")
             return
 
-        runtime_mode = _MODE_TO_RUNTIME.get(self._mode, "fast")
+        self._turn_tasks[turn_id] = task_id
+        runtime_mode = mode or _MODE_TO_RUNTIME.get(self._mode, "fast")
         self._context.adapter.submit_turn(
             self._context.turns,
             task_id,

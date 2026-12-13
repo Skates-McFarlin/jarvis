@@ -161,7 +161,11 @@ def test_code_edit_waits_for_approval(window, qapp, tmp_path, approve):
     assert texts(window) == []  # the open chat is left alone
     if approve:
         window.chat.openConversation(window.ctx.state.list_tasks()[-1]["id"])
-        assert texts(window) == [GOAL, workspace.codeEditResult]
+        assert texts(window)[0] == GOAL and workspace.codeEditResult.startswith(texts(window)[1])
+        # The diff itself opens in the Artifacts pane.
+        assert "DISPLAY_LABEL" not in texts(window)[1]
+        applied = window.chat.transcriptModel.message_at(1).citations[0]
+        assert applied.label == "Applied changes" and '+DISPLAY_LABEL = "Maple"' in applied.diff
     assert window.session.app_state.window_layout.get("code_folder") == str(project)
 
 
@@ -231,7 +235,7 @@ def test_an_edit_proposed_by_another_process_is_approved_in_the_window(window, q
         until(qapp, lambda: len(waiting()) == 1)
         assert not window.session.app_state.isStreaming and texts(window) == []
         assert '+DISPLAY_LABEL = "Maple"' in waiting()[0]["details"]
-        assert "Diffs & Approvals" in window.session.app_state.bannerText
+        assert "approval in Artifacts" in window.session.app_state.bannerText
         (workspace.approveRequest if approve else workspace.rejectRequest)(waiting()[0]["requestId"])
         settle(window, qapp)
         assert waiting() == []

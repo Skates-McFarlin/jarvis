@@ -222,6 +222,11 @@ class TranscriptListModel(QAbstractListModel):
         self.endInsertRows()
         return row
 
+    def set_text(self, row: int, text: str) -> None:
+        self._messages[row].text = text
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [self.TextRole])
+
     def start_streaming_assistant(
         self,
         turn_id: str,

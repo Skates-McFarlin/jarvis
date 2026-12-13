@@ -12,11 +12,14 @@ Rectangle {
     signal approveClicked(string requestId)
     signal rejectClicked(string requestId)
     signal toggleDiffClicked(int row)
+    signal reviewClicked(string requestId)
 
     readonly property string status: permission && permission.status ? permission.status : "pending"
     readonly property bool isPending: status === "pending"
     readonly property string requestId: permission && permission.requestId ? permission.requestId : ""
     readonly property var fileChanges: permission && permission.fileChanges ? permission.fileChanges : []
+    // The content is reviewed and answered in the Artifacts pane, where it can be edited.
+    readonly property bool hasArtifact: Boolean(permission && permission.hasArtifact)
     readonly property bool diffExpanded: Boolean(permission && permission.diffExpanded)
 
     implicitHeight: col.implicitHeight + 24
@@ -62,7 +65,7 @@ Rectangle {
 
         Text {
             textFormat: Text.PlainText
-            visible: Boolean(card.permission && card.permission.summary)
+            visible: !card.hasArtifact && Boolean(card.permission && card.permission.summary)
             text: card.permission && card.permission.summary ? card.permission.summary : ""
             color: Theme.textSecondary
             font.family: Theme.fontSans
@@ -73,7 +76,7 @@ Rectangle {
 
         // File change / diff preview toggle
         RowLayout {
-            visible: card.fileChanges.length > 0 || Boolean(card.permission && card.permission.details)
+            visible: !card.hasArtifact && (card.fileChanges.length > 0 || Boolean(card.permission && card.permission.details))
             Layout.fillWidth: true
             spacing: 6
 
@@ -96,7 +99,7 @@ Rectangle {
 
         // Diff / UIA action details
         Rectangle {
-            visible: card.diffExpanded
+            visible: card.diffExpanded && !card.hasArtifact
             Layout.fillWidth: true
             implicitHeight: diffText.implicitHeight + 16
             radius: Theme.radiusSm
@@ -128,9 +131,16 @@ Rectangle {
             }
         }
 
+        SmallButton {
+            visible: card.hasArtifact
+            text: card.isPending ? "Review in Artifacts" : "Open in Artifacts"
+            tone: card.isPending ? "primary" : "neutral"
+            onClicked: card.reviewClicked(card.requestId)
+        }
+
         // Action buttons
         RowLayout {
-            visible: card.isPending
+            visible: card.isPending && !card.hasArtifact
             Layout.fillWidth: true
             spacing: 8
 

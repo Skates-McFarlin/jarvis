@@ -12,6 +12,7 @@ FILE_NAME = "window-layout.json"
 
 SIDEBAR_RANGE = (200, 480)
 DRAWER_RANGE = (260, 720)
+ARTIFACTS_RANGE = (360, 1100)
 
 
 def clamp_width(value: Any, bounds: tuple[int, int], default: int) -> int:

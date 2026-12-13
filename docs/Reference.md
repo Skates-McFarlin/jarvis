@@ -48,7 +48,7 @@ Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `loca
 
 ## Review changes to a local project
 
-Open **Diffs & Approvals**, choose the project folder, describe the change and press **Propose edits**. Nothing is written until you approve the diff. **Stop** ends the run. The result stays in the panel and in the task's chat.
+Open **Artifacts**, choose the project folder, describe the change and press **Propose edits**. Nothing is written until you approve the diff. You can [edit the proposed files](#the-artifacts-pane) or leave some out first. **Stop** ends the run. The result stays in the pane and in the task's chat.
 
 The same review is available from a terminal with a local text model running. Jarvis reads small source ranges, shows the proposed diff and project checks, and asks before it changes anything. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
 
@@ -119,7 +119,7 @@ uri = "reference://team/manual"
 
 Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file. Jarvis sends only initialization, the initialized notification and `resources/read`. The server has 15 seconds to start and answer initialization, and the read must then finish within `tools.timeout_seconds`. When the read ends, Jarvis stops the server and any processes it started. The fixed executable runs under your account. Select a server you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
 
-The email tools turn on when `FASTMAIL_MCP_TOKEN` is set. To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text. Saved history keeps the answer with email addresses masked, plus a short note of what Jarvis ran, but never the email text, so name the email again in a follow-up question about its contents.
+The email tools turn on when a Fastmail token is set. See [Credentials](#credentials). To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text. Saved history keeps the answer with email addresses masked, plus a short note of what Jarvis ran, but never the email text, so name the email again in a follow-up question about its contents.
 
 Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. A completed tool turn is saved with a short note built from the receipt, such as the tool name, status, target and counts, followed by the answer with email addresses masked, so later turns know the action ran. The transcript still shows the reply as you saw it. Chat requests and the tool proposal step also get a short session-state block of at most 600 bytes, built by Jarvis: the objective's five newest completed actions (tool, status, short target with addresses masked, time) and the ten newest files in the drafts folder (name, size, modified time, data rows for .csv). The proposal step uses it to decline a request for an action that already ran, unless you ask to run it again. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
 
@@ -135,6 +135,40 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 
 `tool_events` records each answer with stage `confirm`.
 
+## The Artifacts pane
+
+Code diffs, batches of Fastmail drafts and CSV lists open in a pane beside the chat when they need your approval. The chat shows a card that links to the pane.
+
+| Artifact | What you can change before you approve |
+| --- | --- |
+| Code diff | The new text of each file. Clear a file's check box to leave it out. |
+| Email drafts | To, Cc, Bcc, subject and body. Clear an email to leave it out. |
+| CSV list | Any cell. Clear a row to leave it out. |
+
+**Approve with changes** saves your version, and the result says what you changed. **Reset** goes back to what Jarvis proposed. The back arrow shows all artifacts and keeps your changes. Before an email batch is written, the pane lists the recipients. There you can leave people out but not edit them.
+
+Emails you leave out are offered again the next time you save drafts from the same file. CSV files that Jarvis saved since it started are listed too, and you can edit them and press **Save file**. If the file changed after you opened it, Jarvis does not overwrite it. An edited diff still has to pass the same file checks as the original before anything is written.
+
+Approvals without an artifact, such as a clipboard change, keep their buttons in the chat. `jarvis runs approve` accepts the content as proposed.
+
+## Redirect a run
+
+You can type while Jarvis is working:
+
+- **Enter** redirects the run. Jarvis finishes the current step, such as one tool call or one email, and follows your message from the next step on.
+- **Alt+Enter** sends the message as the next request when the run is done.
+
+Messages wait above the text box until Jarvis takes them, and you can edit or remove them there.
+
+| Run | What Enter does |
+| --- | --- |
+| Code edit | The next step sees your message. If a diff is waiting for approval, Jarvis withdraws it and proposes a new one. |
+| Writing emails | The emails not yet written follow your directions. |
+| Tool request or web answer | The message is used in the tool choice or the answer that comes next. If it needs a tool or search of its own, the current request ends after the tool call and yours runs next. |
+| Plain reply | The reply finishes first, then your message is sent. |
+
+A message that a run finishes without using is sent as your next request, in the chat where you typed it. If you press **Stop** or the run fails, waiting messages go back into the text box.
+
 ## Run jobs without the window
 
 `jarvis exec` runs one request or job and exits. It needs no window, uses the model server the window already started or starts the active model itself, and keeps the PC awake until it is done.
@@ -147,7 +181,7 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 
 A request starts a new chat unless you add `--task ID`. `--mode`, `--online` and `--offline` work as in `ask`. `--json` prints one event per line. The exit code is 0 when the run is done, 1 when it failed, 3 when it waits for your approval and 130 when it was stopped.
 
-`jarvis exec` never approves anything. When a run reaches an action that needs approval, it saves the request and exits with code 3. An open window shows the request within about a second, and otherwise the next time it starts, under **Diffs & Approvals**. Approving it there continues the run in the window. You can also answer in a terminal:
+`jarvis exec` never approves anything. When a run reaches an action that needs approval, it saves the request and exits with code 3. An open window shows the request within about a second, and otherwise the next time it starts, under **Artifacts**. Approving it there continues the run in the window. You can also answer in a terminal:
 
 ```powershell
 .\.venv\Scripts\python.exe -m jarvis runs list
@@ -234,11 +268,26 @@ py -3.11 -m jarvis --backend ollama bench --out .jarvis/ollama-4k.jsonl
 
 The adapter records the installed tag's digest, reported quant, context and VRAM bytes when available. Treat the tag run as a comparison of complete runtime configurations. Keep it separate from the matched CUDA GGUF comparison. See the [Ollama chat API](https://docs.ollama.com/api/chat) and [running-model metadata](https://docs.ollama.com/api/ps).
 
+## Credentials
+
+```powershell
+py -3.11 -m jarvis credentials set fastmail
+py -3.11 -m jarvis credentials status
+```
+
+`set` asks for the Fastmail or Brave key without showing it, or reads one line from a pipe. `import` stores the key Jarvis already reads from TOML or the environment, `status` shows where each key comes from, and `delete` removes a stored one. A change applies to the next request without a restart.
+
+Stored keys are in `credentials` under the state directory, encrypted by Windows data protection (DPAPI) for your account. Jarvis looks there first, then at `token` under `[tools.fastmail]`, then at `FASTMAIL_MCP_TOKEN` (or the variable named by `token_env`), `BRAVE_SEARCH_API_KEY` and `BRAVE_API_KEY`. A key from TOML or the environment passes through the main process once at startup, where it is encrypted in memory and removed from the environment, so the model server, project checks and MCP servers do not inherit it. A stored key never enters the main process after you set it.
+
+Only the credential process decrypts a key. Jarvis starts it on first use, talks to it over private pipes and stops it on exit. It accepts five actions: open a Fastmail connection, search mail, read one email, create a new draft, and run one Brave search. The Fastmail URL and sender are fixed when it starts and the Brave address is built in, so a request cannot choose a destination or a header. It removes the key from any reply that contains it. To add a service, add it to `SERVICES` in `jarvis/credentials.py` and its actions to `ACTIONS` in `jarvis/credential_broker.py`.
+
+This keeps keys out of prompts, logs, request dumps, tool results and child programs. It does not protect them from other code running under your Windows account, which can ask Windows to decrypt the same files.
+
 ## Public web search
 
 Web search works without an account or key. By default (`[search].provider = "auto"`), Jarvis sends the search terms to [Exa's hosted search](https://exa.ai/docs/reference/exa-mcp), which has an unpublished free rate limit and needs a direct IPv4 connection. Set the provider to `exa` or `brave` to always use that one.
 
-To use Brave instead, set `BRAVE_SEARCH_API_KEY` in the process environment before running Jarvis. Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
+To use Brave instead, store a key with `jarvis credentials set brave`. See [Credentials](#credentials). Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
 
 ```powershell
 py -3.11 -X utf8 -m jarvis search "Government of Canada prime minister"

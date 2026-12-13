@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import socket
@@ -17,8 +18,10 @@ from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Answer, Turns, WebTurn, capability_note, quote_supported, validate_answer
+from jarvis.credential_broker import BRAVE_ENDPOINT, Broker
+from jarvis.credentials import seal
 from jarvis.web_route import route_web
-from jarvis.web_search import BRAVE_ENDPOINT, EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
+from jarvis.web_search import EXA_ENDPOINT, BraveSearch, ExaSearch, WebSearch, source_id
 from tests.baseline import ROOT, fixture_config
 from tests.fixture_server import fixture_server
 
@@ -219,8 +222,10 @@ class WebBoundaryTests(unittest.TestCase):
     def test_only_public_query_and_provider_options_go_to_brave(self):
         transport = Mock()
         transport.request.return_value = HttpReply(200, {}, b'{"web":{"results":[]}}')
-        with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "test-fake-subscription-token"}):
-            BraveSearch(transport).search("public ferry fare", count=8, deadline=100, cancel=None)
+        reply = Broker({}, web=transport).answer({
+            "id": 1, "action": "brave.search", "arguments": {"query": "public ferry fare", "count": 8, "seconds": 4.0},
+            "credential": base64.b64encode(seal("test-fake-subscription-token").blob).decode()})
+        self.assertEqual(reply, {"id": 1, "result": {"status": 200, "body": '{"web":{"results":[]}}'}})
         request = transport.request.call_args
         self.assertEqual(request.args, (BRAVE_ENDPOINT,))
         self.assertEqual(request.kwargs["method"], "POST")
@@ -318,15 +323,16 @@ class WebBoundaryTests(unittest.TestCase):
                 resolve_public("example.org", 443)
 
     def test_cancellation_during_search_and_fetch(self):
+        found = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [
+            {"type": "text", "text": f"Title: Transit\nURL: {OFFICIAL}\nHighlights:\nFares"}]}})
         for stage in ("search", "fetch"):
-            with self.subTest(stage=stage), patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "test-token"}):
+            with self.subTest(stage=stage), patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": "", "BRAVE_API_KEY": ""}):
                 entered, release, cancel = threading.Event(), threading.Event(), threading.Event()
                 transport = PublicHTTP()
 
                 def exchange(gate, url, method, headers, body, limit, media):
-                    if stage == "fetch" and url == BRAVE_ENDPOINT:
-                        return HttpReply(200, {}, json.dumps({"web": {"results": [{"url": OFFICIAL,
-                                                                                   "title": "Transit"}]}}).encode())
+                    if stage == "fetch" and url == EXA_ENDPOINT:
+                        return HttpReply(200, {}, found.encode())
                     entered.set()
                     release.wait(2)
                     return HttpReply(200, {}, b"{}")

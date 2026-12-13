@@ -13,6 +13,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..config import JarvisError
 from ..context_budget import estimate_tokens
+from ..steering import with_steering
 from ..ui.history_model import HistoryFilterProxyModel, HistoryListModel
 from ..ui.markdown_stream import parse_markdown
 from ..ui.tokens import DARK_THEME, HIGH_CONTRAST_THEME, LIGHT_THEME, ThemeTokens
@@ -159,6 +160,7 @@ class QmlTranscriptModel(TranscriptListModel):
                 "target": c.target,
                 "location": c.location,
                 "isLocal": c.is_local,
+                "diff": c.diff,
             }
             for c in msg.citations
         ]
@@ -177,6 +179,7 @@ class QmlTranscriptModel(TranscriptListModel):
             "status": card.status,
             "decisionReason": card.decision_reason,
             "diffExpanded": card.diff_expanded,
+            "hasArtifact": card.has_artifact,
             "fileChanges": [
                 {
                     "path": fc.path,
@@ -212,8 +215,7 @@ class QmlTranscriptModel(TranscriptListModel):
         parts: list[str] = []
         if msg.status:
             parts.append(msg.status)
-        if msg.citations:
-            n = len(msg.citations)
+        if n := sum(not c.diff for c in msg.citations):
             parts.append(f"{n} {'doc' if n == 1 else 'docs'} cited")
         if msg.tool_activity and msg.tool_activity.items:
             n = len(msg.tool_activity.items)
@@ -576,6 +578,13 @@ class ChatVM(QObject):
         self.scrollToBottomRequested.emit(True)
         self._recompute_context_budget()
 
+    def add_to_user_message(self, turn_id: str, texts: Any) -> None:
+        """Show what the user added to a request while it ran, the way the turn is saved."""
+        for row, msg in enumerate(self._transcript_model.messages()):
+            if msg.turn_id == turn_id and msg.role == "user":
+                self._transcript_model.set_text(row, with_steering(msg.text, texts))
+                return
+
     def _recompute_context_budget(self) -> None:
         if self._app_state is None:
             return
@@ -584,7 +593,7 @@ class ChatVM(QObject):
         objective_tok = estimate_tokens(self._active_title) if self._active_task_id is not None else 0
         knowledge_tok = 0
         for m in self._transcript_model.messages():
-            knowledge_tok += len(m.citations) * 140
+            knowledge_tok += sum(not c.diff for c in m.citations) * 140
         max_tok = self._app_state.contextMaxTokens or 4096
         self._app_state.updateContextBudget(system_tok, objective_tok, knowledge_tok, history_tok, max_tok)
 

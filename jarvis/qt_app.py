@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from .app_context import ShellContext
 from .config import Config
+from .credentials import isolate_environment
 from .model_server import autoload_active_model, build_llama_lifecycle, reclaim_model
 from .qml_app import run_qml_app
 from .runtime_events import PermissionRequestedEvent, RunCanceledEvent, RunCompletedEvent, RunErrorEvent
@@ -57,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     local_cfg = Path("jarvis.local.toml")
     cfg_path = args.config or (local_cfg if local_cfg.is_file() else Path("jarvis.toml"))
     config = Config.load(cfg_path)
+    isolate_environment(config)
     if args.backend:
         from dataclasses import replace
         config = replace(config, backend=args.backend)

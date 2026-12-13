@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from . import artifacts
 from .cancellation import check_turn
 from .config import JarvisError, ROLES
 from .context_budget import (
@@ -34,8 +35,9 @@ from .routing import MAIL_TOOLS, lexical_route, normalize_interaction_mode
 from .runtime import Llama, pause_turn_limit
 from .session_state import CSV_COUNT_BYTES, ADDRESS, draft_files, draft_root, session_state, short_target
 from .state import _UNSET
+from .steering import Redirected, needs_new_turn, with_steering
 from .system_one import narrow_tools, screen_private_query
-from .taint import ConfirmRequest, Taint, describe, preview
+from .taint import Approval, ConfirmRequest, Taint, describe, preview
 from .tool_io import (MAX_BYTES as MAX_DRAFT_TEXT, clipboard_read, clipboard_write, publish_draft,
                       read_file, relative_parts, scoped_parts, utf8_bytes)
 from .tool_repair import heal_arguments, heal_envelope
@@ -99,8 +101,8 @@ class Attempt:
     generation: int
     channel: str
     id: str
-    # Asks the user to approve one ConfirmRequest and returns True only for an explicit yes.
-    confirm: Callable[[ConfirmRequest], bool] | None = None
+    # Asks the user to approve one ConfirmRequest. Only True or an Approval is a yes.
+    confirm: Callable[[ConfirmRequest], bool | Approval] | None = None
     taint: Taint = field(default_factory=Taint)
     # Finished steps. They outlive the process when the turn runs as a durable run.
     run: LocalSteps = field(default_factory=LocalSteps)
@@ -177,7 +179,7 @@ class ToolFlow:
         self.mcp = McpResource(opts["mcp"], config.config_dir, self.timeout) if "mcp" in opts else None
         if self.mcp is not None:
             self.enabled.add("mcp_read")
-        self.fastmail = FastmailMcpClient.from_tools_config(opts)
+        self.fastmail = FastmailMcpClient.from_config(config)
         if self.fastmail is not None:
             self.enabled.update(("email_draft_create", "email_search", "email_read", "email_exclusions"))
         # List steps work on CSV files in the drafts folder. Gathering needs web search or Fastmail, and saving
@@ -202,15 +204,16 @@ class ToolFlow:
         return Attempt(task, generation, channel, uuid4().hex, confirm or self.confirm,
                        run=self.run if self.run is not None else LocalSteps())
 
-    def confirm_write(self, attempt, tool, summary, details, cancel=None, *, content=None):
+    def confirm_write(self, attempt, tool, summary, details, cancel=None, *, content=None, artifact=None):
         """Require the user's approval before a write in a turn that read web or email content.
 
         Every write path calls this. It does nothing when the turn read none, or when the user already approved
         this action and nothing untrusted was read since. content is the full text when details are shortened.
+        artifact is the same content in the form the user can edit. Returns the user's changes to it, or None.
         """
         taint = attempt.taint
         if not taint.blocked:
-            return
+            return None
         if attempt.confirm is None:
             self.log(attempt, "confirm", (tool,), "unavailable")
             raise ToolError("confirmation_required", f"This action uses content from {describe(taint.sources)}, so it "
@@ -218,14 +221,27 @@ class ToolFlow:
                             "Nothing was saved.")
         request = ConfirmRequest(tool, summary, f"This action uses content from {describe(taint.sources)}. "
                                  f"Check it before you approve.\n\n{details}", tuple(sorted(taint.sources)), cancel,
-                                 details if content is None else content)
+                                 details if content is None else content, artifact)
         with pause_turn_limit():
-            approved = attempt.confirm(request) is True
+            answer = attempt.confirm(request)
+        approved = answer is True or isinstance(answer, Approval)
         check_turn(cancel)
         self.log(attempt, "confirm", (tool,), "approved" if approved else "denied")
         if not approved:
             raise ToolError("confirmation_denied", "You did not approve this action. Nothing was saved.")
         taint.approved = True
+        return answer.changes if isinstance(answer, Approval) else None
+
+    def steer(self, attempt, text):
+        """Between steps: add what the user wrote meanwhile to the request.
+
+        A message that asks for its own tool or search ends this turn instead, and the window sends it next.
+        """
+        allowed = self.allowed(attempt.task["role"])
+        added = attempt.run.take_steering(lambda item: not needs_new_turn(item, allowed))
+        if attempt.run.steering.pending():
+            raise Redirected("Stopped here to follow your next message.")
+        return with_steering(text, added)
 
     def log(self, attempt, stage, names, code, target=None):
         safe_names = tuple(name for name in names if name in TOOLS)
@@ -308,7 +324,8 @@ class ToolFlow:
             return None
         self.log(attempt, "route", route.names, route.decision)
         return self.finish(attempt, text, mode, route.names, on_text, parent_turn_id, cancel, on_budget,
-                           lambda: self.propose_and_execute(attempt, text, route, cancel=cancel))
+                           lambda: self.propose_and_execute(attempt, with_steering(text, attempt.run.steered), route,
+                                                            cancel=cancel))
 
     def resume(self, task_id, text, mode, on_text, *, cancel=None, on_budget=None, parent_turn_id=_UNSET):
         """Continue a turn that stopped after the model proposed a tool call. The call is not proposed again."""
@@ -319,8 +336,8 @@ class ToolFlow:
         names = (call["name"],)
         self.log(attempt, "route", names, "resumed")
         return self.finish(attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, lambda: (
-            self.execute(attempt, names, call["name"], call["raw"], text=text, target=call["target"], cancel=cancel),
-            call["id"], call["raw"]))
+            self.execute(attempt, names, call["name"], call["raw"], text=with_steering(text, attempt.run.steered),
+                         target=call["target"], cancel=cancel), call["id"], call["raw"]))
 
     def finish(self, attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, work):
         """Run the tool, then answer from what it read or report what it did."""
@@ -330,8 +347,18 @@ class ToolFlow:
             self.log(attempt, "outcome", names, exc.code)
             raise
         self.log(attempt, "outcome", (receipt.tool,), receipt.status, receipt.target)
-        if receipt.source is None:
-            self.remember(attempt, text, receipt, receipt.display_text(), cancel, parent_turn_id)
+        redirected = None
+        if receipt.source is not None:
+            try:
+                self.steer(attempt, text)
+            except Redirected as exc:
+                redirected = exc
+        text = with_steering(text, attempt.run.steered)
+        if receipt.source is None or redirected is not None:
+            self.remember(attempt, text, receipt, str(redirected or receipt.display_text()), cancel, parent_turn_id)
+            if redirected is not None:
+                redirected.saved = True
+                raise redirected
             return receipt
         try:
             reply = self.answer(attempt, text, mode, receipt, call_id, raw, on_text,
@@ -453,6 +480,10 @@ class ToolFlow:
         if name == "none":
             raise self.no_action(route, done)
         self.log(attempt, "proposal", (name,), "parsed")
+        # The tool has not started, so a correction can still change what it does.
+        steered = self.steer(attempt, text)
+        if steered != text:
+            return self.propose_and_execute(attempt, steered, route, cancel=cancel)
         attempt.run.put("call", {"id": call_id, "name": name, "raw": raw, "target": route.target,
                                  "channel": attempt.channel, "taint": sorted(attempt.taint.sources)})
         receipt = self.execute(attempt, route.names, name, raw, text=text, target=route.target, cancel=cancel)
@@ -707,10 +738,15 @@ class ToolFlow:
             args.query, args.max_emails, should_stop=lambda: check_turn(cancel),
         ))
         attempt.taint.mark("email")
-        self.confirm_write(attempt, "email_exclusions",
-                           f"Add addresses from {scanned} sent emails to {EXCLUSION_FILE}",
-                           f"{len(recipients)} addresses found:\n" + preview("\n".join(sorted(recipients)), 4000),
-                           cancel, content="\n".join(sorted(recipients)))
+        found = sorted(recipients)
+        artifact = artifacts.table(EXCLUSION_FILE, ("email", "name"), [
+            {"email": address, "name": recipients[address].get("name")} for address in found], editable=False)
+        changes = self.confirm_write(attempt, "email_exclusions",
+                                     f"Add addresses from {scanned} sent emails to {EXCLUSION_FILE}",
+                                     f"{len(found)} addresses found:\n" + preview("\n".join(found), 4000),
+                                     cancel, content="\n".join(found), artifact=artifact)
+        if changes:
+            recipients = {found[index]: recipients[found[index]] for index in artifacts.revise(artifact, changes)}
         path = self.draft_root / EXCLUSION_FILE
         total, added = save_exclusions(path, recipients)
         summary = (f"scanned {scanned} sent emails, {len(recipients)} addresses, {added} new, {total} in the list, "
@@ -725,6 +761,8 @@ class ToolFlow:
             ("Older sent mail was not scanned. Ask again with a higher max_emails (up to 5000) to include it."
              if more else "All matching sent mail was scanned."),
         ]
+        if note := artifacts.change_note(artifact, changes):
+            lines.append(note)
         if recent:
             lines.append("Most recently emailed: " + ", ".join(address for address, _ in recent))
         return Receipt("read", "email_exclusions", str(path), "\n".join(lines), summary)
@@ -751,7 +789,8 @@ class ToolFlow:
             return f"Create the local draft {args.name}", args.content
         return "Replace the clipboard text", args.text
 
-    def write(self, attempt, name, args, data, text, intent_id, *, cancel=None):
+    def write(self, attempt, name, args, data, text, intent_id, *, cancel=None, content=None):
+        """Run one write once. content is an approved replacement for args, which still identify the write."""
         root = (
             self.draft_root if name == "draft_create"
             else self.fastmail.url if name == "email_draft_create" and self.fastmail is not None
@@ -762,7 +801,12 @@ class ToolFlow:
                   digest("prompt:" + text if text is not None else "direct:" + fingerprint))
         key = (attempt.task["id"], intent)
         if not self.recorded_write(*key):
-            self.confirm_write(attempt, name, *self.describe_write(name, args), cancel)
+            changes = self.confirm_write(
+                attempt, name, *self.describe_write(name, args), cancel,
+                artifact=artifacts.emails([args]) if name == "email_draft_create" else None)
+            if changes:
+                content = artifacts.revise_drafts([args], changes)[0]
+        final = content or args
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             check_turn(cancel)
             self.guard(db, attempt, writes=True)
@@ -790,15 +834,15 @@ class ToolFlow:
                     raise ToolError("permission_denied", "Fastmail MCP draft tool is not configured.")
                 check_turn(cancel)
                 created = self.fastmail.create_draft(
-                    subject=args.subject,
-                    body=args.body,
-                    to=args.to,
-                    cc=args.cc,
-                    bcc=args.bcc,
-                    fmt=args.format,
+                    subject=final.subject,
+                    body=final.body,
+                    to=final.to,
+                    cc=final.cc,
+                    bcc=final.bcc,
+                    fmt=final.format,
                 )
                 draft_id = created.get("draft_id")
-                write_target = f"Fastmail draft {draft_id} ({args.subject})" if draft_id else f"Fastmail draft ({args.subject})"
+                write_target = f"Fastmail draft {draft_id} ({final.subject})" if draft_id else f"Fastmail draft ({final.subject})"
                 status = "created"
                 with self.state.transaction("BEGIN IMMEDIATE") as db:
                     db.execute("UPDATE tool_writes SET receipt=? WHERE task_id=? AND intent=?", (status, *key))

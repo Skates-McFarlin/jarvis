@@ -165,9 +165,9 @@ Item {
                             text: msgDelegate.msgRoutingSummary
                             iconName: msgDelegate.msgIsStreaming ? "sparkle" : "sources"
                             tone: msgDelegate.msgIsStreaming ? "accent" : "neutral"
-                            clickable: msgDelegate.msgCitations.length > 0
+                            clickable: msgDelegate.msgCitations.length > 0 && !msgDelegate.msgCitations[0].diff
                             onClicked: {
-                                if (msgDelegate.msgCitations.length > 0) {
+                                if (clickable) {
                                     var c = msgDelegate.msgCitations[0]
                                     ChatVM.openCitation(c.label || "", c.target || "", c.location || "")
                                 }
@@ -178,15 +178,17 @@ Item {
                             model: msgDelegate.msgCitations
                             delegate: PillBadge {
                                 text: modelData.label || modelData.target || "Source"
-                                iconName: "sources"
+                                iconName: modelData.diff ? "diffs" : "sources"
                                 tone: "neutral"
                                 clickable: true
-                                tooltipText: (modelData.target || "") + (modelData.location ? (" · " + modelData.location) : "")
-                                onClicked: ChatVM.openCitation(
-                                    modelData.label || "",
-                                    modelData.target || "",
-                                    modelData.location || ""
-                                )
+                                tooltipText: modelData.diff ? "Open the diff in Artifacts" : (modelData.target || "") + (modelData.location ? (" · " + modelData.location) : "")
+                                onClicked: {
+                                    if (modelData.diff)
+                                        ArtifactVM.openText(modelData.label, modelData.diff)
+                                    else
+                                        ChatVM.openCitation(modelData.label || "", modelData.target || "",
+                                                            modelData.location || "")
+                                }
                             }
                         }
                     }
@@ -238,6 +240,7 @@ Item {
                         onApproveClicked: (reqId) => ChatVM.approvePermission(reqId)
                         onRejectClicked: (reqId) => ChatVM.denyPermission(reqId)
                         onToggleDiffClicked: (r) => ChatVM.togglePermissionDiff(r)
+                        onReviewClicked: (reqId) => ArtifactVM.open(reqId)
                     }
                 }
 

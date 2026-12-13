@@ -24,6 +24,15 @@ class ConfirmRequest:
     cancel: Any = None
     # Everything the approval covers. details may be shortened for display.
     content: str = ""
+    # The same content as an object the user can edit. See artifacts.py.
+    artifact: dict | None = None
+
+
+@dataclass(frozen=True)
+class Approval:
+    """A yes that comes with the user's changes to the artifact."""
+
+    changes: dict
 
 
 @dataclass

@@ -36,7 +36,7 @@ Rectangle {
                     if (AppState.activeWorkspaceTab === "knowledge") return "Knowledge"
                     if (AppState.activeWorkspaceTab === "memory") return "Memory"
                     if (AppState.activeWorkspaceTab === "tasks") return "Tasks"
-                    if (AppState.activeWorkspaceTab === "diffs") return "Diffs & Approvals"
+                    if (AppState.activeWorkspaceTab === "artifacts") return "Artifacts"
                     return "Diagnostics"
                 }
                 color: Theme.textPrimary
@@ -1151,193 +1151,13 @@ Rectangle {
         }
 
         // ------------------------------------------------------------------
-        // 4. DIFFS & APPROVALS TAB
+        // 4. ARTIFACTS TAB
         // ------------------------------------------------------------------
-        Rectangle {
-            visible: AppState.activeWorkspaceTab === "diffs"
-            Layout.fillWidth: true
-            implicitHeight: codeCol.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgElevated
-
-            ColumnLayout {
-                id: codeCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 10
-                spacing: 8
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Text {
-                        textFormat: Text.PlainText
-                        text: "Edit code"
-                        color: Theme.textPrimary
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fontSizeSm
-                        font.weight: Font.DemiBold
-                        Layout.fillWidth: true
-                    }
-                    PillBadge {
-                        Layout.maximumWidth: 200
-                        text: WorkspaceVM.codeFolderName || "Choose folder"
-                        iconName: "folder"
-                        clickable: !WorkspaceVM.codeEditActive
-                        tooltipText: WorkspaceVM.codeFolder || "Choose the project folder"
-                        onClicked: WorkspaceVM.chooseCodeFolder()
-                    }
-                }
-
-                TextArea {
-                    id: codeGoal
-                    Layout.fillWidth: true
-                    enabled: !WorkspaceVM.codeEditActive
-                    placeholderText: "Describe the change. You see the diff before any file is touched."
-                    placeholderTextColor: Theme.textMuted
-                    color: Theme.textPrimary
-                    selectionColor: Theme.accentSoft
-                    selectedTextColor: Theme.textPrimary
-                    font.family: Theme.fontSans
-                    font.pixelSize: Theme.fontSizeSm
-                    wrapMode: TextEdit.Wrap
-                    background: Rectangle {
-                        radius: Theme.radiusSm
-                        color: Theme.bgSidebar
-                        border.width: 1
-                        border.color: codeGoal.activeFocus ? Theme.accent : Theme.borderSubtle
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    SmallButton {
-                        visible: !WorkspaceVM.codeEditActive
-                        text: "Propose edits"
-                        tone: "primary"
-                        onClicked: WorkspaceVM.startCodeEdit(codeGoal.text)
-                    }
-                    SmallButton {
-                        visible: WorkspaceVM.codeEditActive
-                        text: "Stop"
-                        tone: "danger"
-                        onClicked: WorkspaceVM.stopCodeEdit()
-                    }
-                    Text {
-                        textFormat: Text.PlainText
-                        text: WorkspaceVM.codeEditStage
-                        color: Theme.textMuted
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fontSizeXs
-                        elide: Text.ElideRight
-                        Layout.fillWidth: true
-                    }
-                }
-
-                DiffText {
-                    visible: WorkspaceVM.codeEditResult.length > 0
-                    Layout.fillWidth: true
-                    maximumHeight: 220
-                    text: WorkspaceVM.codeEditResult
-                }
-            }
-        }
-
-        ListView {
-            visible: AppState.activeWorkspaceTab === "diffs"
+        ArtifactsPane {
+            objectName: "artifactsPane"
+            visible: AppState.activeWorkspaceTab === "artifacts"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            spacing: 8
-            model: WorkspaceVM.approvals
-
-            delegate: Rectangle {
-                width: ListView.view.width
-                height: appCol.implicitHeight + 16
-                radius: Theme.radiusSm
-                color: Theme.bgElevated
-                border.width: 1
-                border.color: modelData.status === "pending" ? Qt.alpha(Theme.warning, 0.5) : Theme.borderSubtle
-
-                ColumnLayout {
-                    id: appCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: 10
-                    spacing: 6
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Text {
-                            textFormat: Text.PlainText
-                            text: modelData.title
-                            color: Theme.textPrimary
-                            font.family: Theme.fontSans
-                            font.pixelSize: Theme.fontSizeSm
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
-                        }
-                        PillBadge {
-                            text: modelData.status
-                            tone: modelData.status === "pending" ? "warning" : (modelData.status === "approved" ? "success" : "danger")
-                        }
-                    }
-
-                    DiffText {
-                        visible: modelData.expanded && modelData.details.length > 0
-                        Layout.fillWidth: true
-                        text: modelData.details
-                    }
-                    PillBadge {
-                        visible: modelData.details.length > 0
-                        text: modelData.expanded ? "Hide details" : "Show details"
-                        iconName: modelData.expanded ? "chevron_up" : "chevron_down"
-                        clickable: true
-                        onClicked: WorkspaceVM.toggleApprovalDetails(modelData.requestId)
-                    }
-
-                    RowLayout {
-                        visible: modelData.status === "pending"
-                        spacing: 6
-                        Button {
-                            text: "Approve"
-                            onClicked: WorkspaceVM.approveRequest(modelData.requestId)
-                            background: Rectangle { radius: Theme.radiusSm; color: Theme.accent }
-                            contentItem: Text {
-                                textFormat: Text.PlainText
-                                text: parent.text; color: Theme.textOnAccent
-                                font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.weight: Font.DemiBold
-                                leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
-                            }
-                        }
-                        Button {
-                            text: "Reject"
-                            onClicked: WorkspaceVM.rejectRequest(modelData.requestId)
-                            background: Rectangle { radius: Theme.radiusSm; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
-                            contentItem: Text {
-                                textFormat: Text.PlainText
-                                text: parent.text; color: Theme.danger
-                                font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs
-                                leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
-                            }
-                        }
-                    }
-                }
-            }
-
-            Text {
-                textFormat: Text.PlainText
-                visible: parent.count === 0
-                anchors.centerIn: parent
-                text: "No pending diffs or approvals"
-                color: Theme.textMuted
-                font.family: Theme.fontSans
-                font.pixelSize: Theme.fontSizeSm
-            }
         }
 
         // ------------------------------------------------------------------

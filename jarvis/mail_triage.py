@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import StringConstraints, ValidationError
 
+from . import artifacts
 from .cancellation import check_turn
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .request_dump import request_scope
@@ -163,15 +164,19 @@ class MailTriage:
     def save_drafts(self, attempt, drafts):
         full = "\n\n---\n\n".join(f"To: {', '.join(draft.to)}\nSubject: {draft.subject}\n\n{draft.body}"
                                   for _, draft in drafts)
-        self.flow.confirm_write(attempt, "email_draft_create",
-                                f"Save {count(len(drafts), 'reply draft')} to Fastmail Drafts", full, self.cancel)
+        written = [draft for _, draft in drafts]
+        changes = self.flow.confirm_write(
+            attempt, "email_draft_create", f"Save {count(len(drafts), 'reply draft')} to Fastmail Drafts", full,
+            self.cancel, artifact=artifacts.emails(written))
+        approved = artifacts.revise_drafts(written, changes)
+        drafts = [(*drafts[index], draft) for index, draft in approved.items()]
         saved = uncertain = 0
-        for number, (email, draft) in enumerate(drafts, 1):
+        for number, (email, draft, final) in enumerate(drafts, 1):
             check_turn(self.cancel)
             self.flow.progress(attempt, "email_draft_create", f"Saving draft {number} of {len(drafts)}")
             try:
                 self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None,
-                                draft_intent(email["id"]), cancel=self.cancel)
+                                draft_intent(email["id"]), cancel=self.cancel, content=final)
                 saved += 1
             except ToolError as exc:
                 if exc.code != "outcome_unknown":

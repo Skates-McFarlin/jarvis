@@ -30,6 +30,7 @@ from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
 from .screen_text import TextModel
 from .state import _UNSET
+from .steering import Redirected, needs_new_turn, with_steering
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
 from .web_route import EXPLICIT, WebRoute, route_web
@@ -145,7 +146,8 @@ INSTRUCTIONS = (
     "You have no available tools."
 )
 ISSUES = {
-    "missing_credentials": "Set BRAVE_SEARCH_API_KEY in the environment to enable Brave Search.",
+    "missing_credentials": "Run jarvis credentials set brave, or set BRAVE_SEARCH_API_KEY, to enable Brave Search.",
+    "invalid_credentials": "The Brave key could not be used. Run jarvis credentials set brave.",
     "provider_disabled": "Search is disabled in the project configuration.",
     "provider_auth": "The search provider refused the request. If you set a Brave key, check it.",
     "provider_rejected": "The search provider rejected the request.",
@@ -445,7 +447,7 @@ class Turns:
             if on_status is not None:
                 on_status("Searching")
             reply = self.answer_web(task_id, text, resolved_mode, route, on_text, cancel, on_status,
-                                    on_event=on_event, on_budget=record_budget)
+                                    on_event=on_event, on_budget=record_budget, run=run)
             if on_speech and isinstance(reply, WebTurn) and not reply.canceled:
                 on_speech(reply.spoken_text)
             return reply
@@ -526,7 +528,7 @@ class Turns:
         return reply
 
     def answer_web(self, task_id, text, mode, route, on_text, cancel, on_status=None, *, on_event=None,
-                   on_budget=None):
+                   on_budget=None, run=None):
         start = time.monotonic()
         flow = ToolFlow(self.config, self.state, self.runtime, web=self.web, on_event=on_event,
                         system_one=self._active_system_one())
@@ -539,6 +541,12 @@ class Turns:
                 return self.emit_web(WebTurn(text=PUBLIC_CLARIFICATION, spoken_text=PUBLIC_CLARIFICATION,
                                              route="private_query", finish_reason="stop"), on_text)
             raise
+        if run is not None:
+            allowed = flow.allowed(task["role"])
+            run.take_steering(lambda item: not needs_new_turn(item, allowed))
+            if run.steering.pending():
+                raise Redirected("Stopped here to follow your next message.")
+            text = with_steering(text, run.steered)
         pages = [source for source in lookup.sources if source.kind == "page"]
         snippets = [source for source in lookup.sources if source.kind == "snippet"]
         notices = []

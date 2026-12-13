@@ -5,8 +5,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import exec_cli, project_cli
+from . import credentials_cli, exec_cli, project_cli
 from .config import Config, JarvisError, ROLES
+from .credentials import isolate_environment
 from .handoff import Spec, export_spec, validate_export
 from .hardware import QUANTS, run_hardware
 from .hardware_probe import probe_hardware
@@ -144,6 +145,7 @@ def parser():
     spec.add_parser("schema", help="Print the specification input schema")
     project_cli.register(commands)
     exec_cli.register(commands)
+    credentials_cli.register(commands)
     for name, help_text in (
         ("bench", "Write fixture results against an already running server"),
         ("hardware", "Launch both pinned local llama.cpp CUDA profiles and write results"),
@@ -212,7 +214,11 @@ def main(argv=None):
             return 0
         local = Path("jarvis.local.toml")
         config = Config.load(args.config or (local if local.is_file() else Path("jarvis.toml")))
+        isolate_environment(config)
         backend = args.backend or config.backend
+        if args.command == "credentials":
+            output(credentials_cli.run(args, config))
+            return 0
         if args.command == "workspace":
             state = State(config.state_dir / "jarvis.sqlite3", config.project)
             agent = Workspace(config, state, make_runtime(config, backend), args.folder, args.goal)

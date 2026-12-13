@@ -7,6 +7,7 @@ All UI communication with the plain-Python runtime goes strictly through
 from __future__ import annotations
 
 from .app_state import AppState
+from .artifact_vm import ArtifactVM
 from .chat_vm import ChatVM, QmlTranscriptModel, parse_structured_blocks
 from .composer_vm import ComposerVM
 from .overlay_vm import OverlayVM
@@ -15,6 +16,7 @@ from .workspace_vm import WorkspaceVM
 
 __all__ = [
     "AppState",
+    "ArtifactVM",
     "ChatVM",
     "ComposerVM",
     "OverlayVM",

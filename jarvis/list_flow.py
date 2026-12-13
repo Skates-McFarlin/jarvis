@@ -11,12 +11,14 @@ from pathlib import PureWindowsPath
 
 from pydantic import ValidationError
 
+from . import artifacts
 from .cancellation import check_turn
 from .config import JarvisError
 from .ledger import Ledger, domain_key, email_key
 from .lists import (compare, email_column, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
 from .runtime import pause_turn_limit
+from .steering import needs_new_turn
 from .taint import preview
 from .tool_io import utf8_bytes
 from .tool_schema import EmailDraftCreate, ToolError
@@ -54,18 +56,25 @@ class ListSteps:
         return step(attempt, args, cancel)
 
     def save(self, attempt, tool, name, header, rows, cancel, *, overwrite=False):
+        """Save rows once the user agrees. Returns the file name and, when the user changed them, what to report."""
         shown = "\n".join(" | ".join(str(row.get(field, "")) for field in header) for row in rows[:PREVIEW_ROWS])
-        self.flow.confirm_write(
+        artifact = artifacts.table(name, header, rows)
+        changes = self.flow.confirm_write(
             attempt, tool, f"Save {plural(len(rows), 'row')} to {name}",
             " | ".join(header) + "\n" + preview(shown, 4000)
             + (f"\n[{len(rows) - PREVIEW_ROWS} more rows not shown]" if len(rows) > PREVIEW_ROWS else ""), cancel,
-            content=json.dumps([header, rows], ensure_ascii=False))
+            content=json.dumps([header, rows], ensure_ascii=False), artifact=artifact)
+        if changes:
+            rows = artifacts.revise_rows(artifact, rows, changes)
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         if overwrite:
-            return write_table(self.root, name, header, rows, overwrite=True)
-        # A resumed run that already saved its file must not save a second copy under another name.
-        return attempt.run.memo("saved", lambda: write_table(self.root, name, header, rows))
+            saved = write_table(self.root, name, header, rows, overwrite=True)
+        else:
+            # A resumed run that already saved its file must not save a second copy under another name.
+            saved = attempt.run.memo("saved", lambda: write_table(self.root, name, header, rows))
+        note = artifacts.change_note(artifact, changes)
+        return saved, f"Saved {plural(len(rows), 'row')} to {saved}. {note}" if note else ""
 
     def receipt(self, tool, target, message):
         from .tool_flow import Receipt
@@ -92,7 +101,10 @@ class ListSteps:
         check_turn(cancel)
         if not rows:
             raise ToolError("no_results", f"The web search for '{query}' found no organisation websites.")
-        saved = self.save(attempt, "list_gather", args.save_as or slug(query) + ".csv", WEB_COLUMNS, rows, cancel)
+        saved, changed = self.save(attempt, "list_gather", args.save_as or slug(query) + ".csv", WEB_COLUMNS, rows,
+                                   cancel)
+        if changed:
+            return self.receipt("list_gather", saved, changed)
         message = (f"Saved {plural(counts['sites'], 'organisation')} from the web search for '{query}' to {saved} "
                    f"({plural(len(rows), 'row')}). {counts['with_address']} have a public email address on their "
                    f"own site")
@@ -118,7 +130,9 @@ class ListSteps:
         if not rows:
             raise ToolError("no_results", f"No {args.people} were found in {plural(scanned, 'email')} that matched.")
         name = args.save_as or f"mail-{args.people}-{slug(args.query) if args.query else 'all'}.csv"
-        saved = self.save(attempt, "list_gather", name, MAIL_COLUMNS, rows, cancel)
+        saved, changed = self.save(attempt, "list_gather", name, MAIL_COLUMNS, rows, cancel)
+        if changed:
+            return self.receipt("list_gather", saved, changed)
         where = "sent mail" if args.people == "recipients" else "mail"
         message = (f"Saved {plural(len(rows), 'person', 'people')} from {plural(scanned, 'email')} of {where}"
                    + (f" matching '{args.query}'" if args.query else "") + f" to {saved}. "
@@ -137,7 +151,9 @@ class ListSteps:
         check_turn(cancel)
         label = {"matches": "in", "non_matches": "not-in", "all": "vs"}[args.keep]
         name = args.save_as or f"{stem(left.name)[:50]}-{label}-{stem(right.name)[:50]}.csv"
-        saved = self.save(attempt, "list_compare", name, header, rows, cancel)
+        saved, changed = self.save(attempt, "list_compare", name, header, rows, cancel)
+        if changed:
+            return self.receipt("list_compare", saved, changed)
         kept = {"matches": f"Kept the {plural(len(rows), 'row')} that are in {right.name}",
                 "non_matches": f"Kept the {plural(len(rows), 'row')} that are not in {right.name}",
                 "all": f"Kept all {plural(len(rows), 'row')} with a matched column"}[args.keep]
@@ -184,16 +200,22 @@ class ListSteps:
         batch = [item for item in pending if item[0] in wanted]
         if batch:
             # Ask before the model writes anything: the loop below also records each contact in the ledger.
-            self.flow.confirm_write(
+            artifact = artifacts.table(table.name, ("email", "name"), [
+                {"email": address, "name": row.get(names, "") if names else ""} for address, row in batch],
+                editable=False)
+            changes = self.flow.confirm_write(
                 attempt, "list_write_emails",
                 f"Write {plural(len(batch), 'email')} for {table.name} and save them to {output}",
                 "Contacts:\n" + "\n".join(" | ".join(part for part in (address, row.get(names, "") if names else "")
-                                                     if part) for address, row in batch), cancel)
+                                                     if part) for address, row in batch), cancel, artifact=artifact)
+            if changes:
+                batch = [batch[index] for index in artifacts.revise(artifact, changes)]
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
         written = skipped = failed = 0
-        new_rows, stop = [], None
+        new_rows, stop, steered_from = [], None, 0
+        allowed = self.flow.allowed(attempt.task["role"])
         for number, (address, row) in enumerate(batch, 1):
             key = f"email:{address}"
             if key in run:
@@ -206,13 +228,15 @@ class ListSteps:
             except ToolError as exc:
                 stop = exc
                 break
+            if run.take_steering(lambda text: not needs_new_turn(text, allowed)):
+                steered_from = steered_from or number
             self.flow.progress(attempt, "list_write_emails", f"Writing email {number} of {len(batch)}")
             organization = (row.get(names, "") if names else "") or site_domain(address)
             self.add_contact(ledger, table.name, address, organization, row)
             try:
                 # Each email has the turn's time limit to itself, so a long batch is not cut off part-way.
                 with pause_turn_limit():
-                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address)
+                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, directions=run.steered[-3:])
             except KeyboardInterrupt:
                 stop = ToolError("canceled", "Canceled while writing emails.")
                 break
@@ -234,14 +258,16 @@ class ListSteps:
             written += 1
         saved = None
         if new_rows:
-            saved = self.save(attempt, "list_write_emails", output, EMAIL_COLUMNS, done + new_rows, cancel,
-                              overwrite=True)
+            saved, _ = self.save(attempt, "list_write_emails", output, EMAIL_COLUMNS, done + new_rows, cancel,
+                                 overwrite=True)
         if stop is not None:
             raise ToolError(stop.code, f"{stop} {plural(written, 'email')} written before stopping"
                             + (f", saved to {saved}." if saved else "."))
         remaining = len(pending) - written - skipped
         message = f"Wrote {plural(written, 'email')} for {table.name}"
         message += f", saved to {saved}." if saved else "."
+        if steered_from:
+            message += f" Your new directions were used from email {steered_from} on."
         if skipped:
             message += (f" Skipped {plural(skipped, 'contact')} that the outreach ledger blocks (already contacted, "
                         "opted out or bounced).")
@@ -305,14 +331,20 @@ class ListSteps:
         batch = attempt.run.memo("batch", lambda: [
             intent for _, intent in filter(None, drafts)
             if not self.flow.recorded_write(attempt.task["id"], provided_intent(intent))][:args.limit])
-        fresh = [draft for draft, intent in filter(None, drafts) if intent in batch]
+        waiting = [(draft, intent) for draft, intent in filter(None, drafts) if intent in batch]
+        fresh, approved = [draft for draft, _ in waiting], {intent: draft for draft, intent in waiting}
         if fresh:
-            self.flow.confirm_write(
+            changes = self.flow.confirm_write(
                 attempt, "list_email_drafts",
                 f"Save {plural(len(fresh), 'email')} from {table.name} to Fastmail Drafts",
                 "\n\n---\n\n".join(f"To: {', '.join(draft.to)}\nSubject: {draft.subject}\n\n{preview(draft.body, 1500)}"
                                     for draft in fresh), cancel,
-                content=json.dumps([[draft.to, draft.subject, draft.body] for draft in fresh], ensure_ascii=False))
+                content=json.dumps([[draft.to, draft.subject, draft.body] for draft in fresh], ensure_ascii=False),
+                artifact=artifacts.emails(fresh))
+            if changes:
+                approved = {waiting[index][1]: draft
+                            for index, draft in artifacts.revise_drafts(fresh, changes).items()}
+                batch = [intent for intent in batch if intent in approved]
         for item in drafts:
             if created >= args.limit:
                 break
@@ -328,7 +360,7 @@ class ListSteps:
                                    f"Saving draft {batch.index(intent) + 1} of {len(batch)}")
             try:
                 result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None, intent,
-                                            cancel=cancel)
+                                            cancel=cancel, content=approved.get(intent))
             except ToolError as exc:
                 if exc.code == "outcome_unknown" and attempt.run.resumed and intent in batch:
                     # The crash hit while this one was being saved. Leave it alone and finish the others.
