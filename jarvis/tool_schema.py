@@ -111,6 +111,11 @@ class ListEmailDrafts(Strict):
     limit: int = Field(default=25, ge=1, le=25)
 
 
+class BatchRun(Strict):
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    script: Body
+
+
 class WebLookup(Strict):
     queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=2)
 
@@ -240,6 +245,21 @@ TOOLS = {
         "Save each email in a CSV made by list_write_emails to the user's Fastmail Drafts folder, one draft per "
         "row. Never sends.",
     ),
+    "batch_run": ToolSpec(
+        BatchRun,
+        "Run one short Python script that repeats the same work for many rows or files, such as a mail merge. script "
+        "is Python source. Modules, classes and .format() are not available, so use no import and write f-strings. It can "
+        "call Python's basic functions and these, which are already defined. "
+        "read_csv(name) returns every row of a drafts-folder CSV as a list of dicts with text values. "
+        "save_csv(name, rows) saves a list of dicts as a new CSV. file_read(path), draft_read(path), "
+        "email_search(query, limit) and email_read(query) return text. draft_create(name, content) creates a .md or "
+        ".txt draft; name is a file name without a folder. email_draft_create(to, cc, bcc, subject, body) saves a Fastmail draft and never sends; to is a "
+        "list of addresses, so pass to=[...], subject=... and body=... by name. print(text) shows a result to the user. "
+        "Skip rows with a missing value that the work needs. The user approves everything before it is saved. "
+        "summary says in one sentence what the script does. Example script:\n"
+        'for row in read_csv("people.csv"):\n    if row["email"]:\n'
+        '        draft_create(f"{row[\'name\']}.md", f"Hi {row[\'name\']}")',
+    ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
     "workspace_search": ToolSpec(WorkspaceSearch, "Find a literal string in project source.", managed=True),
@@ -321,6 +341,11 @@ class ListEmailDraftsAction(Strict):
     arguments: ListEmailDrafts
 
 
+class BatchRunAction(Strict):
+    action: Literal["batch_run"]
+    arguments: BatchRun
+
+
 class NoAction(Strict):
     action: Literal["none"]
     arguments: ClipboardRead
@@ -329,7 +354,7 @@ class NoAction(Strict):
 ENVELOPE = TypeAdapter(Annotated[
     Union[ReadAction, DraftReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
           EmailSearchAction, EmailReadAction, EmailExclusionsAction, ListGatherAction, ListCompareAction,
-          ListWriteEmailsAction, ListEmailDraftsAction, NoAction],
+          ListWriteEmailsAction, ListEmailDraftsAction, BatchRunAction, NoAction],
     Field(discriminator="action"),
 ])
 ENVELOPE_MODELS = {
@@ -339,6 +364,7 @@ ENVELOPE_MODELS = {
     "email_exclusions": EmailExclusionsAction,
     "list_gather": ListGatherAction, "list_compare": ListCompareAction,
     "list_write_emails": ListWriteEmailsAction, "list_email_drafts": ListEmailDraftsAction,
+    "batch_run": BatchRunAction,
     "none": NoAction,
 }
 

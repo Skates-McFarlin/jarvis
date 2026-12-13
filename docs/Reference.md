@@ -106,6 +106,7 @@ When you ask whether Jarvis can do something ("Is it possible to…", "Are you a
 | `list_compare` | A new CSV with the rows of one list that do or do not match another, by email, domain or name. |
 | `list_write_emails` | One outreach email per row of a list, saved to `<list>-emails.csv`. |
 | `list_email_drafts` | One Fastmail draft per email in a `-emails.csv` file. Jarvis never sends them. |
+| `batch_run` | One script that does the same work for every row or file. See [Batch scripts](#batch-scripts). |
 
 Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes, except CSV files read by `draft_read`, which may be up to 2 MiB. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. Check the resource before creating a new intent.
 
@@ -131,6 +132,7 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 - The mark follows email, list text and text captured by the quick overlay through the chat. If Jarvis read an email earlier in a chat, saving a later reply from that chat to Fastmail asks first. Web answers never enter later prompts, so they do not mark a chat.
 - All CSV lists count, including ones you made, because Jarvis cannot tell where a file's contents came from.
 - Each list step that saves something asks once. `list_email_drafts` asks once for the whole batch.
+- A batch script always asks, whatever it read, because the model wrote it. It asks once for each CSV, once for all text drafts and once for all emails, and saves nothing until you have approved them all.
 - Voice requests cannot show a card, so these actions are refused with a message to type the request instead.
 - Workspace edits and the project checks they run always need approval, whatever the turn read.
 
@@ -293,6 +295,76 @@ Plain "Find donut shops in Leeds" is still a web search question. To build a lis
 **Write emails** needs the local model and `product.name` in project memory, and uses the same drafting rules as `outreach draft` (word limit, links setting, required citations). Each listed address is added to the outreach ledger, with the list file and source page as its source, so the ledger's checks apply: a contact who opted out, bounced or was already contacted is saved with a `skipped:` status and no email. Jarvis writes up to 10 emails per message (25 at most) and adds them to the same `-emails.csv` file, so asking again continues with the rows that have none. An email the model does not finish is left for the next request.
 
 **Save Fastmail drafts** creates one draft per row with status `written`, up to 25 per message. Each draft is recorded by file, address, subject and body, so asking again never creates a duplicate.
+
+## Batch scripts
+
+For work that repeats, the model writes one short Python script and Jarvis runs it, instead of calling the model again for every row. A mail merge over 40 rows needs one model call.
+
+Jarvis uses a script when the first line of your message names one or asks for the same work on every row:
+
+- "Do a mail merge for each row in shops.csv with this template:", followed by the template
+- "For each row in shops.csv, add a greeting column and save it as greetings.csv"
+- "Run a batch script on shops.csv that counts the shops in each city"
+
+"Write intro emails for each row in shops.csv" is still the **Write emails** list step, where the model writes every email separately from project memory. "Write a Python script that…" is a request for code, so nothing runs.
+
+A script can call these functions, within the same folders and role permissions as the tools of the same name:
+
+| Function | Result |
+| --- | --- |
+| `read_csv(name)` | Every row of a CSV in the drafts folder |
+| `file_read`, `draft_read`, `email_search`, `email_read` | Text, as from the tool |
+| `save_csv(name, rows)` | A new CSV in the drafts folder. An existing file is never replaced. |
+| `draft_create(name, content)` | A new .md or .txt draft |
+| `email_draft_create(to, cc, bcc, subject, body)` | A Fastmail draft, never sent |
+| `print(...)` | Text shown to you under the result. It is not included in later prompts. |
+
+Scripts cannot search the web, use the clipboard or call the model, so wording comes from your template.
+
+**Saving.** What a script saves is only collected while it runs. You then review it in the Artifacts pane, where you can change or leave out emails and CSV rows. If a script fails, nothing has been saved, and the model gets up to two tries to correct it. A script in an approved plan is not changed, so the plan stops there instead. Emails to an address that the outreach ledger lists as opted out or bounced are left out, and the result says how many. An earlier contact does not block a draft. Identical drafts are saved once per chat. A resumed run does not run the script again.
+
+**Limits.** A script can make 1,000 tool calls and save 100 emails, 100 text drafts and 10 CSV files. It stops after 5 minutes, 20 seconds of processor time or 256 MB of memory.
+
+**Sandbox.** Jarvis checks the script before it runs. Only basic Python is allowed, with a fixed list of functions and text, list and dict methods. Import lines are ignored. The script runs in a separate process with no access to your keys or environment, under Windows limits on memory, processor time and starting programs. That process refuses to open files or connections, and passes every tool call back to Jarvis, which checks it. It still runs under your Windows account, so the protection comes from these checks rather than from a separate user or virtual machine.
+
+## Skills and folder rules
+
+Skills and folder rules are Markdown files with your own instructions. Jarvis reads them only for a request that needs them. They go next to that request and never into the system message, so the model server can keep reusing the processed chat. They are not saved in the chat.
+
+### Skills
+
+A skill describes how you want one kind of work done. Save it as `.jarvis/skills/<name>.md` or `.jarvis/skills/<name>/SKILL.md`:
+
+```markdown
+---
+name: clinic-outreach
+description: Intro emails to clinics
+triggers: clinic list, mail merge
+---
+Mention the clinic's city in the first sentence.
+End every email with "The Example Team".
+```
+
+A skill loads when your message starts with `/clinic-outreach`, or when its first line contains one of the triggers. Jarvis loads up to two skills for a message. Each can be up to 6 KB. `jarvis skills` lists them and names any that cannot be used. "What can you do?" lists them too.
+
+Skills apply to chat, tools, plans and the emails that **Write emails** writes. Web answers, screen reviews and code edits do not use them. To keep them in another folder, set it in `jarvis.local.toml`. It cannot be inside the drafts folder, because Jarvis saves files there.
+
+```toml
+[skills]
+root = "D:/Jarvis/skills"
+```
+
+### Folder rules
+
+An `AGENTS.md` file holds rules for the folder it is in.
+
+| Folder | Used for |
+| --- | --- |
+| A project you select for code edits | Every step of the edit. The `AGENTS.md` of a subfolder is added once Jarvis opens something in it. |
+| The drafts folder | List steps, batch scripts, plans and drafts |
+| The source folder | Reading a file there, with the rules of each folder on the way to it |
+
+Up to 4 KB of each file is used. Rules say how to do the work. They cannot widen what Jarvis may access, skip an approval or drop a required check. For a project you did not write, read its `AGENTS.md` first, because Jarvis follows it when proposing edits. `draft_create` cannot create an `AGENTS.md`.
 
 ## Request dumps
 

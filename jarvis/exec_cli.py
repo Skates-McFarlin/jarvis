@@ -31,7 +31,7 @@ EXIT_CODES = {"completed": DONE, "awaiting_approval": WAITING, "canceled": STOPP
 CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # Continuing one of these after it was approved uses no model.
 SAVE_ONLY = {"draft_create", "email_draft_create", "email_exclusions", "list_gather", "list_compare",
-             "list_email_drafts"}
+             "list_email_drafts", "batch_run"}
 
 
 def email_count(value):

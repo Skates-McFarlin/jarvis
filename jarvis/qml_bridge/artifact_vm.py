@@ -23,7 +23,7 @@ QML_IMPORT_MAJOR_VERSION = 1
 
 TAB = "artifacts"
 # Tools that save a CSV in the drafts folder.
-TABLE_TOOLS = {"list_gather", "list_compare", "list_write_emails"}
+TABLE_TOOLS = {"list_gather", "list_compare", "list_write_emails", "batch_run"}
 
 
 def diff_text(item: dict[str, str], after: str) -> str:

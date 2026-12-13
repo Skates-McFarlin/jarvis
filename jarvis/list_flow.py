@@ -256,7 +256,8 @@ class ListSteps:
             try:
                 # Each email has the turn's time limit to itself, so a long batch is not cut off part-way.
                 with pause_turn_limit():
-                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, directions=run.steered[-3:])
+                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, directions=[
+                        *([attempt.guidance] if attempt.guidance else []), *run.steered[-3:]])
             except KeyboardInterrupt:
                 stop = ToolError("canceled", "Canceled while writing emails.")
                 break

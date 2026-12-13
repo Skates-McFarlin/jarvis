@@ -109,7 +109,8 @@ def test_every_writing_tool_is_refused_in_plan_mode(planning):
         "email_draft_create": {"to": ["a@example.com"], "subject": "Hi", "body": "Hello"}, "email_exclusions": {},
         "list_gather": {"source": "mail", "query": "donuts"},
         "list_compare": {"file": "clinics.csv", "other": "clinics.csv", "keep": "all"},
-        "list_write_emails": {"file": "clinics.csv"}, "list_email_drafts": {"file": "clinics.csv"}}
+        "list_write_emails": {"file": "clinics.csv"}, "list_email_drafts": {"file": "clinics.csv"},
+        "batch_run": {"summary": "Save a note.", "script": "draft_create('note.md', 'Hello')"}}
     assert {name for name in TOOLS if name not in READ_ONLY_TOOLS | {"workspace_plan"}} == set(calls)
     for name, arguments in calls.items():
         with pytest.raises(ToolError) as caught:
@@ -358,3 +359,13 @@ def test_other_work_keeps_plan_mode_on_for_a_new_chat(window, qapp):  # noqa: F8
     window.ctx.adapter.submit_custom(work, kind="knowledge")
     settle(window, qapp)
     assert window.composer.planMode
+
+
+def test_a_batch_script_in_a_plan_is_checked_and_still_asks_before_it_saves(planning):
+    write_table(planning.root, "clinics.csv", ["email"], [{"email": CLINICS[0]}])
+    script = "for row in read_csv('clinics.csv'):\n    draft_create('note.md', row['email'])"
+    planning.ask(plan(step("batch_run", summary="Make a note.", script="os.mkdir(1)")),
+                 plan(step("batch_run", summary="Make a note.", script=script)))
+    assert ".mkdir is not available" in json.dumps(planning.model.seen[1])
+    assert [request.tool for request in planning.asked] == ["plan", "batch_run"]
+    assert (planning.root / "note.md").read_text(encoding="utf-8") == CLINICS[0]

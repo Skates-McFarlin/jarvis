@@ -61,6 +61,7 @@ class Config:
     memory: dict = field(default_factory=dict)
     overlay: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=dict)
+    skills: dict = field(default_factory=dict)
 
     @cached_property
     def credentials(self):
@@ -95,6 +96,7 @@ class Config:
             local.get("memory", {}),
             local.get("overlay", {}),
             local.get("hooks", {}),
+            local.get("skills", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
@@ -106,6 +108,8 @@ class Config:
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
         if not isinstance(config.overlay.get("hotkey", ""), str):
             raise JarvisError('Set [overlay] hotkey to a key combination such as "Ctrl+Alt+J", or "off", in TOML.')
+        if not isinstance(config.skills.get("root", ""), str):
+            raise JarvisError("Set [skills] root to a folder in TOML.")
         validate_config(config.hooks)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")

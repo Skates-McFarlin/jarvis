@@ -13,12 +13,19 @@ class KillOnCloseJob:
     Processes a job member starts join the job too, so closing it stops a whole process tree. The
     llama-server job stays open for Jarvis's whole run, so Windows closes it when Jarvis exits,
     crashes or is killed, and the server goes with it. Elsewhere it does nothing.
+
+    The limits are optional. Windows stops a process that passes its CPU time, and refuses memory or a new process
+    beyond the others.
     """
 
     _KILL_ON_JOB_CLOSE = 0x2000
+    _PROCESS_TIME = 0x2
+    _ACTIVE_PROCESS = 0x8
+    _PROCESS_MEMORY = 0x100
     _EXTENDED_LIMIT_INFORMATION = 9
 
-    def __init__(self) -> None:
+    def __init__(self, *, processes: int = 0, memory_bytes: int = 0, cpu_seconds: int = 0) -> None:
+        self._limits = (processes, memory_bytes, cpu_seconds)
         self._handle: int | None = None
         self._kernel32: Any = None
         if sys.platform != "win32":
@@ -77,7 +84,13 @@ class KillOnCloseJob:
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
         info = _Extended()
-        info.BasicLimitInformation.LimitFlags = self._KILL_ON_JOB_CLOSE
+        processes, memory_bytes, cpu_seconds = self._limits
+        info.BasicLimitInformation.LimitFlags = (
+            self._KILL_ON_JOB_CLOSE | (self._ACTIVE_PROCESS if processes else 0)
+            | (self._PROCESS_MEMORY if memory_bytes else 0) | (self._PROCESS_TIME if cpu_seconds else 0))
+        info.BasicLimitInformation.ActiveProcessLimit = processes
+        info.BasicLimitInformation.PerProcessUserTimeLimit = cpu_seconds * 10_000_000  # 100 ns units
+        info.ProcessMemoryLimit = memory_bytes
         if not kernel32.SetInformationJobObject(
             handle, self._EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
         ):

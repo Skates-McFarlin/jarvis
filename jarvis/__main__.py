@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import credentials_cli, exec_cli, project_cli
+from . import credentials_cli, exec_cli, guidance, project_cli
 from .config import Config, JarvisError, ROLES
 from .credentials import isolate_environment
 from .handoff import Spec, export_spec, validate_export
@@ -68,6 +68,7 @@ def parser():
     workspace.add_argument("--max-fix-rounds", type=count, default=2,
                            help="Maximum repair proposals after a failed check (default: 2)")
     commands.add_parser("roles", help="List the four role presets")
+    commands.add_parser("skills", help="List the Markdown skills Jarvis can load, and any it cannot use")
     commands.add_parser("sprint", help="Show objective completion count and context generation")
     task = commands.add_parser("task", help="Manage objective records").add_subparsers(dest="action", required=True)
     task.add_parser("list")
@@ -225,6 +226,11 @@ def main(argv=None):
         config = Config.load(args.config or (local if local.is_file() else Path("jarvis.toml")))
         isolate_environment(config)
         backend = args.backend or config.backend
+        if args.command == "skills":
+            output({"folder": str(guidance.skills_root(config)), "skills": [
+                {"name": skill.name, "description": skill.description, "triggers": skill.triggers,
+                 **({"problem": skill.problem} if skill.problem else {})} for skill in guidance.list_skills(config)]})
+            return 0
         if args.command == "credentials":
             output(credentials_cli.run(args, config))
             return 0

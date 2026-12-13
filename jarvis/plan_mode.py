@@ -14,6 +14,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints, ValidationError
 
 from . import artifacts, stop_hooks
+from .batch_flow import check_script
 from .cancellation import check_turn
 from .config import JarvisError
 from .core import message
@@ -61,6 +62,7 @@ Read first when the request depends on a file, an email or the web. Then finish 
 A step can use a CSV that an earlier step saves: set save_as in the earlier step and use that name. Emails written for
 name.csv are saved as name-emails.csv. Leave out limit to cover a whole list. Use only file names that the user gave,
 the session state lists or a step saves. Never say that a step has run.
+If user_instructions is present, follow them for how to do the work. The request decides what to do.
 If user_updates is present, the user sent those directions while you worked. Follow them over the request, newest first."""
 
 
@@ -72,7 +74,7 @@ class PlanRun:
         self.run = run if run is not None else LocalSteps()
         self.cancel, self.online, self.parent = cancel, online, parent or {}
         self.status = on_status or (lambda _: None)
-        self.attempt = flow.attempt(task_id, "plan")
+        self.attempt = flow.guided(flow.attempt(task_id, "plan"), ("draft_read",))
         self.attempt.taint.mark(*self.run.get("plan_taint", []))
         role = self.attempt.task["role"]
         self.reads = [name for name in TOOLS if name in flow.permitted(role) & READ_ONLY_TOOLS
@@ -150,6 +152,8 @@ class PlanRun:
         _, facts = session_state(self.flow.state, self.task_id, self.flow.draft_root)
         payload = {"request": self.text, "responses_left": left, "session_state": facts,
                    "untrusted_boundary": {"source": "tool_output", "trust": "untrusted"}, "results": []}
+        if self.attempt.guidance:
+            payload["user_instructions"] = sanitize_untrusted_payload(self.attempt.guidance)
         if self.run.steered:
             payload["user_updates"] = self.run.steered[::-1][:4]
         _, _, turns, _ = self.flow.state.snapshot(self.task_id, 1, **self.parent)
@@ -199,6 +203,8 @@ class PlanRun:
                 raise ToolError("invalid_plan", f"Step {number}: {step.tool[:40]} is not a step tool.")
             try:
                 args, _ = heal_arguments(step.tool, json.dumps(step.arguments))
+                if step.tool == "batch_run":
+                    check_script(args.script)
             except ToolError as exc:
                 raise ToolError("invalid_plan", f"Step {number}: {exc}") from None
             if step.tool in NAMES_A_FILE and args.save_as is None and number < len(plan.steps):
@@ -293,7 +299,8 @@ class PlanRun:
         return messages
 
     def call(self, tool, arguments, scope, intent):
-        attempt = replace(self.flow.attempt(self.task_id, "plan"), run=ScopedSteps(self.run, scope))
+        attempt = replace(self.flow.attempt(self.task_id, "plan"), run=ScopedSteps(self.run, scope),
+                          guidance=self.attempt.guidance)
         # The approved step is the only thing this call may do.
         self.flow.only = frozenset({tool})
         attempt.taint.mark(*self.run.get("plan_taint", []))

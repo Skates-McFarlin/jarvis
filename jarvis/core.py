@@ -121,9 +121,12 @@ class Core:
         backend_recover=None,
         max_recovery_attempts: int = 2,
         capabilities: str = "",
+        guidance: str = "",
     ):
         self.config, self.state, self.runtime = config, state, runtime
         self.capabilities = capabilities
+        # Skills loaded for this request. They go in the turn note, so the system message stays the same.
+        self.guidance = guidance
         self.governor = governor
         self.system_one = system_one
         self.on_recovery = on_recovery
@@ -248,6 +251,8 @@ class Core:
         turn_notes = [facts] if facts else []
         if self.capabilities:
             turn_notes.append(self.capabilities)
+        if self.guidance:
+            turn_notes.append(self.guidance)
         if offline:
             turn_notes.append("No live lookup occurred. State the limits of any time-sensitive claims.")
         if knowledge:

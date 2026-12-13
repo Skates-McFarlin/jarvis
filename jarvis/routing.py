@@ -317,8 +317,34 @@ def capability_question(text):
                                                        rest, re.I))
 
 
+# One script over many rows or files. Asking for a script to be written is a request for code, so it is left out.
+BATCH_NAMED = re.compile(
+    r"\b(?:in|as|with|using|use|run|via)\s+(?:one|a|an|the)\s+(?:single\s+)?(?:batch(?:\s+script)?|(?:python\s+)?script)\b"
+    r"|\bmail[- ]?merge\b|\bbatch script\b", re.I,
+)
+EACH_ROW = re.compile(
+    r"\b(?:each|every|all(?:\s+the)?)\s+(?:of\s+the\s+)?(?:\d+\s+)?(?:rows?|lines?|contacts?|entries|entry|files?)\b", re.I)
+TEMPLATE = re.compile(r"\b(?:this|the|that|my|a|following)\s+(?:[\w'’-]+\s+)?template\b", re.I)
+WANTS_CODE = re.compile(r"\b(?:write|create|make|give me|show me|generate)\s+(?:me\s+)?(?:an?|the|some)\s+"
+                        r"(?:[\w'’-]+\s+){0,2}?script\b", re.I)
+
+
+def _batch_request(request):
+    """True when the first line asks for the same work on every row of a list.
+
+    A template or a named script always counts. Otherwise the list steps, which have the model write each email, keep
+    the requests they cover.
+    """
+    if WANTS_CODE.search(request):
+        return False
+    rows, listed = EACH_ROW.search(request), CSV_NAME.search(request) or LIST_REF.search(request)
+    if BATCH_NAMED.search(request) or TEMPLATE.search(request) and rows:
+        return bool(rows or listed)
+    return bool(rows and CSV_NAME.search(request)) and _list_operation(request, strict=True) is None
+
+
 def list_tool(text):
-    """Return the list operation the current request asks for, "compound" for several at once, or None."""
+    """Return the list operation or batch script the request asks for, "compound" for several steps, or None."""
     found = _list_request(text)
     if found is None and (tail := action_tail(text)) is not None:
         found = _list_request(tail)
@@ -327,7 +353,12 @@ def list_tool(text):
 
 def _list_request(text):
     request, _, pasted = text.strip().partition("\n")
-    if pasted.strip() or LIST_QUESTION.search(request) or MENTION_ONLY.search(request):
+    if LIST_QUESTION.search(request) or MENTION_ONLY.search(request):
+        return None
+    if _batch_request(request):
+        # A template usually follows the request, so text below the first line is expected here.
+        return "batch_run"
+    if pasted.strip():
         return None
     if _mailbox_request(request) == "email_exclusions":
         return None

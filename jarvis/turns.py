@@ -20,6 +20,7 @@ from .context_budget import (
     estimate_messages_tokens,
 )
 from .core import Core, make_system, message
+from .guidance import list_skills, select_skills, skill_text
 from .knowledge import Knowledge
 from .plan_mode import PlanRun
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
@@ -61,6 +62,8 @@ FILE_FEATURE = ("Files: Jarvis can read .md and .txt files in its source folder,
                 "drafts folder, and save new .md or .txt drafts there.")
 CLIPBOARD_FEATURE = "Clipboard: Jarvis can read or replace the Windows clipboard text through an explicit tool command."
 MCP_FEATURE = "Connected source: Jarvis can read one configured MCP reference through an explicit tool command."
+BATCH_FEATURE = ("Batch scripts: Jarvis can write and run one script that does the same work for every row of a CSV list or "
+                 "for many files, such as a mail merge from a template, and saves the results after the user approves.")
 LIST_LEAD = "Lists: Jarvis works on CSV lists in its drafts folder, one step per message, saving each result as a new CSV"
 LIST_STEPS = (
     # (tool, needs web search, needs Fastmail, step)
@@ -96,7 +99,7 @@ def list_line(tools, web, mail):
     return LIST_LEAD + ": " + "; ".join(steps) + "." if steps else ""
 
 
-def capability_note(search_provider, tools, text=None):
+def capability_note(search_provider, tools, text=None, skills=()):
     """List the features Jarvis runs outside the reply.
 
     As passive reference, the mail lines are left out unless the request is about mail, and the list line unless
@@ -126,6 +129,11 @@ def capability_note(search_provider, tools, text=None):
     if text is None or asking or compound or LIST_TOPIC.search(text):
         if line := list_line(tools, web, mail):
             features.append(line)
+        if "batch_run" in tools:
+            features.append(BATCH_FEATURE)
+    if asking and skills:
+        features.append("Skills the user saved: " + "; ".join(
+            f"/{skill.name}" + (f" ({skill.description[:120]})" if skill.description else "") for skill in skills[:12]) + ".")
     if not features:
         return ""
     note = CAPABILITY_LABEL + ":\n- " + "\n- ".join(features)
@@ -376,19 +384,26 @@ class Turns:
         if evidence_query is not None and (online is True or public_queries):
             raise JarvisError("Run public search and local document evidence as separate requests.")
 
+        # Skills are read only when this request uses them, and never become part of the system message.
+        guidance = ""
+        if not screenshot:
+            text, chosen = select_skills(self.config, text)
+            guidance = skill_text(chosen)
+            if chosen and on_event is not None and hasattr(on_event, "phase_changed"):
+                on_event.phase_changed("Reading skills", ", ".join(skill.name for skill in chosen))
         active_sys1 = self._active_system_one()
         if run is not None and "call" in run:
             # The model chose this tool before the turn stopped. Continue there instead of asking it again.
             if on_status is not None:
                 on_status("Continuing")
             return ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
-                            confirm=confirm, run=run).resume(
+                            confirm=confirm, run=run, guidance=guidance).resume(
                 task_id, text, mode, callback, cancel=cancel, on_budget=record_budget, parent_turn_id=parent_turn_id)
         allowed_tools = set(TOOLS)
         tool_flow = None
         if tool_mode != "off" and not screenshot:
             tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
-                                 confirm=confirm, run=run)
+                                 confirm=confirm, run=run, guidance=guidance)
             if self.state is not None and task_id is not None:
                 try:
                     task_row, _, _, _ = self.state.snapshot(task_id, 0)
@@ -479,7 +494,7 @@ class Turns:
         reply = None
         if tool_mode != "off" and effective_evidence_query is None:
             flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
-                                         system_one=active_sys1, confirm=confirm, run=run)
+                                         system_one=active_sys1, confirm=confirm, run=run, guidance=guidance)
             reply = flow.ask(
                 task_id, text, resolved_mode, tool_mode or "envelope", callback,
                 cancel=cancel, route=decision.tool_route, on_budget=record_budget,
@@ -496,7 +511,9 @@ class Turns:
                 on_recovery=self.on_recovery,
                 backend_recover=self.backend_recover,
                 capabilities=capability_note(self.config.search.get("provider", "auto"),
-                                             allowed_tools if tool_flow is not None else (), text),
+                                             allowed_tools if tool_flow is not None else (), text,
+                                             list_skills(self.config)),
+                guidance=guidance,
             )
             try:
                 reply = core.ask(
