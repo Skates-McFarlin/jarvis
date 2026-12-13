@@ -146,25 +146,25 @@ class SchemaMigrationTests(unittest.TestCase):
         db_path = self.root / "state" / "jarvis.sqlite3"
         _create_phase1_db(db_path)
         state = State(db_path, "demo")
-        self.assertEqual(state.schema_version(), 2)
+        self.assertEqual(state.schema_version(), CURRENT_SQLITE_SCHEMA_VERSION)
 
-        def broken_v3(db: sqlite3.Connection) -> None:
+        def broken_step(db: sqlite3.Connection) -> None:
             db.execute("CREATE TABLE broken_temp (id INTEGER PRIMARY KEY)")
             db.execute("INSERT INTO broken_temp(id) VALUES (1)")
             raise RuntimeError("simulated crash mid-migration")
 
-        migrations = (*DEFAULT_SQLITE_MIGRATIONS, MigrationStep(3, "v3_broken", broken_v3))
+        migrations = (*DEFAULT_SQLITE_MIGRATIONS, MigrationStep(CURRENT_SQLITE_SCHEMA_VERSION + 1, "broken", broken_step))
         with self.assertRaises(PersistenceError) as ctx:
-            migrate_sqlite(db_path, migrations=migrations, target_version=3)
+            migrate_sqlite(db_path, migrations=migrations, target_version=CURRENT_SQLITE_SCHEMA_VERSION + 1)
 
         self.assertEqual(ctx.exception.code, "migration_failed")
         self.assertIsNotNone(ctx.exception.backup_path)
         self.assertTrue(Path(ctx.exception.backup_path).is_file())
 
-        # Database must be restored to exact v2 state without broken_temp.
+        # Database must be restored to the current version without broken_temp.
         conn = sqlite3.connect(db_path)
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SQLITE_SCHEMA_VERSION)
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertNotIn("broken_temp", tables)
             self.assertEqual(conn.execute("SELECT goal FROM tasks WHERE id=1").fetchone()[0], "Ship v1")

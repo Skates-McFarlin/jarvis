@@ -16,6 +16,7 @@ from .config import JarvisError
 from .ledger import Ledger, domain_key, email_key
 from .lists import (compare, email_column, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
+from .runtime import pause_turn_limit
 from .taint import preview
 from .tool_io import utf8_bytes
 from .tool_schema import EmailDraftCreate, ToolError
@@ -57,10 +58,14 @@ class ListSteps:
         self.flow.confirm_write(
             attempt, tool, f"Save {plural(len(rows), 'row')} to {name}",
             " | ".join(header) + "\n" + preview(shown, 4000)
-            + (f"\n[{len(rows) - PREVIEW_ROWS} more rows not shown]" if len(rows) > PREVIEW_ROWS else ""), cancel)
+            + (f"\n[{len(rows) - PREVIEW_ROWS} more rows not shown]" if len(rows) > PREVIEW_ROWS else ""), cancel,
+            content=json.dumps([header, rows], ensure_ascii=False))
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
-        return write_table(self.root, name, header, rows, overwrite=overwrite)
+        if overwrite:
+            return write_table(self.root, name, header, rows, overwrite=True)
+        # A resumed run that already saved its file must not save a second copy under another name.
+        return attempt.run.memo("saved", lambda: write_table(self.root, name, header, rows))
 
     def receipt(self, tool, target, message):
         from .tool_flow import Receipt
@@ -82,7 +87,7 @@ class ListSteps:
         web = self.flow.web_search()
         if web.provider is None:
             raise ToolError("web_unavailable", "Web search is turned off, so Jarvis cannot find organisations.")
-        rows, counts = Collector(web).collect(query, args.limit, cancel)
+        rows, counts = attempt.run.memo("gathered", lambda: Collector(web).collect(query, args.limit, cancel))
         attempt.taint.mark("web")
         check_turn(cancel)
         if not rows:
@@ -103,8 +108,8 @@ class ListSteps:
         fastmail = self.flow.fastmail
         if fastmail is None:
             raise ToolError("mail_unavailable", "Fastmail is not connected, so Jarvis cannot list people from mail.")
-        people, scanned, more = fastmail.people(args.query, args.people, args.max_emails,
-                                                should_stop=lambda: check_turn(cancel))
+        people, scanned, more = attempt.run.memo("gathered", lambda: fastmail.people(
+            args.query, args.people, args.max_emails, should_stop=lambda: check_turn(cancel)))
         attempt.taint.mark("email")
         check_turn(cancel)
         rows = [{"email": address, "name": info.get("name", ""), "domain": site_domain(address),
@@ -163,6 +168,11 @@ class ListSteps:
             if exc.code != "not_found":
                 raise
             done = []
+        run = attempt.run
+        if "batch" in run:
+            # Resuming: this run's own rows come from its finished steps, saved to the file or not.
+            mine = set(run.get("batch"))
+            done = [row for row in done if valid_email(row.get("email", "")) not in mine]
         finished = {valid_email(row.get("email", "")) for row in done}
         names = name_column(table)
         pending = []
@@ -170,7 +180,8 @@ class ListSteps:
             address = valid_email(row.get(column, ""))
             if address and address not in finished and address not in {item[0] for item in pending}:
                 pending.append((address, row))
-        batch = pending[:args.limit]
+        wanted = run.memo("batch", lambda: [address for address, _ in pending[:args.limit]])
+        batch = [item for item in pending if item[0] in wanted]
         if batch:
             # Ask before the model writes anything: the loop below also records each contact in the ledger.
             self.flow.confirm_write(
@@ -183,16 +194,25 @@ class ListSteps:
         outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
         written = skipped = failed = 0
         new_rows, stop = [], None
-        for address, row in batch:
+        for number, (address, row) in enumerate(batch, 1):
+            key = f"email:{address}"
+            if key in run:
+                new_rows.append(run.get(key))
+                written += new_rows[-1]["status"] == WRITTEN
+                skipped += new_rows[-1]["status"] != WRITTEN
+                continue
             try:
                 check_turn(cancel)
             except ToolError as exc:
                 stop = exc
                 break
+            self.flow.progress(attempt, "list_write_emails", f"Writing email {number} of {len(batch)}")
             organization = (row.get(names, "") if names else "") or site_domain(address)
             self.add_contact(ledger, table.name, address, organization, row)
             try:
-                draft = outreach.draft(self.flow.runtime, attempt.task["id"], address)
+                # Each email has the turn's time limit to itself, so a long batch is not cut off part-way.
+                with pause_turn_limit():
+                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address)
             except KeyboardInterrupt:
                 stop = ToolError("canceled", "Canceled while writing emails.")
                 break
@@ -200,8 +220,8 @@ class ListSteps:
                 text = str(exc)
                 if text.startswith("Draft blocked by ledger:"):
                     reason = text.split(":", 1)[1].split(".")[0].strip()
-                    new_rows.append({"email": address, "organization": organization, "subject": "", "body": "",
-                                     "status": f"skipped: {reason.replace('_', ' ')}"})
+                    new_rows.append(run.put(key, {"email": address, "organization": organization, "subject": "",
+                                                  "body": "", "status": f"skipped: {reason.replace('_', ' ')}"}))
                     skipped += 1
                     continue
                 if any(part in text for part in RETRY_MESSAGES):
@@ -209,8 +229,8 @@ class ListSteps:
                     continue
                 stop = ToolError("outreach_setup", text)
                 break
-            new_rows.append({"email": address, "organization": organization, "subject": draft["subject"],
-                             "body": draft["body"], "status": WRITTEN})
+            new_rows.append(run.put(key, {"email": address, "organization": organization,
+                                          "subject": draft["subject"], "body": draft["body"], "status": WRITTEN}))
             written += 1
         saved = None
         if new_rows:
@@ -266,7 +286,7 @@ class ListSteps:
         rows = [row for row in table.rows
                 if valid_email(row[fields["email"]]) and row[fields["subject"]].strip() and row[fields["body"]].strip()
                 and (status is None or row[status] in {"", WRITTEN})]
-        created = replayed = invalid = 0
+        created = replayed = invalid = uncertain = 0
         drafts = []
         for row in rows:
             subject = row[fields["subject"]].removeprefix("'")
@@ -280,15 +300,19 @@ class ListSteps:
             intent = hashlib.sha256(json.dumps(["list_email_drafts", table.name.casefold(), draft.to, subject, body])
                                     .encode("utf-8")).hexdigest()
             drafts.append((draft, intent))
-        # One approval covers the batch, so list exactly the drafts this run will create.
-        fresh = [draft for draft, intent in filter(None, drafts)
-                 if not self.flow.recorded_write(attempt.task["id"], provided_intent(intent))][:args.limit]
+        # One approval covers the batch, so list exactly the drafts this run will create. A resumed run keeps its
+        # batch, including the drafts it already saved, so the approval still covers the same content.
+        batch = attempt.run.memo("batch", lambda: [
+            intent for _, intent in filter(None, drafts)
+            if not self.flow.recorded_write(attempt.task["id"], provided_intent(intent))][:args.limit])
+        fresh = [draft for draft, intent in filter(None, drafts) if intent in batch]
         if fresh:
             self.flow.confirm_write(
                 attempt, "list_email_drafts",
                 f"Save {plural(len(fresh), 'email')} from {table.name} to Fastmail Drafts",
                 "\n\n---\n\n".join(f"To: {', '.join(draft.to)}\nSubject: {draft.subject}\n\n{preview(draft.body, 1500)}"
-                                    for draft in fresh), cancel)
+                                    for draft in fresh), cancel,
+                content=json.dumps([[draft.to, draft.subject, draft.body] for draft in fresh], ensure_ascii=False))
         for item in drafts:
             if created >= args.limit:
                 break
@@ -297,19 +321,31 @@ class ListSteps:
                 invalid += 1
                 continue
             draft, intent = item
+            if intent not in batch and not self.flow.recorded_write(attempt.task["id"], provided_intent(intent)):
+                continue
+            if intent in batch:
+                self.flow.progress(attempt, "list_email_drafts",
+                                   f"Saving draft {batch.index(intent) + 1} of {len(batch)}")
             try:
                 result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None, intent,
                                             cancel=cancel)
             except ToolError as exc:
+                if exc.code == "outcome_unknown" and attempt.run.resumed and intent in batch:
+                    # The crash hit while this one was being saved. Leave it alone and finish the others.
+                    uncertain += 1
+                    continue
                 raise ToolError(exc.code, f"{exc} {plural(created, 'draft')} created before stopping.") from None
-            if result == "replayed":
-                replayed += 1
-            else:
+            if intent in batch and result != "replayed":
                 created += 1
-        remaining = len(rows) - created - replayed - invalid
+            else:
+                replayed += 1
+        remaining = len(rows) - created - replayed - invalid - uncertain
         message = f"Created {plural(created, 'draft')} in Fastmail Drafts from {table.name}."
         if replayed:
             message += f" {plural(replayed, 'email')} {'was' if replayed == 1 else 'were'} already saved as drafts."
+        if uncertain:
+            message += (f" Jarvis stopped while saving {plural(uncertain, 'draft')}, so check Fastmail Drafts for "
+                        f"{'it' if uncertain == 1 else 'them'}.")
         if invalid:
             message += f" {plural(invalid, 'row')} could not be used as an email."
         if remaining > 0:

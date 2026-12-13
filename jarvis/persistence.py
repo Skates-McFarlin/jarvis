@@ -14,12 +14,13 @@ import shutil
 import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Sequence
+import uuid
 
 from .errors import PersistenceError
 from .memory import SCHEMA as MEMORY_SCHEMA
 
 
-CURRENT_SQLITE_SCHEMA_VERSION = 2
+CURRENT_SQLITE_SCHEMA_VERSION = 3
 
 
 PHASE1_CORE_SCHEMA = """
@@ -129,6 +130,35 @@ CREATE INDEX IF NOT EXISTS project_error_events ON error_events(project, id);
 """
 
 
+V3_DURABLE_RUNS_SCHEMA = """
+ALTER TABLE workflow_runs ADD COLUMN owner TEXT;
+ALTER TABLE workflow_runs ADD COLUMN durable INTEGER NOT NULL DEFAULT 0 CHECK(durable IN (0, 1));
+ALTER TABLE workflow_runs ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0 CHECK(dismissed IN (0, 1));
+ALTER TABLE permission_records ADD COLUMN details TEXT NOT NULL DEFAULT '';
+ALTER TABLE permission_records ADD COLUMN fingerprint TEXT;
+CREATE TABLE run_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL REFERENCES projects(name),
+    run_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX run_events_run ON run_events(run_id, seq);
+CREATE TABLE run_steps (
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (run_id, key)
+);
+UPDATE workflow_runs SET dismissed=1 WHERE status='interrupted';
+UPDATE project_metadata SET schema_version=3, updated_at=CURRENT_TIMESTAMP;
+"""
+
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
@@ -211,9 +241,14 @@ def _apply_v2_hardening(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_v3_durable_runs(db: sqlite3.Connection) -> None:
+    _exec_sql_script(db, V3_DURABLE_RUNS_SCHEMA)
+
+
 DEFAULT_SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(1, "v1_phase1_baseline", _apply_v1_phase1_baseline),
     MigrationStep(2, "v2_hardening_metadata_permissions_recovery", _apply_v2_hardening),
+    MigrationStep(3, "v3_durable_runs_events_steps", _apply_v3_durable_runs),
 )
 
 
@@ -230,7 +265,7 @@ def backup_sqlite(db_path: Path, from_version: int) -> Path:
     """Create a consistent SQLite backup copy (including WAL frames) before migrating."""
     db_path = Path(db_path)
     backup_path = db_path.parent / f"{db_path.name}.bak.v{from_version}.{_utc_stamp()}"
-    tmp_path = db_path.parent / f".{backup_path.name}.tmp"
+    tmp_path = db_path.parent / f".{backup_path.name}.{uuid.uuid4().hex}.tmp"
     src = sqlite3.connect(db_path, timeout=5)
     dst = sqlite3.connect(tmp_path, timeout=5)
     try:
@@ -243,7 +278,13 @@ def backup_sqlite(db_path: Path, from_version: int) -> Path:
         raise
     dst.close()
     src.close()
-    os.replace(tmp_path, backup_path)
+    try:
+        # Two processes can migrate at the same instant. The first backup is the one from before the migration.
+        os.rename(tmp_path, backup_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        if not backup_path.exists():
+            raise
     return backup_path
 
 
@@ -359,6 +400,10 @@ def migrate_sqlite(
         db.execute("PRAGMA foreign_keys=ON")
         for step in pending:
             db.execute("BEGIN IMMEDIATE")
+            if int(db.execute("PRAGMA user_version").fetchone()[0]) >= step.version:
+                # The window and a scheduled job can open the database together. The other one migrated it.
+                db.execute("ROLLBACK")
+                continue
             try:
                 step.apply(db)
                 has_table = db.execute(

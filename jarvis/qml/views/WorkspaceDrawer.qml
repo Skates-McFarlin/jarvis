@@ -1023,7 +1023,7 @@ Rectangle {
         Text {
             textFormat: Text.PlainText
             visible: AppState.activeWorkspaceTab === "tasks" && WorkspaceVM.interruptedRuns.length > 0
-            text: "Cut off when Jarvis last closed"
+            text: "Cut off before it finished"
             color: Theme.textMuted
             font.family: Theme.fontSans
             font.pixelSize: Theme.fontSizeXs

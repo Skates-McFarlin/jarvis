@@ -10,7 +10,11 @@ import json
 from typing import Any, Callable
 
 from .errors import RecoveryError
+from .run_store import owner_alive, process_owner, prune_runs
 from .state import State
+
+RUN_COLUMNS = ("run_id, turn_id, task_id, kind, status, resumable, idempotent, side_effect_committed, checkpoint, "
+               "error_message, owner, durable")
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,7 @@ class RecoveredRun:
     can_resume: bool
     reason: str
     checkpoint: dict[str, Any]
+    durable: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -87,19 +92,27 @@ class RunJournal:
         resumable: bool = False,
         idempotent: bool = True,
         checkpoint: dict[str, Any] | None = None,
+        durable: bool = False,
     ) -> None:
+        """Record that this process is running a run.
+
+        A durable run stores its finished steps and its approvals, so it can continue after a crash even though
+        it writes: each write has its own intent in tool_writes, which is never run twice.
+        """
         payload = json.dumps(checkpoint or {}, ensure_ascii=False)
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             db.execute(
                 """INSERT INTO workflow_runs(
                        run_id, turn_id, project, task_id, kind, status,
-                       resumable, idempotent, side_effect_committed, checkpoint
-                   ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, 0, ?)
+                       resumable, idempotent, side_effect_committed, checkpoint, owner, durable
+                   ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, 0, ?, ?, ?)
                    ON CONFLICT(run_id) DO UPDATE SET
                        status='running',
                        resumable=excluded.resumable,
                        idempotent=excluded.idempotent,
                        checkpoint=excluded.checkpoint,
+                       owner=excluded.owner,
+                       durable=excluded.durable,
                        updated_at=CURRENT_TIMESTAMP,
                        finished_at=NULL""",
                 (
@@ -111,8 +124,16 @@ class RunJournal:
                     int(bool(resumable)),
                     int(bool(idempotent)),
                     payload,
+                    process_owner(),
+                    int(bool(durable)),
                 ),
             )
+
+    def set_task(self, run_id: str, task_id: int) -> None:
+        """Link a run to the task it created, so deleting the task removes the run's records too."""
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            db.execute("UPDATE workflow_runs SET task_id=? WHERE run_id=? AND project=?",
+                       (task_id, run_id, self.state.project))
 
     def checkpoint_run(
         self,
@@ -194,7 +215,7 @@ class RunJournal:
             status = "failed"
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             row = db.execute(
-                "SELECT checkpoint FROM workflow_runs WHERE run_id=? AND project=?",
+                "SELECT checkpoint, durable FROM workflow_runs WHERE run_id=? AND project=?",
                 (run_id, self.state.project),
             ).fetchone()
             if row is None:
@@ -202,6 +223,10 @@ class RunJournal:
             current_checkpoint = json.loads(row["checkpoint"]) if row["checkpoint"] else {}
             if checkpoint:
                 current_checkpoint.update(checkpoint)
+            if row["durable"] and status in {"completed", "canceled"}:
+                # The chat keeps the result. The request, steps and approval text are only needed to resume.
+                current_checkpoint.pop("request", None)
+                self._drop_resume_data(db, run_id)
             db.execute(
                 """UPDATE workflow_runs
                    SET status=?, error_code=?, error_message=?, checkpoint=?,
@@ -217,6 +242,31 @@ class RunJournal:
                 ),
             )
 
+    def _drop_resume_data(self, db: Any, run_id: str) -> None:
+        db.execute("DELETE FROM run_steps WHERE run_id=?", (run_id,))
+        db.execute("UPDATE permission_records SET details='' WHERE run_id=? AND project=?",
+                   (run_id, self.state.project))
+        db.execute("""UPDATE permission_records SET decision='canceled', reason='The run ended.',
+                      resolved_at=CURRENT_TIMESTAMP WHERE run_id=? AND project=? AND decision='pending'""",
+                   (run_id, self.state.project))
+
+    def interrupt_run(self, run_id: str, *, force: bool = False) -> bool:
+        """Keep a durable run for later because Jarvis is closing. Its open approval stays open.
+
+        Returns False when the run has not finished any step, so there is nothing worth keeping.
+        """
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            started = db.execute("SELECT 1 FROM run_steps WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+            if started is None and not force:
+                return False
+            waiting = db.execute("SELECT 1 FROM permission_records WHERE run_id=? AND decision='pending'",
+                                 (run_id,)).fetchone()
+            return bool(db.execute(
+                """UPDATE workflow_runs SET status=?, owner=NULL, error_code='interrupted_run',
+                   error_message='Jarvis closed before this finished.', updated_at=CURRENT_TIMESTAMP
+                   WHERE run_id=? AND project=? AND durable=1 AND resumable=1""",
+                ("awaiting_approval" if waiting else "interrupted", run_id, self.state.project)).rowcount)
+
     def record_permission_requested(
         self,
         *,
@@ -226,25 +276,98 @@ class RunJournal:
         summary: str,
         task_id: int | None = None,
         idempotency_key: str | None = None,
+        details: str = "",
+        fingerprint: str | None = None,
+        parked: bool = False,
     ) -> None:
+        """Store a request before anyone is asked. A parked run gives up its owner and waits for a decision."""
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             db.execute(
                 """INSERT OR REPLACE INTO permission_records(
-                       request_id, project, task_id, run_id, tool, summary, decision, reason, idempotency_key
-                   ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)""",
-                (request_id, self.state.project, task_id, run_id, tool, summary, idempotency_key),
+                       request_id, project, task_id, run_id, tool, summary, decision, reason, idempotency_key,
+                       details, fingerprint
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)""",
+                (request_id, self.state.project, task_id, run_id, tool, summary, idempotency_key, details,
+                 fingerprint),
             )
+            db.execute("""UPDATE workflow_runs SET status='awaiting_approval', updated_at=CURRENT_TIMESTAMP,
+                          owner=CASE WHEN ? THEN NULL ELSE owner END
+                          WHERE run_id=? AND project=? AND status IN ('running', 'awaiting_approval')""",
+                       (int(parked), run_id, self.state.project))
 
-    def record_permission_resolved(self, request_id: str, decision: str, reason: str = "") -> None:
+    def record_permission_resolved(self, request_id: str, decision: str, reason: str = "") -> dict[str, Any] | None:
+        """Record the first decision for a request. Return the request, or None when it was already decided."""
         if decision not in {"approved", "denied", "canceled"}:
             decision = "canceled"
         with self.state.transaction("BEGIN IMMEDIATE") as db:
-            db.execute(
+            changed = db.execute(
                 """UPDATE permission_records
                    SET decision=?, reason=?, resolved_at=CURRENT_TIMESTAMP
-                   WHERE request_id=? AND project=?""",
+                   WHERE request_id=? AND project=? AND decision='pending'""",
                 (decision, reason, request_id, self.state.project),
-            )
+            ).rowcount
+            row = db.execute("SELECT * FROM permission_records WHERE request_id=? AND project=?",
+                             (request_id, self.state.project)).fetchone()
+            return dict(row) if changed else None
+
+    def find_permission(self, run_id: str, fingerprint: str) -> dict[str, Any] | None:
+        """The newest answered or open request in this run for exactly this content."""
+        with self.state.transaction("BEGIN") as db:
+            row = db.execute("""SELECT * FROM permission_records WHERE run_id=? AND project=? AND fingerprint=?
+                                AND decision<>'canceled' ORDER BY rowid DESC LIMIT 1""",
+                             (run_id, self.state.project, fingerprint)).fetchone()
+            return dict(row) if row is not None else None
+
+    def waiting_permissions(self) -> list[dict[str, Any]]:
+        """Open requests whose run is saved and not running anywhere."""
+        with self.state.transaction("BEGIN") as db:
+            rows = db.execute("""SELECT p.*, r.turn_id, r.kind, r.owner FROM permission_records p
+                                 JOIN workflow_runs r ON r.run_id=p.run_id
+                                 WHERE p.project=? AND p.decision='pending' AND r.durable=1
+                                 AND r.status='awaiting_approval' ORDER BY p.rowid""",
+                              (self.state.project,)).fetchall()
+        return [dict(row) for row in rows if not owner_alive(row["owner"])]
+
+    def run(self, run_id: str) -> dict[str, Any] | None:
+        """One run. A prefix is enough when it matches a single run."""
+        with self.state.transaction("BEGIN") as db:
+            rows = db.execute("SELECT * FROM workflow_runs WHERE project=? AND substr(run_id, 1, length(?))=? LIMIT 2",
+                              (self.state.project, run_id, run_id)).fetchall()
+        if not run_id or len(rows) != 1:
+            return None
+        return dict(rows[0]) | {"checkpoint": json.loads(rows[0]["checkpoint"] or "{}")}
+
+    def interrupted_runs(self) -> list[RecoveredRun]:
+        with self.state.transaction("BEGIN") as db:
+            rows = db.execute(f"""SELECT {RUN_COLUMNS} FROM workflow_runs WHERE project=? AND status='interrupted'
+                                  AND dismissed=0 ORDER BY rowid""", (self.state.project,)).fetchall()
+        return [self._recovered(row, bool(row["resumable"]), row["error_message"] or "") for row in rows]
+
+    def dismiss_run(self, run_id: str) -> None:
+        """Give up on an interrupted or waiting run. Work it already saved stays."""
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            row = db.execute("SELECT status, owner, durable FROM workflow_runs WHERE run_id=? AND project=?",
+                             (run_id, self.state.project)).fetchone()
+            if row is None:
+                return
+            if row["status"] in {"running", "awaiting_approval"} and owner_alive(row["owner"]):
+                raise RecoveryError("run_active", "This run is still running. Stop it where it is running.")
+            if row["durable"]:
+                self._drop_resume_data(db, run_id)
+            db.execute("""UPDATE workflow_runs SET dismissed=1, resumable=0, owner=NULL,
+                          checkpoint=CASE WHEN durable THEN json_remove(checkpoint, '$.request') ELSE checkpoint END,
+                          status=CASE WHEN durable THEN 'canceled' ELSE status END, updated_at=CURRENT_TIMESTAMP
+                          WHERE run_id=? AND project=?""", (run_id, self.state.project))
+
+    @staticmethod
+    def _recovered(row: Any, can_resume: bool, reason: str, **changes: Any) -> RecoveredRun:
+        values = dict(
+            run_id=row["run_id"], turn_id=row["turn_id"], kind=row["kind"], task_id=row["task_id"],
+            previous_status=row["status"], resumable=bool(row["resumable"]), idempotent=bool(row["idempotent"]),
+            side_effect_committed=bool(row["side_effect_committed"]), can_resume=can_resume, reason=reason,
+            checkpoint=json.loads(row["checkpoint"]) if row["checkpoint"] else {}, durable=bool(row["durable"]),
+        )
+        return RecoveredRun(**(values | changes))
 
     def recover_on_startup(self) -> RecoveryReport:
         """Detect incomplete runs/permissions on startup and classify resumability safely."""
@@ -262,32 +385,50 @@ class RunJournal:
             uncertain_writes = tuple(dict(row) for row in uncertain_rows)
             uncertain_task_ids = {row["task_id"] for row in uncertain_writes}
 
-            canceled_permissions = db.execute(
-                """UPDATE permission_records
-                   SET decision='canceled',
-                       reason='Interrupted by prior shutdown or crash.',
-                       resolved_at=CURRENT_TIMESTAMP
-                   WHERE project=? AND decision='pending'""",
+            pending = {row["run_id"] for row in db.execute(
+                "SELECT run_id FROM permission_records WHERE project=? AND decision='pending'",
+                (self.state.project,))}
+            rows, kept = [], set()
+            for row in db.execute(
+                f"""SELECT {RUN_COLUMNS} FROM workflow_runs
+                    WHERE project=? AND status IN ('running', 'awaiting_approval')
+                    ORDER BY rowid""",
                 (self.state.project,),
-            ).rowcount
+            ).fetchall():
+                if row["owner"] != process_owner() and owner_alive(row["owner"]):
+                    kept.add(row["run_id"])  # The window and jarvis exec can run at the same time.
+                elif row["durable"] and row["status"] == "awaiting_approval" and row["run_id"] in pending:
+                    # The request can still be answered, and the run continues from there.
+                    kept.add(row["run_id"])
+                    db.execute("UPDATE workflow_runs SET owner=NULL WHERE run_id=?", (row["run_id"],))
+                else:
+                    rows.append(row)
 
-            rows = db.execute(
-                """SELECT run_id, turn_id, task_id, kind, status, resumable, idempotent,
-                          side_effect_committed, checkpoint
-                   FROM workflow_runs
-                   WHERE project=? AND status IN ('running', 'awaiting_approval')
-                   ORDER BY rowid""",
-                (self.state.project,),
-            ).fetchall()
+            marks = ",".join("?" for _ in kept)
+            canceled_permissions = db.execute(
+                f"""UPDATE permission_records
+                    SET decision='canceled',
+                        reason='Interrupted by prior shutdown or crash.',
+                        resolved_at=CURRENT_TIMESTAMP
+                    WHERE project=? AND decision='pending' AND run_id NOT IN ({marks})""",
+                (self.state.project, *kept),
+            ).rowcount
+            # Earlier interruptions that cannot be resumed were already reported once.
+            db.execute("UPDATE workflow_runs SET dismissed=1 WHERE project=? AND status='interrupted' AND resumable=0",
+                       (self.state.project,))
+            prune_runs(db, self.state.project)
 
             for row in rows:
                 is_resumable = bool(row["resumable"])
                 is_idempotent = bool(row["idempotent"])
                 has_side_effect = bool(row["side_effect_committed"])
                 task_id = row["task_id"]
-                checkpoint = json.loads(row["checkpoint"]) if row["checkpoint"] else {}
 
-                if has_side_effect:
+                if row["durable"]:
+                    can_resume = is_resumable
+                    reason = ("Saved steps will not run again." if is_resumable
+                              else "This request used attached content that is not stored, so it cannot be resumed.")
+                elif has_side_effect:
                     can_resume = False
                     reason = (
                         "Non-idempotent side effect may have already started or committed; "
@@ -318,19 +459,7 @@ class RunJournal:
                     (int(can_resume), reason, row["run_id"], self.state.project),
                 )
 
-                recovered = RecoveredRun(
-                    run_id=row["run_id"],
-                    turn_id=row["turn_id"],
-                    kind=row["kind"],
-                    task_id=task_id,
-                    previous_status=row["status"],
-                    resumable=is_resumable,
-                    idempotent=is_idempotent,
-                    side_effect_committed=has_side_effect,
-                    can_resume=can_resume,
-                    reason=reason,
-                    checkpoint=checkpoint,
-                )
+                recovered = self._recovered(row, can_resume, reason)
                 interrupted.append(recovered)
                 if can_resume:
                     resumable.append(recovered)
@@ -348,16 +477,26 @@ class RunJournal:
 
     def resume_run(self, run_id: str, executor: Callable[[RecoveredRun], Any]) -> Any:
         """Explicitly resume a single interrupted run if and only if it is safely resumable."""
+        return executor(self.claim_run(run_id))
+
+    def claim_run(self, run_id: str) -> RecoveredRun:
+        """Take over a stopped run. Only one process can hold a run, so only one caller succeeds."""
         with self.state.transaction("BEGIN IMMEDIATE") as db:
-            row = db.execute(
-                """SELECT run_id, turn_id, task_id, kind, status, resumable, idempotent,
-                          side_effect_committed, checkpoint
-                   FROM workflow_runs
-                   WHERE run_id=? AND project=?""",
-                (run_id, self.state.project),
-            ).fetchone()
+            row = db.execute(f"SELECT {RUN_COLUMNS} FROM workflow_runs WHERE run_id=? AND project=?",
+                             (run_id, self.state.project)).fetchone()
             if row is None:
                 raise RecoveryError("run_not_found", f"Interrupted run {run_id} was not found.")
+            if row["durable"]:
+                if row["status"] in {"running", "awaiting_approval"} and owner_alive(row["owner"]):
+                    raise RecoveryError("run_active", "This run is already running.")
+                if row["status"] not in {"running", "awaiting_approval", "interrupted", "failed"}:
+                    raise RecoveryError("run_not_resumable", f"This run is already {row['status']}.")
+                if not row["resumable"]:
+                    raise RecoveryError("run_not_resumable", "This run cannot be resumed. Send the request again.")
+                db.execute("""UPDATE workflow_runs SET status='running', owner=?, error_code=NULL, error_message=NULL,
+                              finished_at=NULL, dismissed=0, updated_at=CURRENT_TIMESTAMP
+                              WHERE run_id=? AND project=?""", (process_owner(), run_id, self.state.project))
+                return self._recovered(row, True, "Explicitly resumed.")
             if row["status"] != "interrupted":
                 raise RecoveryError(
                     "run_not_resumable",
@@ -390,18 +529,4 @@ class RunJournal:
                 "UPDATE workflow_runs SET status='resumed', updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND project=?",
                 (run_id, self.state.project),
             )
-            recovered = RecoveredRun(
-                run_id=row["run_id"],
-                turn_id=row["turn_id"],
-                kind=row["kind"],
-                task_id=row["task_id"],
-                previous_status="interrupted",
-                resumable=True,
-                idempotent=True,
-                side_effect_committed=False,
-                can_resume=True,
-                reason="Explicitly resumed.",
-                checkpoint=json.loads(row["checkpoint"]) if row["checkpoint"] else {},
-            )
-
-        return executor(recovered)
+            return self._recovered(row, True, "Explicitly resumed.")

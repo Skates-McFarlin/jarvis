@@ -129,7 +129,7 @@ class LifecycleServerIdentityTests(unittest.TestCase):
 
 class StartupAutoloadTests(unittest.TestCase):
     def _run_autoload(self, served_alias: str | None):
-        from jarvis.qt_app import _autoload_active_model
+        from jarvis.model_server import autoload_active_model
 
         registry = mock.Mock(active_model_id="active-model")
         registry.is_model_downloaded.return_value = True
@@ -142,7 +142,7 @@ class StartupAutoloadTests(unittest.TestCase):
             self.addCleanup(server.shutdown)
             port = server.server_address[1]
         lifecycle = SubprocessLlamaLifecycle(Path("llama-server.exe"), port=port)
-        _autoload_active_model(lifecycle, registry, switcher)
+        autoload_active_model(lifecycle, registry, switcher)
         return switcher
 
     def test_reuses_a_running_server_that_serves_the_active_model(self):

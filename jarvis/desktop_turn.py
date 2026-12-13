@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .config import JarvisError
 from .runtime import cut_off_text
+from .run_store import ApprovalPending
 from .runtime_events import EventEmitter
 from .state import _UNSET
 from .tool_flow import Receipt
@@ -57,13 +58,18 @@ def serialize_links(links):
 class DesktopTurn:
     def __init__(self, turns, task_id, prompt, *, online=None, evidence_query=None,
                  mode="fast", tool_mode=None, on_event=None, turn_id=None, run_id=None,
-                 emitter=None, parent_turn_id=_UNSET, confirm=None, attachments=()):
+                 emitter=None, parent_turn_id=_UNSET, confirm=None, attachments=(),
+                 run=None):
         self.cancel = Event()
         self.changed = Lock()
         self.phase = "Preparing"
         self.chunks = []
         self.result = None
         self.error = None
+        # The request a headless run is waiting on. It has neither a result nor an error yet.
+        self.pending = None
+        # True when the user refused the action, so there is nothing to resume.
+        self.denied = False
         self.done = False
         self.links = []
         self.prompt = prompt
@@ -75,6 +81,7 @@ class DesktopTurn:
         self.parent_turn_id = parent_turn_id
         self.confirm = confirm
         self.attachments = tuple(attachments)
+        self.run = run
         if emitter is not None:
             self._emitter = emitter
             self.turn_id = emitter.turn_id
@@ -160,6 +167,8 @@ class DesktopTurn:
                 kwargs["on_event"] = self._emitter
             if self.confirm is not None:
                 kwargs["confirm"] = self.confirm
+            if self.run is not None:
+                kwargs["run"] = self.run
             if self.attachments:
                 kwargs["attachments"] = self.attachments
             if self.parent_turn_id is not _UNSET:
@@ -220,8 +229,11 @@ class DesktopTurn:
                         result=self.result,
                         links=tuple(self.links),
                     )
+        except ApprovalPending as exc:
+            self.pending = exc
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
+            self.denied = getattr(exc, "code", None) == "confirmation_denied"
             if self._emitter is not None:
                 if self.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
                     self._emitter.run_canceled(reason=self.error)

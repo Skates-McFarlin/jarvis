@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -199,6 +200,61 @@ def test_interrupted_work_is_listed_and_only_a_safe_sync_resumes(window, qapp, t
     until(qapp, lambda: workspace.knowledgeDocCount == 1)
     assert [row["runId"] for row in workspace.interruptedRuns] == ["a"]
     workspace.dismissInterruptedRun("a")
+    assert workspace.interruptedRuns == []
+
+
+def run_jarvis(window, tmp_path, *arguments):
+    """Run the real command line in its own process, on the window's database and model."""
+    base = Path("jarvis.toml").read_text(encoding="utf-8")
+    base = base.replace('state_dir = ".jarvis"', f'state_dir = "{(tmp_path / "state").as_posix()}"')
+    base = base.replace("http://127.0.0.1:8080", window.ctx.config.endpoints["llama"].url)
+    (tmp_path / "jarvis.toml").write_text(base, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if key != "FASTMAIL_MCP_TOKEN"}
+    return subprocess.run([sys.executable, "-m", "jarvis", "--config", str(tmp_path / "jarvis.toml"), *arguments],
+                          capture_output=True, encoding="utf-8", env=environment, timeout=120)
+
+
+def test_an_edit_proposed_by_another_process_is_approved_in_the_window(window, qapp, tmp_path):
+    project = tmp_path / "project"
+    make_project(project)
+    queue = iter([*ACTIONS, plan(), *ACTIONS, plan()])
+    window.reply = lambda messages: json.dumps(next(queue))
+    window.ctx.adapter.follow_events(0.05)
+    workspace = window.workspace
+
+    def waiting():
+        return [item for item in workspace.approvals if item["status"] == "pending"]
+
+    for approve in (False, True):
+        done = run_jarvis(window, tmp_path, "exec", "--workspace", str(project), GOAL)
+        assert done.returncode == 3, done.stderr
+        until(qapp, lambda: len(waiting()) == 1)
+        assert not window.session.app_state.isStreaming and texts(window) == []
+        assert '+DISPLAY_LABEL = "Maple"' in waiting()[0]["details"]
+        assert "Diffs & Approvals" in window.session.app_state.bannerText
+        (workspace.approveRequest if approve else workspace.rejectRequest)(waiting()[0]["requestId"])
+        settle(window, qapp)
+        assert waiting() == []
+        expected = EXPECTED if approve else BASE
+        assert {name: (project / name).read_text(encoding="utf-8") for name in BASE} == expected
+    assert "DISPLAY_LABEL" in workspace.codeEditResult
+    assert window.ctx.adapter.controller.journal.waiting_permissions() == []
+
+
+def test_a_reply_cut_off_by_a_crash_is_resumed_in_its_chat(window, qapp):
+    state, workspace = window.ctx.state, window.workspace
+    task = state.create("admin", "Plan the garden")
+    RunJournal(state).begin_run(
+        run_id="a", turn_id="a", kind="turn", task_id=task, resumable=True, durable=True,
+        checkpoint={"request": {"prompt": "Which tree?", "mode": "fast", "online": False, "evidence_query": None,
+                                "tool_mode": None, "after": state.last_turn_id(task)}})
+    window.ctx.adapter.recover_on_startup()
+    assert [row["canResume"] for row in workspace.interruptedRuns] == [True]
+    window.reply = lambda messages: "A maple."
+    workspace.resumeInterruptedRun("a")
+    settle(window, qapp)
+    assert texts(window) == ["Which tree?", "A maple."]
+    assert [row["final_text"] for row in state.history(task)] == ["A maple."]
     assert workspace.interruptedRuns == []
 
 

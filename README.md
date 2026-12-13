@@ -13,6 +13,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Work by voice.** Push to talk or say "Hey Jarvis", with speech recognition and speech output running locally. Talk over an answer to interrupt it.
 - **Read your screen.** Ask about a window and Jarvis reads its buttons, fields and text directly from Windows, so any chat model can answer. Text recognition or a local vision model covers monitors and apps that draw their own content.
 - **Ask before acting.** Describe a code change and Jarvis shows it as a diff for approval before it touches a file. Tools are limited to folders you choose.
+- **Pick up where it stopped.** Replies, email batches, code edits and approvals are saved step by step, so a crash or restart does not lose finished work. Scheduled jobs such as a morning mail triage can run without the window.
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
 
@@ -78,7 +79,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 
 - **Voice:** run `py -3.11 .\scripts\install-desktop.py --voice`, then add the speech models described in the [reference](docs/Reference.md#voice).
 - **Brave web search:** web search works without a key through [Exa](https://exa.ai/mcp), which limits free use. To use Brave instead, set the `BRAVE_SEARCH_API_KEY` environment variable and restart Jarvis. To turn web search off, set `provider = "off"` under `[search]` in `jarvis.toml`.
-- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail.
+- **Fastmail:** set the `FASTMAIL_MCP_TOKEN` environment variable to a Fastmail API token with MCP access and restart Jarvis. Then ask "Do I have any unread emails?", "Read my latest email from Alice" "Save this email to my Fastmail drafts" or "Search my sent folder and create a marketing exclusion list". Jarvis cannot send, move or delete mail. It can also [sort your unread mail on a schedule](docs/Reference.md#run-jobs-without-the-window) and have reply drafts waiting for your approval.
 
 ## Privacy and security
 
@@ -90,7 +91,7 @@ To ask about your own files, open **Knowledge** and add a folder. Jarvis reads M
 - Keep API keys in environment variables, not in `jarvis.toml`.
 - After a chat reply, Jarvis may suggest up to three facts to remember, using the local model. Suggestions wait in the **Memory** panel until you approve, edit or dismiss them. Jarvis never saves one on its own, and an approved fact enters prompts from the next session. Facts found only in emails, web pages, documents or tool results are not suggested. To turn suggestions off, set `suggestions = false` under `[memory]` in `jarvis.toml`.
 
-The conversation database is not encrypted, so anyone with access to your Windows account can read it.
+The conversation database is not encrypted, so anyone with access to your Windows account can read it. While a run is unfinished, the database also holds its saved steps, which can include list rows, email summaries and reply drafts. They are removed when the run completes or you cancel it, and 30 days after a run failed.
 
 To report a security problem, use **Security → Report a vulnerability** on this repository and leave the details out of public issues.
 

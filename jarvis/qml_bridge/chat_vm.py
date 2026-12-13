@@ -668,7 +668,7 @@ class ChatVM(QObject):
     def _on_run_started(self, event: Any) -> None:
         turn_id = str(getattr(event, "turn_id", "") or "")
         kind = str(getattr(event, "kind", "") or "")
-        if kind in ("knowledge_sync", "workspace"):  # shown in the Knowledge and Diffs panels
+        if kind in ("knowledge_sync", "workspace", "mail_triage"):  # shown in the workspace drawer
             if turn_id:
                 self._background_run_turn_ids.add(turn_id)
         if turn_id in self._background_run_turn_ids:

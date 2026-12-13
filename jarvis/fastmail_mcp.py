@@ -478,6 +478,24 @@ class FastmailMcpClient:
             recipients.pop(address, None)
         return recipients, scanned, more
 
+    def messages(self, query: str = "", limit: int = 20) -> tuple[list[dict], bool]:
+        """Find emails and return their ID, subject and sender, newest first, and whether more match."""
+        results, more = self._search(self._connect(), query, limit)
+        found = []
+        for email in results:
+            name, address = next(iter(_addresses(email.get("from"))), ("", ""))
+            if isinstance(email.get("id"), str) and email["id"]:
+                found.append({"id": email["id"], "subject": _line(email.get("subject")) or "(no subject)",
+                              "name": name, "address": address})
+        return found, more
+
+    def message(self, email_id: str) -> str:
+        """Return one email as text."""
+        email = _result_object(self._call(self._connect(), "read_email", {"id": email_id}))
+        body = email.get("bodyText")
+        return "\n".join(_headers(email)) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip()
+                                                     else "(no text)")
+
     def read(self, query: str = "") -> str:
         """Return the newest matching email as text."""
         session = self._connect()

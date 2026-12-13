@@ -47,6 +47,11 @@ RUNTIME_MODULES = (
     "desktop_turn.py",
     "runtime_events.py",
     "runtime_controller.py",
+    "recovery.py",
+    "run_store.py",
+    "mail_triage.py",
+    "model_server.py",
+    "exec_cli.py",
 )
 
 

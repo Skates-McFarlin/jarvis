@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import http.client
 from pathlib import Path
 import sys
 import threading
-from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
@@ -15,72 +13,10 @@ from PySide6.QtWidgets import QApplication
 
 from .app_context import ShellContext
 from .config import Config
-from .model_registry import default_model_dir, discover_llama_server
-from .model_switcher import SubprocessLlamaLifecycle
+from .model_server import autoload_active_model, build_llama_lifecycle, reclaim_model
 from .qml_app import run_qml_app
+from .runtime_events import PermissionRequestedEvent, RunCanceledEvent, RunCompletedEvent, RunErrorEvent
 from .ui.system_tray import app_icon
-
-
-def _probe_llama_health(host: str, port: int) -> bool:
-    conn: http.client.HTTPConnection | None = None
-    try:
-        conn = http.client.HTTPConnection(host, port, timeout=1.5)
-        conn.request("GET", "/health")
-        resp = conn.getresponse()
-        resp.read()
-        return resp.status == 200
-    except OSError:
-        return False
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-
-def _build_llama_lifecycle(config: Config) -> SubprocessLlamaLifecycle | None:
-    if config.backend != "llama":
-        return None
-    server_path = discover_llama_server()
-    if server_path is None:
-        return None
-    endpoint = config.endpoints.get("llama")
-    parsed = urlsplit(endpoint.url if endpoint is not None else "http://127.0.0.1:8080")
-    host = parsed.hostname or "127.0.0.1"
-    port = int(parsed.port or 8080)
-    return SubprocessLlamaLifecycle(
-        server_path,
-        host=host,
-        port=port,
-        model_dir=default_model_dir(),
-        health_check=lambda: _probe_llama_health(host, port),
-    )
-
-
-def _autoload_active_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> None:
-    """Load the active model at startup, reusing a running server only if it serves that model.
-
-    A server serving another model belongs to another program, or to an older Jarvis build. The
-    load then fails with the switcher's "another server is running" error instead of Jarvis
-    quietly chatting with the wrong model.
-    """
-    active_id = registry.active_model_id
-    if (
-        _probe_llama_health(lifecycle.host, lifecycle.port)
-        and lifecycle.served_model_alias() == active_id
-    ):
-        switcher.refresh_server_context()
-        return
-    if registry.is_model_downloaded(active_id):
-        try:
-            switcher.request_switch(
-                active_id,
-                force_reload=True,
-                reason="startup_autoload",
-            )
-        except Exception:
-            pass
 
 
 APP_USER_MODEL_ID = "Jarvis.Desktop"
@@ -136,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Jarvis")
     app.setWindowIcon(app_icon())
 
-    lifecycle = _build_llama_lifecycle(config)
+    lifecycle = build_llama_lifecycle(config)
     context = ShellContext.create(config, lifecycle=lifecycle)
     context.adapter.recover_on_startup()
 
@@ -149,12 +85,22 @@ def main(argv: list[str] | None = None) -> int:
     app.aboutToQuit.connect(_cleanup_on_quit)
 
     if lifecycle is not None and context.model_registry is not None and context.model_switcher is not None:
-        threading.Thread(
-            target=_autoload_active_model,
-            args=(lifecycle, context.model_registry, context.model_switcher),
-            name="jarvis-llama-autoload",
-            daemon=True,
-        ).start()
+        def load_in_background(load) -> None:
+            threading.Thread(
+                target=load,
+                args=(lifecycle, context.model_registry, context.model_switcher),
+                name="jarvis-llama-autoload",
+                daemon=True,
+            ).start()
+
+        def after_other_process(event) -> None:
+            # A headless run that ends or waits for an answer closes the server it started.
+            if isinstance(event, (PermissionRequestedEvent, RunCanceledEvent, RunCompletedEvent, RunErrorEvent)):
+                load_in_background(reclaim_model)
+
+        load_in_background(autoload_active_model)
+        context.adapter.remote_event.connect(after_other_process)
+    context.adapter.follow_events()
 
     return run_qml_app(
         context,

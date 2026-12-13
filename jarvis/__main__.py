@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import project_cli
+from . import exec_cli, project_cli
 from .config import Config, JarvisError, ROLES
 from .handoff import Spec, export_spec, validate_export
 from .hardware import QUANTS, run_hardware
@@ -143,6 +143,7 @@ def parser():
     spec.add_parser("verify", help="Verify a prepared bundle and its approved inputs").add_argument("bundle", type=Path)
     spec.add_parser("schema", help="Print the specification input schema")
     project_cli.register(commands)
+    exec_cli.register(commands)
     for name, help_text in (
         ("bench", "Write fixture results against an already running server"),
         ("hardware", "Launch both pinned local llama.cpp CUDA profiles and write results"),
@@ -283,8 +284,10 @@ def main(argv=None):
             if result.audit_path:
                 print(f"Audit saved to {result.audit_path}")
             return 0 if result.source != "none" else 1
-        if args.command in {"task", "sprint", "ask", "tool-events"} | project_cli.COMMANDS:
+        if args.command in {"task", "sprint", "ask", "tool-events"} | project_cli.COMMANDS | exec_cli.COMMANDS:
             state = State(config.state_dir / "jarvis.sqlite3", config.project)
+            if args.command in exec_cli.COMMANDS:
+                return exec_cli.run(args, config, state, backend, output)
             if args.command in project_cli.COMMANDS:
                 project_cli.run(args, config, state, backend, output)
                 return 0

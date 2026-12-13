@@ -322,7 +322,8 @@ class Turns:
     def ask(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
             online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
             on_status=None, on_evidence=None, on_event=None, parent_turn_id=_UNSET,
-            attachments=(), workspace_active=False, on_routing=None, on_budget=None, tts_pipeline=None, confirm=None):
+            attachments=(), workspace_active=False, on_routing=None, on_budget=None, tts_pipeline=None, confirm=None,
+            run=None):
         check_turn(cancel)
         self._sync_governor_between_turns()
         effective_speech = on_speech
@@ -344,12 +345,13 @@ class Turns:
                 on_speech=effective_speech, on_route=on_route, on_status=on_status, on_evidence=on_evidence,
                 on_event=on_event, parent_turn_id=parent_turn_id, attachments=attachments,
                 workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget, confirm=confirm,
+                run=run,
             )
 
     def _ask_body(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
                   online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
                   on_status=None, on_evidence=None, on_event=None, parent_turn_id=_UNSET,
-                  attachments=(), workspace_active=False, on_routing=None, on_budget=None, confirm=None):
+                  attachments=(), workspace_active=False, on_routing=None, on_budget=None, confirm=None, run=None):
 
         def stream(chunk):
             if on_text is not None:
@@ -372,11 +374,18 @@ class Turns:
             raise JarvisError("Run public search and local document evidence as separate requests.")
 
         active_sys1 = self._active_system_one()
+        if run is not None and "call" in run:
+            # The model chose this tool before the turn stopped. Continue there instead of asking it again.
+            if on_status is not None:
+                on_status("Continuing")
+            return ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
+                            confirm=confirm, run=run).resume(
+                task_id, text, mode, callback, cancel=cancel, on_budget=record_budget, parent_turn_id=parent_turn_id)
         allowed_tools = set(TOOLS)
         tool_flow = None
         if tool_mode != "off" and not screenshot:
             tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
-                                 confirm=confirm)
+                                 confirm=confirm, run=run)
             if self.state is not None and task_id is not None:
                 try:
                     task_row, _, _, _ = self.state.snapshot(task_id, 0)
@@ -456,7 +465,7 @@ class Turns:
         reply = None
         if tool_mode != "off" and effective_evidence_query is None:
             flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
-                                         system_one=active_sys1, confirm=confirm)
+                                         system_one=active_sys1, confirm=confirm, run=run)
             reply = flow.ask(
                 task_id, text, resolved_mode, tool_mode or "envelope", callback,
                 cancel=cancel, route=decision.tool_route, on_budget=record_budget,

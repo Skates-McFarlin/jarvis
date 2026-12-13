@@ -22,6 +22,8 @@ class ConfirmRequest:
     details: str
     sources: tuple[str, ...]
     cancel: Any = None
+    # Everything the approval covers. details may be shortened for display.
+    content: str = ""
 
 
 @dataclass

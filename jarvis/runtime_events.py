@@ -28,6 +28,8 @@ class RuntimeEvent:
     tool_call_id: str | None = None
     sequence: int = 0
     timestamp_ms: float = field(default_factory=lambda: round(time.monotonic() * 1000.0, 3))
+    # Empty for this process. An event read back from the stored stream names the process that wrote it.
+    origin: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -514,8 +516,9 @@ class PermissionGate:
         requires_confirmation: bool = True,
         cancel: threading.Event | None = None,
         timeout: float | None = None,
+        request_id: str | None = None,
     ) -> PermissionDecision:
-        request_id = uuid4().hex
+        request_id = request_id or uuid4().hex
         with self._cond:
             if idempotency_key is not None and idempotency_key in self._idempotency:
                 return self._idempotency[idempotency_key]

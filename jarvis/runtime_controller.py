@@ -6,6 +6,7 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import threading
 import time
 from typing import Any, Callable
@@ -15,13 +16,18 @@ from .cancellation import check_turn
 from .config import JarvisError
 from .desktop_turn import DesktopTurn
 from .errors import classify_error
+from .mail_triage import MailTriage
 from .memory_suggest import MemorySuggester
-from .recovery import RecoveryReport, RunJournal
+from .recovery import RecoveredRun, RecoveryReport, RunJournal
+from .run_store import ApprovalPending, EventTail, LocalSteps, RunEvents, RunSteps, content_fingerprint
 from .runtime_events import (
     ContextBudgetEvent,
     EventDispatcher,
     EventEmitter,
+    PermissionDecision,
     PermissionGate,
+    PermissionResolvedEvent,
+    PhaseChangedEvent,
     RuntimeEvent,
     SequenceGenerator,
     VoiceDeviceEvent,
@@ -31,6 +37,7 @@ from .runtime_events import (
     VoiceTranscriptEvent,
     VoiceTurnCompletedEvent,
 )
+from .screen_review import INTENT as SCREENSHOT
 from .state import _UNSET
 from .system_one import score_action_risk
 from .taint import UNTRUSTED_NOTE, ConfirmRequest
@@ -82,13 +89,19 @@ class RuntimeController:
         flush_interval_ms: float = 25.0,
         max_queue_size: int = 256,
         max_coalesced_chars: int = 16384,
+        park_approvals: bool = False,
     ) -> None:
+        """park_approvals saves a run that needs approval and ends it, for a process with nobody to ask."""
         self._lock = threading.Lock()
         self._sequences = SequenceGenerator()
         self._state = state
         self.governor = governor
         self.system_one = system_one
         self.journal: RunJournal | None = RunJournal(state) if state is not None else None
+        self.park_approvals = park_approvals
+        # Runs whose events are stored, by kind. Chat tokens and runs without a journal entry are not stored.
+        self._stored: dict[str, str] = {}
+        self._tail: EventTail | None = None
         self.permissions = PermissionGate()
         self.dispatcher = EventDispatcher(
             sink,
@@ -169,6 +182,9 @@ class RuntimeController:
             self._state = state
             self.journal = RunJournal(state) if state is not None else None
             self._last_recovery_report = None
+            following = self._tail is not None
+        if following:
+            self.follow_events()
 
     @property
     def last_recovery_report(self) -> RecoveryReport | None:
@@ -187,6 +203,144 @@ class RuntimeController:
         if self.journal is None:
             raise JarvisError("RunJournal is not configured; cannot resume interrupted runs.")
         return self.journal.resume_run(run_id, executor)
+
+    def follow_events(self, interval: float = 1.0) -> None:
+        """Also deliver the events that other Jarvis processes store, such as a scheduled jarvis exec."""
+        if self._tail is not None:
+            self._tail.stop()
+        self._tail = EventTail(self._state, self._on_remote_event, interval) if self._state is not None else None
+
+    def _on_remote_event(self, event: RuntimeEvent) -> None:
+        if self.shutting_down:
+            return
+        if isinstance(event, PermissionResolvedEvent) and event.decision in {"approved", "denied"}:
+            # Answered with jarvis runs while a run here waits for it.
+            self.permissions.resolve(event.request_id, approved=event.decision == "approved", reason=event.reason)
+        self.dispatcher.emit(event)
+
+    def _send(self, event: RuntimeEvent, cancel: threading.Event | None = None) -> None:
+        """Store an event of a journaled run, then show it."""
+        kind = self._stored.get(event.run_id)
+        # A knowledge sync reports every file, and only its start and end matter later.
+        if kind is not None and not (kind == "knowledge_sync" and isinstance(event, PhaseChangedEvent)):
+            try:
+                RunEvents(self._state).append(event)
+            except Exception:
+                pass
+        self.dispatcher.emit(event, cancel=cancel)
+
+    def _begin(self, run_id: str, *, kind: str, **values: Any) -> None:
+        if self.journal is None:
+            return
+        try:
+            self.journal.begin_run(run_id=run_id, kind=kind, **values)
+            self._stored[run_id] = kind
+        except Exception:
+            # The window still works without a journal entry. A headless run exists to be kept.
+            if self.park_approvals:
+                raise
+
+    def _steps(self, run_id: str, resumed: bool) -> LocalSteps:
+        if self.journal is None or run_id not in self._stored:
+            return LocalSteps()
+        return RunSteps(self._state, run_id, resumed=resumed)
+
+    def _finish(self, run_id: str, status: str, **values: Any) -> None:
+        if self.journal is None:
+            return
+        try:
+            if status == "canceled" and self.shutting_down and self.journal.interrupt_run(run_id):
+                return
+            self.journal.finish_run(run_id, status, **values)
+        except Exception:
+            pass
+
+    def _ask_approval(
+        self, emitter: EventEmitter, *, tool: str, summary: str, details: str, content: str = "",
+        task_id: int | None, durable: bool, cancel: threading.Event | None, tool_call_id: str | None = None,
+        idempotency_key: str | None = None, **shown: Any,
+    ) -> PermissionDecision:
+        """Ask the user to approve one action, keeping the request in SQLite from before it is shown.
+
+        A resumed durable run gets the answer already given for exactly this content. Anything else is asked again.
+        """
+        journal, run_id = self.journal, emitter.run_id
+        durable = durable and journal is not None and run_id in self._stored
+        fingerprint = content_fingerprint(tool, summary, content or details) if durable else None
+        prior = journal.find_permission(run_id, fingerprint) if durable else None
+        if prior is not None and prior["decision"] != "pending":
+            journal.checkpoint_run(run_id, status="running")
+            return PermissionDecision(prior["request_id"], prior["decision"], prior["reason"])
+        if self.park_approvals and not durable:
+            raise ToolError("confirmation_required", "This action needs approval in the Jarvis window.")
+        request_id = prior["request_id"] if prior is not None else uuid4().hex
+        emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
+        if journal is not None:
+            try:
+                journal.record_permission_requested(
+                    request_id=request_id, run_id=run_id, tool=tool, summary=summary, task_id=task_id,
+                    idempotency_key=idempotency_key, details=details if durable else "", fingerprint=fingerprint,
+                    parked=self.park_approvals,
+                )
+            except Exception:
+                if self.park_approvals:
+                    raise
+        if self.park_approvals:
+            emitter.permission_requested(request_id, tool, summary, details, tool_call_id=tool_call_id, **shown)
+            raise ApprovalPending(request_id, summary)
+        decision = self.permissions.request(
+            emitter, tool=tool, summary=summary, details=details, tool_call_id=tool_call_id,
+            idempotency_key=idempotency_key, cancel=cancel, request_id=request_id, **shown,
+        )
+        # A request left open because Jarvis is closing can still be answered after a restart.
+        if journal is not None and not (durable and self.shutting_down and decision.decision == "canceled"):
+            try:
+                journal.record_permission_resolved(request_id, decision.decision, decision.reason)
+                if decision.approved:
+                    journal.checkpoint_run(run_id, status="running")
+            except Exception:
+                pass
+        return decision
+
+    def decide_waiting(self, request_id: str, approved: bool, reason: str = "") -> dict[str, Any] | None:
+        """Answer a stored request that no run here is waiting on. Return it, or None if it was answered before."""
+        if self.journal is None:
+            return None
+        decision = "approved" if approved else "denied"
+        record = self.journal.record_permission_resolved(request_id, decision, reason)
+        if record is not None:
+            run = self.journal.run(record["run_id"]) or {}
+            RunEvents(self._state).append(PermissionResolvedEvent(
+                turn_id=run.get("turn_id", ""), run_id=record["run_id"], request_id=request_id, decision=decision,
+                reason=reason))
+        return record
+
+    def continue_run(self, run_id: str, *, config: Any, turns: Any, runtime: Any) -> RunHandle:
+        """Take over a stopped durable run and continue after its last finished step."""
+        if self.journal is None:
+            raise JarvisError("Run storage is not available, so nothing can be resumed.")
+        if turns is None or runtime is None:
+            raise JarvisError("The model runtime is not available, so this run cannot be resumed.")
+        run = self.journal.claim_run(run_id)
+        self._stored[run_id] = run.kind
+        try:
+            request = run.checkpoint["request"]
+            if run.kind == "turn":
+                return self.submit_turn(
+                    turns, run.task_id, request["prompt"], mode=request["mode"], online=request["online"],
+                    evidence_query=request["evidence_query"], tool_mode=request["tool_mode"],
+                    parent_turn_id=request["parent"] if "parent" in request else _UNSET, resumed=run)
+            if run.kind == "workspace":
+                return self.submit_workspace_flow(config, self._state, runtime, request["root"], request["goal"],
+                                                  max_fix_rounds=request["max_fix_rounds"], resumed=run)
+            if run.kind == "mail_triage":
+                return self.submit_mail_triage(config, runtime, query=request["query"], limit=request["limit"],
+                                               resumed=run)
+            raise JarvisError(f"Jarvis cannot resume a {run.kind} run.")
+        except BaseException:
+            self._stored.pop(run_id, None)
+            self.journal.interrupt_run(run_id, force=True)
+            raise
 
     def _emit_structured_error(
         self,
@@ -220,16 +374,9 @@ class RuntimeController:
                 )
             except Exception:
                 pass
-        if self.journal is not None:
-            try:
-                self.journal.finish_run(
-                    emitter.run_id,
-                    "failed",
-                    error_code=structured.code,
-                    error_message=structured.user_message,
-                )
-            except Exception:
-                pass
+        # A refused action is finished. Other failures keep their steps, so the run can be resumed.
+        self._finish(emitter.run_id, "canceled" if structured.code == "confirmation_denied" else "failed",
+                     error_code=structured.code, error_message=structured.user_message)
 
     @property
     def shutting_down(self) -> bool:
@@ -415,7 +562,7 @@ class RuntimeController:
     def _new_emitter(self, *, turn_id: str | None = None, run_id: str | None = None,
                      cancel: threading.Event | None = None) -> EventEmitter:
         def send(event: RuntimeEvent) -> None:
-            self.dispatcher.emit(event, cancel=cancel)
+            self._send(event, cancel)
 
         return EventEmitter(
             send,
@@ -435,6 +582,7 @@ class RuntimeController:
     def _unregister_run(self, run_id: str) -> None:
         with self._lock:
             tracked = self._runs.pop(run_id, None)
+        self._stored.pop(run_id, None)
         if self.governor is not None and tracked is not None and tracked.handle.kind in {"turn", "screen_review"}:
             self.governor.end_turn(run_id)
 
@@ -467,31 +615,17 @@ class RuntimeController:
         return handle
 
     def _untrusted_write_approval(
-        self, emitter: EventEmitter, task_id: int, tool_call_id: str | None = None,
+        self, emitter: EventEmitter, task_id: int, tool_call_id: str | None = None, *, durable: bool = False,
     ) -> Callable[[ConfirmRequest], bool]:
         """Build the callback that shows an approval card when a turn that read web or email content wants to write."""
 
         def confirm(request: ConfirmRequest) -> bool:
-            emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
             # No idempotency key: an earlier answer must never approve new content.
-            decision = self.permissions.request(
-                emitter,
-                tool=request.tool,
-                summary=request.summary,
-                details=request.details,
-                tool_call_id=tool_call_id,
-                gate_notes=(UNTRUSTED_NOTE,),
-                cancel=request.cancel,
+            decision = self._ask_approval(
+                emitter, tool=request.tool, summary=request.summary, details=request.details,
+                content=request.content, task_id=task_id, durable=durable, cancel=request.cancel,
+                tool_call_id=tool_call_id, gate_notes=(UNTRUSTED_NOTE,),
             )
-            if self.journal is not None:
-                try:
-                    self.journal.record_permission_requested(
-                        request_id=decision.request_id, run_id=emitter.run_id, tool=request.tool,
-                        summary=request.summary, task_id=task_id,
-                    )
-                    self.journal.record_permission_resolved(decision.request_id, decision.decision, decision.reason)
-                except Exception:
-                    pass
             if decision.approved:
                 emitter.phase_changed("Working", tool_call_id=tool_call_id)
             return decision.approved
@@ -512,21 +646,25 @@ class RuntimeController:
         run_id: str | None = None,
         parent_turn_id: Any = _UNSET,
         attachments: Any = (),
+        resumed: RecoveredRun | None = None,
     ) -> RunHandle:
-        """Run a conversational/search/knowledge/tool turn via DesktopTurn off the GUI thread."""
+        """Run a conversational/search/knowledge/tool turn via DesktopTurn off the GUI thread.
+
+        resumed is a claimed run, which keeps its IDs and skips the steps it finished.
+        """
         with self._lock:
             if self._shutting_down:
                 raise JarvisError("RuntimeController is shutting down; new work cannot be submitted.")
 
         # A memory suggestion pass from the last turn must not hold the model while this turn waits.
         self.memory_suggester.cancel()
-        resolved_turn_id = turn_id or uuid4().hex
-        resolved_run_id = run_id or uuid4().hex
+        resolved_turn_id = resumed.turn_id if resumed is not None else turn_id or uuid4().hex
+        resolved_run_id = resumed.run_id if resumed is not None else run_id or uuid4().hex
         cancel_holder: list[threading.Event] = []
 
         def send(event: RuntimeEvent) -> None:
             cancel_event = cancel_holder[0] if cancel_holder else None
-            self.dispatcher.emit(event, cancel=cancel_event)
+            self._send(event, cancel_event)
 
         emitter = EventEmitter(
             send,
@@ -539,21 +677,32 @@ class RuntimeController:
         started = threading.Event()
         turn_holder: list[DesktopTurn] = []
 
+        def begin_turn() -> None:
+            if self.journal is None:
+                return
+            request = {"prompt": prompt, "mode": mode, "online": online, "evidence_query": evidence_query,
+                       "tool_mode": tool_mode, "after": self._state.last_turn_id(task_id)}
+            if parent_turn_id is not _UNSET:
+                request["parent"] = parent_turn_id
+            self._begin(
+                resolved_run_id, kind="turn", turn_id=resolved_turn_id, task_id=task_id, durable=True,
+                # Attached text and screenshots are not stored, so those turns cannot be repeated.
+                resumable=not attachments and not SCREENSHOT.match(prompt),
+                checkpoint={"mode": mode, "tool_mode": tool_mode, "request": request},
+            )
+
         def work() -> None:
-            if self.journal is not None:
-                try:
-                    self.journal.begin_run(
-                        run_id=resolved_run_id,
-                        turn_id=resolved_turn_id,
-                        kind="turn",
-                        task_id=task_id,
-                        resumable=False,
-                        idempotent=False,
-                        checkpoint={"mode": mode, "tool_mode": tool_mode},
-                    )
-                except Exception:
-                    pass
             try:
+                if resumed is None:
+                    begin_turn()
+                elif (saved := self._state.saved_since(
+                        task_id, resumed.checkpoint["request"]["after"], prompt)) is not None:
+                    # The reply was saved just before Jarvis stopped.
+                    started.set()
+                    emitter.run_started(kind="turn", task_id=task_id, prompt=prompt)
+                    self._finish(resolved_run_id, "completed")
+                    emitter.run_completed(status="completed", text=saved)
+                    return
                 turn = DesktopTurn(
                     turns,
                     task_id,
@@ -564,28 +713,29 @@ class RuntimeController:
                     tool_mode=tool_mode,
                     emitter=emitter,
                     parent_turn_id=parent_turn_id,
-                    confirm=self._untrusted_write_approval(emitter, task_id),
+                    confirm=self._untrusted_write_approval(emitter, task_id, durable=True),
                     attachments=attachments,
+                    run=(self._steps(resolved_run_id, resumed is not None)
+                         if resolved_run_id in self._stored else None),
                 )
                 turn_holder.append(turn)
                 cancel_holder.append(turn.cancel)
                 started.set()
                 turn.thread.join()
-                if not turn.error and not turn.cancel.is_set() and not isinstance(turn.result, Receipt):
+                if turn.pending is not None:
+                    return
+                if (not turn.error and not turn.cancel.is_set() and not isinstance(turn.result, Receipt)
+                        and not self.park_approvals):
                     try:
                         self.memory_suggester.schedule(turns, task_id, prompt, turn.result)
                     except Exception:
                         pass
-                if self.journal is not None:
-                    try:
-                        if turn.cancel.is_set() or getattr(turn.result, "canceled", False):
-                            self.journal.finish_run(resolved_run_id, "canceled")
-                        elif turn.error:
-                            self.journal.finish_run(resolved_run_id, "failed", error_message=turn.error)
-                        else:
-                            self.journal.finish_run(resolved_run_id, "completed")
-                    except Exception:
-                        pass
+                if turn.cancel.is_set() or getattr(turn.result, "canceled", False):
+                    self._finish(resolved_run_id, "canceled")
+                elif turn.error:
+                    self._finish(resolved_run_id, "canceled" if turn.denied else "failed", error_message=turn.error)
+                else:
+                    self._finish(resolved_run_id, "completed")
             finally:
                 started.set()
                 self._unregister_run(resolved_run_id)
@@ -620,44 +770,33 @@ class RuntimeController:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         max_fix_rounds: int = 2,
+        resumed: RecoveredRun | None = None,
     ) -> RunHandle:
         """Run Workspace.propose(), gate apply() on PermissionGate, apply() or reject(), and optionally loop on failed checks."""
 
         def work(handle: RunHandle, emitter: EventEmitter) -> None:
             tool_call_id = uuid4().hex
+            if resumed is None:
+                self._begin(
+                    handle.run_id, kind="workspace", turn_id=handle.turn_id, durable=True, resumable=True,
+                    checkpoint={"request": {"root": str(root), "goal": goal, "max_fix_rounds": max_fix_rounds}},
+                )
             emitter.run_started(kind="workspace", prompt=goal, tool_call_id=tool_call_id)
-            if self.journal is not None:
-                try:
-                    self.journal.begin_run(
-                        run_id=handle.run_id,
-                        turn_id=handle.turn_id,
-                        kind="workspace",
-                        resumable=False,
-                        idempotent=True,
-                        checkpoint={"stage": "inspect"},
-                    )
-                except Exception:
-                    pass
             try:
                 emitter.phase_changed("Inspecting workspace", tool_call_id=tool_call_id)
-                agent = Workspace(config, state, runtime, root, goal, cancel=handle.cancel)
-                preview = agent.propose(
+                agent = Workspace(config, state, runtime, root, goal, cancel=handle.cancel,
+                                  run=self._steps(handle.run_id, resumed is not None),
+                                  closing=lambda: self.shutting_down)
+                if handle.run_id in self._stored:
+                    self.journal.set_task(handle.run_id, agent.task)
+                preview = agent.preview or agent.propose(
                     on_progress=lambda detail: emitter.tool_progress(
                         "workspace_plan", "progress", "running", detail, tool_call_id=tool_call_id
-                    )
+                    ),
+                    failure_context=agent._last_failure if agent.fix_round else None,
                 )
                 while True:
                     check_turn(handle.cancel)
-                    emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
-                    if self.journal is not None:
-                        try:
-                            self.journal.checkpoint_run(
-                                handle.run_id,
-                                status="awaiting_approval",
-                                checkpoint={"stage": "awaiting_approval", "task_id": agent.task, "fix_round": agent.fix_round},
-                            )
-                        except Exception:
-                            pass
                     risk = score_action_risk(
                         "workspace_apply",
                         preview.display(),
@@ -673,11 +812,14 @@ class RuntimeController:
                         if idempotency_key and agent.fix_round
                         else (idempotency_key or f"workspace:{agent.task}:{agent.attempt}")
                     )
-                    decision = self.permissions.request(
+                    decision = self._ask_approval(
                         emitter,
                         tool="workspace_apply",
                         summary=preview.summary,
                         details=preview.display(),
+                        content=json.dumps([str(agent.folder.root), preview.pack()]),
+                        task_id=agent.task,
+                        durable=True,
                         tool_call_id=tool_call_id,
                         idempotency_key=round_key,
                         payload=preview,
@@ -687,63 +829,29 @@ class RuntimeController:
                         requires_confirmation=risk.requires_confirmation,
                         cancel=handle.cancel,
                     )
-                    if self.journal is not None:
-                        try:
-                            self.journal.record_permission_requested(
-                                request_id=decision.request_id,
-                                run_id=handle.run_id,
-                                tool="workspace_apply",
-                                summary=preview.summary,
-                                task_id=agent.task,
-                                idempotency_key=round_key,
-                            )
-                            self.journal.record_permission_resolved(
-                                decision.request_id,
-                                decision.decision,
-                                decision.reason,
-                            )
-                        except Exception:
-                            pass
                     if decision.decision == "canceled" or handle.cancel.is_set():
-                        if agent.outcome is None and agent.preview is not None:
+                        if agent.outcome is None and agent.preview is not None and not self.shutting_down:
                             try:
                                 agent.reject()
                             except Exception:
                                 pass
-                        if self.journal is not None:
-                            try:
-                                self.journal.finish_run(handle.run_id, "canceled")
-                            except Exception:
-                                pass
+                        self._finish(handle.run_id, "canceled")
                         emitter.run_canceled(reason=decision.reason or "Workspace run canceled.", tool_call_id=tool_call_id)
                         return
                     if not decision.approved:
                         outcome = agent.reject()
-                        if self.journal is not None:
-                            try:
-                                self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
-                            except Exception:
-                                pass
+                        self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
                         emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                               tool_call_id=tool_call_id)
                         return
                     emitter.phase_changed("Applying workspace edits", tool_call_id=tool_call_id)
-                    if self.journal is not None:
-                        try:
-                            self.journal.mark_side_effect_started(handle.run_id, checkpoint={"stage": "apply", "fix_round": agent.fix_round})
-                        except Exception:
-                            pass
                     outcome = agent.apply(
                         on_progress=lambda detail: emitter.tool_progress(
                             "workspace_apply", "progress", "running", detail, tool_call_id=tool_call_id
                         )
                     )
                     if handle.cancel.is_set() or outcome.status in {"stopped", "canceled"}:
-                        if self.journal is not None:
-                            try:
-                                self.journal.finish_run(handle.run_id, "canceled")
-                            except Exception:
-                                pass
+                        self._finish(handle.run_id, "canceled")
                         emitter.run_canceled(reason=outcome.detail, tool_call_id=tool_call_id)
                         return
                     if outcome.status == "check_failed" and agent.fix_round < max_fix_rounds:
@@ -763,26 +871,57 @@ class RuntimeController:
                                 raise
                     # Opening the task later shows what was done, without feeding it to the model.
                     state.save_reference_turn(agent.task, goal, outcome.display(), [])
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
-                        except Exception:
-                            pass
+                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
                     emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                           tool_call_id=tool_call_id)
                     return
+            except ApprovalPending:
+                return
             except Exception as exc:
                 if handle.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
+                    self._finish(handle.run_id, "canceled")
                     emitter.run_canceled(reason=str(exc) or "Workspace run canceled.", tool_call_id=tool_call_id)
                 else:
                     self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
 
-        return self._launch("workspace", work, turn_id=turn_id, run_id=run_id)
+        return self._launch("workspace", work, turn_id=resumed.turn_id if resumed else turn_id,
+                            run_id=resumed.run_id if resumed else run_id)
+
+    def submit_mail_triage(
+        self,
+        config: Any,
+        runtime: Any,
+        *,
+        query: str = "",
+        limit: int = 20,
+        resumed: RecoveredRun | None = None,
+    ) -> RunHandle:
+        """Sort unread mail, save a report and stage reply drafts for approval."""
+
+        def work(handle: RunHandle, emitter: EventEmitter) -> None:
+            try:
+                if resumed is None:
+                    self._begin(handle.run_id, kind="mail_triage", turn_id=handle.turn_id, durable=True,
+                                resumable=True, checkpoint={"request": {"query": query, "limit": limit}})
+                emitter.run_started(kind="mail_triage", prompt="Mail triage")
+                job = MailTriage(config, self._state, runtime, run=self._steps(handle.run_id, resumed is not None),
+                                 on_event=emitter, cancel=handle.cancel)
+                if handle.run_id in self._stored:
+                    self.journal.set_task(handle.run_id, job.task)
+                text = job.start(query, limit, self._untrusted_write_approval(emitter, job.task, durable=True))
+                self._finish(handle.run_id, "completed")
+                emitter.run_completed(status="completed", text=text)
+            except ApprovalPending:
+                return
+            except Exception as exc:
+                if handle.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
+                    self._finish(handle.run_id, "canceled")
+                    emitter.run_canceled(reason=str(exc) or "Mail triage canceled.")
+                else:
+                    self._emit_structured_error(emitter, exc)
+
+        return self._launch("mail_triage", work, turn_id=resumed.turn_id if resumed else None,
+                            run_id=resumed.run_id if resumed else None)
 
     def submit_screen_review(
         self,
@@ -847,20 +986,13 @@ class RuntimeController:
         journal = self.journal if journaled else None
 
         def work(handle: RunHandle, emitter: EventEmitter) -> None:
+            if journal is not None:
+                self._begin(
+                    handle.run_id, kind="knowledge_sync", turn_id=handle.turn_id, resumable=True, idempotent=True,
+                    checkpoint={"folder": str(folder), "select": bool(select), "add": bool(add), "remove": bool(remove)},
+                )
             emitter.run_started(kind="knowledge_sync", prompt=str(folder))
             emitter.phase_changed("Removing knowledge folder" if remove else "Syncing knowledge")
-            if journal is not None:
-                try:
-                    journal.begin_run(
-                        run_id=handle.run_id,
-                        turn_id=handle.turn_id,
-                        kind="knowledge_sync",
-                        resumable=True,
-                        idempotent=True,
-                        checkpoint={"folder": str(folder), "select": bool(select), "add": bool(add), "remove": bool(remove)},
-                    )
-                except Exception:
-                    pass
             try:
                 import json as _json
 
@@ -877,32 +1009,20 @@ class RuntimeController:
                     summary = knowledge.sync(folder, select=select, stop=handle.cancel, on_progress=_report_progress)
                 if handle.cancel.is_set():
                     if journal is not None:
-                        try:
-                            journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
+                        self._finish(handle.run_id, "canceled")
                     emitter.run_canceled(reason="Knowledge sync canceled.")
                     return
                 if journal is not None:
-                    try:
-                        journal.finish_run(handle.run_id, "completed")
-                    except Exception:
-                        pass
+                    self._finish(handle.run_id, "completed")
                 emitter.run_completed(status="completed", text=str(summary), result=summary)
             except Exception as exc:
                 if handle.cancel.is_set() or isinstance(exc, SyncStopped) or (isinstance(exc, ToolError) and exc.code == "canceled"):
                     if journal is not None:
-                        try:
-                            journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
+                        self._finish(handle.run_id, "canceled")
                     emitter.run_canceled(reason=str(exc) or "Knowledge sync canceled.")
                 else:
                     if journal is not None:
-                        try:
-                            journal.finish_run(handle.run_id, "failed", error_message=str(exc))
-                        except Exception:
-                            pass
+                        self._finish(handle.run_id, "failed", error_message=str(exc))
                     self._emit_structured_error(emitter, exc)
 
         return self._launch("knowledge_sync", work, turn_id=turn_id, run_id=run_id)
@@ -927,27 +1047,19 @@ class RuntimeController:
             tool_call_id = uuid4().hex
             is_write = bool(TOOLS.get(name) and TOOLS[name].writes)
             resolved_idem = idempotency_key or (f"tool:{task_id}:{name}:{intent_id}" if intent_id else None)
+            self._begin(
+                handle.run_id, kind="tool", turn_id=handle.turn_id, task_id=task_id, resumable=not is_write,
+                idempotent=not is_write,
+                checkpoint={
+                    "tool": name,
+                    "raw": raw,
+                    "intent_id": intent_id,
+                    "idempotency_key": resolved_idem,
+                    "require_permission": require_permission,
+                    "summary": summary or f"Run {name}",
+                },
+            )
             emitter.run_started(kind="tool", task_id=task_id, prompt=name, tool_call_id=tool_call_id)
-            if self.journal is not None:
-                try:
-                    self.journal.begin_run(
-                        run_id=handle.run_id,
-                        turn_id=handle.turn_id,
-                        kind="tool",
-                        task_id=task_id,
-                        resumable=not is_write,
-                        idempotent=not is_write,
-                        checkpoint={
-                            "tool": name,
-                            "raw": raw,
-                            "intent_id": intent_id,
-                            "idempotency_key": resolved_idem,
-                            "require_permission": require_permission,
-                            "summary": summary or f"Run {name}",
-                        },
-                    )
-                except Exception:
-                    pass
             try:
                 check_turn(handle.cancel)
                 risk = score_action_risk(
@@ -964,14 +1076,10 @@ class RuntimeController:
                     require_permission or (risk.system_one_used and risk.requires_confirmation)
                 )
                 if effective_require_permission:
-                    emitter.phase_changed("Awaiting approval", tool_call_id=tool_call_id)
-                    if self.journal is not None:
-                        try:
-                            self.journal.checkpoint_run(handle.run_id, status="awaiting_approval")
-                        except Exception:
-                            pass
-                    decision = self.permissions.request(
+                    decision = self._ask_approval(
                         emitter,
+                        task_id=task_id,
+                        durable=False,
                         tool=name,
                         summary=summary or f"Run {name}",
                         details=raw,
@@ -984,37 +1092,12 @@ class RuntimeController:
                         requires_confirmation=risk.requires_confirmation,
                         cancel=handle.cancel,
                     )
-                    if self.journal is not None:
-                        try:
-                            self.journal.record_permission_requested(
-                                request_id=decision.request_id,
-                                run_id=handle.run_id,
-                                tool=name,
-                                summary=summary or f"Run {name}",
-                                task_id=task_id,
-                                idempotency_key=resolved_idem,
-                            )
-                            self.journal.record_permission_resolved(
-                                decision.request_id,
-                                decision.decision,
-                                decision.reason,
-                            )
-                        except Exception:
-                            pass
                     if decision.decision == "canceled" or handle.cancel.is_set():
-                        if self.journal is not None:
-                            try:
-                                self.journal.finish_run(handle.run_id, "canceled")
-                            except Exception:
-                                pass
+                        self._finish(handle.run_id, "canceled")
                         emitter.run_canceled(reason=decision.reason or "Tool canceled.", tool_call_id=tool_call_id)
                         return
                     if not decision.approved:
-                        if self.journal is not None:
-                            try:
-                                self.journal.finish_run(handle.run_id, "completed", checkpoint={"outcome": "denied"})
-                            except Exception:
-                                pass
+                        self._finish(handle.run_id, "completed", checkpoint={"outcome": "denied"})
                         emitter.run_completed(status="denied", text="Tool permission denied.",
                                               tool_call_id=tool_call_id)
                         return
@@ -1038,30 +1121,18 @@ class RuntimeController:
                         target=receipt.target,
                         tool_call_id=tool_call_id,
                     )
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(
+                    self._finish(
                                 handle.run_id,
                                 "completed",
                                 checkpoint={"status": receipt.status, "target": receipt.target},
                             )
-                        except Exception:
-                            pass
                     emitter.run_completed(status=receipt.status, text=text, result=receipt, tool_call_id=tool_call_id)
                 else:
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "completed")
-                        except Exception:
-                            pass
+                    self._finish(handle.run_id, "completed")
                     emitter.run_completed(status="completed", result=receipt, tool_call_id=tool_call_id)
             except Exception as exc:
                 if handle.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
-                    if self.journal is not None:
-                        try:
-                            self.journal.finish_run(handle.run_id, "canceled")
-                        except Exception:
-                            pass
+                    self._finish(handle.run_id, "canceled")
                     emitter.run_canceled(reason=str(exc) or "Tool canceled.", tool_call_id=tool_call_id)
                 else:
                     self._emit_structured_error(emitter, exc, task_id=task_id, tool_call_id=tool_call_id)
@@ -1123,6 +1194,9 @@ class RuntimeController:
             self._shutting_down = True
             tracked_runs = list(self._runs.values())
             voices = list(self._voices)
+        if self._tail is not None:
+            self._tail.stop()
+            self._tail = None
 
         for tracked in tracked_runs:
             tracked.handle.cancel.set()

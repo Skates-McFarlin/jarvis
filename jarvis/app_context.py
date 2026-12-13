@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .config import Config, JarvisError
 from .core import Core
@@ -12,11 +12,13 @@ from .hardware_probe import HardwareProfile, probe_hardware
 from .model_downloader import ModelDownloadManager
 from .model_registry import ModelRegistry
 from .model_switcher import BackendLifecycleAdapter, ModelSwitcher
-from .qt_adapter import QtRuntimeAdapter
 from .resource_governor import ResourceGovernor
 from .runtime import Runtime, make_runtime
 from .state import State
 from .turns import Turns
+
+if TYPE_CHECKING:
+    from .qt_adapter import QtRuntimeAdapter
 
 _CACHED_INITIAL_HARDWARE: HardwareProfile | None = None
 
@@ -117,6 +119,9 @@ class ShellContext:
             if resolved_runtime is not None
             else None
         )
+        if adapter is None:
+            # jarvis exec passes its own adapter and runs without PySide6.
+            from .qt_adapter import QtRuntimeAdapter
         resolved_adapter = (
             adapter
             if adapter is not None

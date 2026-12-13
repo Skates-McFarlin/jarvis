@@ -16,6 +16,8 @@ from ..diagnostics import export_diagnostic_bundle, request_dump_summary
 from ..config import JarvisError
 from ..knowledge import Knowledge
 from ..memory import Memory
+from ..runtime_events import (PermissionRequestedEvent, PermissionResolvedEvent, RunCanceledEvent, RunCompletedEvent,
+                              RunErrorEvent, RunStartedEvent)
 from ..ui.knowledge_workspace_model import (
     KnowledgeFolderGroup,
     MemoryRecordsModel,
@@ -122,13 +124,14 @@ class WorkspaceVM(QObject):
         self._code_run_id: str = ""
         self._code_stage: str = ""
         self._code_result: str = ""
+        self._triage_run_id: str = ""
 
         # Diagnostics summary
         self._diagnostics_rows: list[dict[str, str]] = []
 
         if self._chat_vm is not None:
             self._chat_vm.citationOpened.connect(self.inspectCitation)
-            self._chat_vm.conversationDeleted.connect(lambda _task_id: self.refreshTasks())
+            self._chat_vm.conversationDeleted.connect(self._on_conversation_deleted)
 
         if self._app_state is not None:
             self._app_state.telemetryChanged.connect(self.refreshDiagnostics)
@@ -138,7 +141,7 @@ class WorkspaceVM(QObject):
         if self._context is not None:
             self._wire_context(self._context)
             self.refreshAll()
-            self._load_interrupted_runs(self._context.adapter.last_recovery_report)
+            self._load_saved_runs()
 
     @Slot()
     def _on_drawer_state_changed(self) -> None:
@@ -160,7 +163,8 @@ class WorkspaceVM(QObject):
         adapter.permission_resolved.connect(self._on_permission_resolved)
         adapter.phase_changed.connect(self._on_phase_changed)
         adapter.tool_progress.connect(self._on_tool_progress)
-        adapter.recovery_completed.connect(self._load_interrupted_runs)
+        adapter.recovery_completed.connect(self._load_saved_runs)
+        adapter.remote_event.connect(self._on_remote_event)
         adapter.run_completed.connect(self._on_run_completed)
         adapter.run_error.connect(self._on_run_error)
         adapter.run_canceled.connect(self._on_run_canceled)
@@ -233,6 +237,11 @@ class WorkspaceVM(QObject):
             return
         self.refreshTasks()
         if self._finish_code_edit(event, str(getattr(event, "text", "") or "")):
+            return
+        if self._triage_run_id and event.run_id == self._triage_run_id:
+            self._triage_run_id = ""
+            self._refresh_chat(event.run_id)
+            self._show_banner(event.text.rpartition("\n\n")[2], "info")
             return
         run_id = getattr(event, "run_id", None)
         if self._active_knowledge_sync_run_id and run_id == self._active_knowledge_sync_run_id:
@@ -832,19 +841,14 @@ class WorkspaceVM(QObject):
     @Slot(str, result=bool)
     def startCodeEdit(self, goal: str) -> bool:
         """Ask the model for edits to the chosen folder. Nothing is written until the diff is approved."""
-        problem = ""
         if self._code_run_id:
             return False
         if not goal.strip():
             problem = "Describe the change you want."
         elif not self._code_folder or not Path(self._code_folder).is_dir():
             problem = "Choose the project folder to edit."
-        elif self._context is None or self._context.runtime is None:
-            problem = "Local runtime backend is not configured."
-        elif self._app_state is not None and self._app_state.modelSwitching:
-            problem = "Wait for the model to finish loading, then try again."
-        elif self._app_state is not None and self._app_state.isStreaming:
-            problem = "Wait for the current reply to finish, or stop it, then try again."
+        else:
+            problem = self._busy_reason()
         if problem:
             self._show_banner(problem, "warning")
             return False
@@ -855,6 +859,16 @@ class WorkspaceVM(QObject):
             Path(self._code_folder), goal.strip(), run_id=self._code_run_id)
         self.codeEditChanged.emit()
         return True
+
+    def _busy_reason(self) -> str:
+        """Why a run cannot start now, or an empty string."""
+        if self._context is None or self._context.runtime is None:
+            return "Local runtime backend is not configured."
+        if self._app_state is not None and self._app_state.modelSwitching:
+            return "Wait for the model to finish loading, then try again."
+        if self._app_state is not None and self._app_state.isStreaming:
+            return "Wait for the current reply to finish, or stop it, then try again."
+        return ""
 
     @Slot()
     def stopCodeEdit(self) -> None:
@@ -880,25 +894,115 @@ class WorkspaceVM(QObject):
             self._chat_vm.refreshHistory()
         return True
 
-    # -- Work cut off when Jarvis last closed ------------------------------
+    # -- Runs saved by an earlier session or another Jarvis process ---------
+
+    @property
+    def _journal(self) -> Any:
+        return self._context.adapter.controller.journal if self._context is not None else None
+
+    @Slot()
+    def _load_saved_runs(self) -> None:
+        if self._journal is not None:
+            self._load_interrupted_runs()
+            self._load_waiting_approvals()
+
+    def _on_conversation_deleted(self, _task_id: int) -> None:
+        self.refreshTasks()
+        self._load_saved_runs()
+
+    def _load_waiting_approvals(self) -> None:
+        waiting = {item["request_id"]: item for item in self._journal.waiting_permissions()}
+        self._approvals = [item for item in self._approvals if not item.get("runId") or item["status"] != "pending"
+                           or item["requestId"] in waiting]
+        known = {item["requestId"] for item in self._approvals}
+        for request_id, item in waiting.items():
+            if request_id not in known:
+                self._approvals.insert(0, {
+                    "requestId": request_id, "tool": item["tool"], "title": item["summary"],
+                    "details": item["details"], "status": "pending", "expanded": True, "runId": item["run_id"]})
+        self.approvalsChanged.emit()
+
+    def _refresh_chat(self, run_id: str) -> None:
+        run = self._journal.run(run_id) if self._journal is not None else None
+        if self._chat_vm is not None and run is not None and run["task_id"] is not None:
+            self._chat_vm.refresh_after(run["task_id"])
 
     @Slot(object)
-    def _load_interrupted_runs(self, report: Any) -> None:
+    def _on_remote_event(self, event: Any) -> None:
+        """Show what a run in another Jarvis process, such as a scheduled jarvis exec, did."""
+        if isinstance(event, RunStartedEvent):
+            self.refreshTasks()
+        elif isinstance(event, PermissionRequestedEvent):
+            self._load_saved_runs()
+            if any(item["requestId"] == event.request_id for item in self._approvals):
+                self._show_banner(f"Waiting for your approval in Diffs & Approvals: {event.summary}", "warning")
+        elif isinstance(event, PermissionResolvedEvent):
+            self._on_permission_resolved(event)
+            self._load_saved_runs()
+        elif isinstance(event, (RunCompletedEvent, RunCanceledEvent, RunErrorEvent)):
+            self.refreshTasks()
+            self._load_saved_runs()
+            self._refresh_chat(event.run_id)
+            if isinstance(event, RunErrorEvent):
+                self._show_banner(f"A run outside this window stopped: {event.user_message}", "warning")
+
+    def _answer_saved_request(self, item: dict[str, Any], approved: bool) -> None:
+        """Record the answer to a request whose process has ended, then continue that run here."""
+        problem = self._busy_reason()
+        if problem:
+            self._show_banner(problem, "warning")
+            return
+        if self._context.adapter.decide_waiting(item["requestId"], approved) is None:
+            self._show_banner("This request was already answered.", "warning")
+            self._load_saved_runs()
+            return
+        item["status"], item["expanded"] = "approved" if approved else "denied", False
+        self.approvalsChanged.emit()
+        self._continue_run(item["runId"])
+
+    def _continue_run(self, run_id: str) -> None:
+        run = self._journal.run(run_id)
+        if run is None:
+            return
+        chat = self._chat_vm if run["kind"] == "turn" else None
+        if run["kind"] == "workspace":
+            self._code_run_id, self._code_stage, self._code_result = run_id, "Resuming", ""
+            self.codeEditChanged.emit()
+        elif run["kind"] == "mail_triage":
+            self._triage_run_id = run_id
+        elif chat is not None:
+            chat.openConversation(run["task_id"])
+            chat.append_user_message(run["checkpoint"]["request"]["prompt"], run["turn_id"])
+        try:
+            self._context.adapter.continue_run(
+                run_id, config=self._context.config, turns=self._context.turns, runtime=self._context.runtime)
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+            if run["kind"] == "workspace":
+                self._code_run_id = self._code_stage = ""
+                self.codeEditChanged.emit()
+            elif chat is not None:
+                chat.openConversation(run["task_id"])
+        self._load_saved_runs()
+
+    def _load_interrupted_runs(self) -> None:
         titles = {task["taskId"]: task["goal"] for task in self._tasks}
         kinds = {"turn": "Reply", "screen_review": "Screen review", "workspace": "Code edit",
-                 "knowledge_sync": "Knowledge sync", "tool": "Tool action"}
+                 "knowledge_sync": "Knowledge sync", "tool": "Tool action", "mail_triage": "Mail triage"}
         rows: list[dict[str, Any]] = []
-        for run in getattr(report, "interrupted_runs", ()) or ():
+        for run in self._journal.interrupted_runs():
             folder = str((run.checkpoint or {}).get("folder") or "")
-            resumable = bool(run.can_resume and run.kind == "knowledge_sync" and folder)
+            resumable = bool(run.can_resume and (run.durable or run.kind == "knowledge_sync" and folder))
             if resumable:
-                detail = "Safe to run again."
+                detail = "Continues after the last finished step." if run.durable else "Safe to run again."
             elif run.side_effect_committed:
                 detail = "It may have changed something before Jarvis closed. Check before you repeat it."
             else:
                 detail = "It did not finish. Ask again to get an answer."
             subject = titles.get(run.task_id) or ("" if folder == "None" else Path(folder).name)
             kind = kinds.get(run.kind, run.kind)
+            if subject == kind:
+                subject = ""
             rows.append({
                 "runId": run.run_id,
                 "taskId": -1 if run.task_id is None else int(run.task_id),
@@ -911,18 +1015,29 @@ class WorkspaceVM(QObject):
 
     @Slot(str)
     def dismissInterruptedRun(self, run_id: str) -> None:
-        self._interrupted = [row for row in self._interrupted if row["runId"] != run_id]
-        self.interruptedRunsChanged.emit()
+        try:
+            self._journal.dismiss_run(run_id)
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+        self._load_interrupted_runs()
 
     @Slot(str)
     def resumeInterruptedRun(self, run_id: str) -> None:
-        if self._context is None:
+        run = self._journal.run(run_id) if self._journal is not None else None
+        if run is None:
+            return
+        if run["durable"]:
+            problem = self._busy_reason()
+            if problem:
+                self._show_banner(problem, "warning")
+            else:
+                self._continue_run(run_id)
             return
         try:
             self._context.adapter.resume_interrupted_run(run_id, self._resume_sync)
         except JarvisError as exc:
             self._show_banner(str(exc), "warning")
-        self.dismissInterruptedRun(run_id)
+        self._load_interrupted_runs()
 
     def _resume_sync(self, run: Any) -> Any:
         checkpoint = run.checkpoint or {}
@@ -1102,12 +1217,20 @@ class WorkspaceVM(QObject):
                 item["expanded"] = not item["expanded"]
         self.approvalsChanged.emit()
 
+    def _saved_request(self, request_id: str) -> dict[str, Any] | None:
+        return next((item for item in self._approvals if item["requestId"] == request_id and item.get("runId")
+                     and item["status"] == "pending"), None)
+
     @Slot(str)
     def approveRequest(self, request_id: str) -> None:
-        if self._context is not None and request_id:
+        if (saved := self._saved_request(request_id)) is not None:
+            self._answer_saved_request(saved, True)
+        elif self._context is not None and request_id:
             self._context.adapter.approve_permission(request_id)
 
     @Slot(str)
     def rejectRequest(self, request_id: str) -> None:
-        if self._context is not None and request_id:
+        if (saved := self._saved_request(request_id)) is not None:
+            self._answer_saved_request(saved, False)
+        elif self._context is not None and request_id:
             self._context.adapter.deny_permission(request_id)

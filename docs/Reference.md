@@ -135,6 +135,55 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 
 `tool_events` records each answer with stage `confirm`.
 
+## Run jobs without the window
+
+`jarvis exec` runs one request or job and exits. It needs no window, uses the model server the window already started or starts the active model itself, and keeps the PC awake until it is done.
+
+```powershell
+.\.venv\Scripts\python.exe -m jarvis exec "Write emails for each row in clinics.csv"
+.\.venv\Scripts\python.exe -m jarvis exec --workspace "C:\Projects\example" "Rename the default label to DISPLAY_LABEL"
+.\.venv\Scripts\python.exe -m jarvis exec --job mail-triage --limit 20
+```
+
+A request starts a new chat unless you add `--task ID`. `--mode`, `--online` and `--offline` work as in `ask`. `--json` prints one event per line. The exit code is 0 when the run is done, 1 when it failed, 3 when it waits for your approval and 130 when it was stopped.
+
+`jarvis exec` never approves anything. When a run reaches an action that needs approval, it saves the request and exits with code 3. An open window shows the request within about a second, and otherwise the next time it starts, under **Diffs & Approvals**. Approving it there continues the run in the window. You can also answer in a terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m jarvis runs list
+.\.venv\Scripts\python.exe -m jarvis runs show 1a2b3c4d
+.\.venv\Scripts\python.exe -m jarvis runs approve 1a2b3c4d
+.\.venv\Scripts\python.exe -m jarvis runs deny 1a2b3c4d
+```
+
+An approval covers exactly the content shown. If the content is different when the run continues, Jarvis asks again.
+
+### Mail triage
+
+`--job mail-triage` reads up to `--limit` unread inbox emails (20 by default, 50 at most), or the mail that `--query` matches. The local model puts each one under "Needs a reply", "Worth reading" or "Can wait" with a one-line summary, and writes a short reply where a person is waiting for an answer. The report is saved in a chat named Mail triage. All reply drafts then wait for one approval, and are saved to Fastmail Drafts only after it. Nothing is sent. Anything only you can decide is left in [square brackets] in the draft. No reply is written to no-reply addresses, and an email that already has a triage draft is left out next time.
+
+To run it on weekday mornings once the PC has been idle for 10 minutes, register a Windows scheduled task from the Jarvis folder:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$PWD\.venv\Scripts\pythonw.exe" -Argument '-m jarvis exec --job mail-triage' -WorkingDirectory "$PWD"
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At 7am
+$settings = New-ScheduledTaskSettingsSet -RunOnlyIfIdle -IdleDuration 00:10:00 -IdleWaitTimeout 02:00:00 -DontStopOnIdleEnd -StartWhenAvailable
+Register-ScheduledTask -TaskName 'Jarvis mail triage' -Action $action -Trigger $trigger -Settings $settings
+```
+
+The task runs while you are signed in to Windows. Add `-WakeToRun` to the settings to wake a sleeping PC. `Unregister-ScheduledTask -TaskName 'Jarvis mail triage'` removes it.
+
+### Resume a run
+
+Chat replies, list steps, code edits and mail triage store each finished step in `.jarvis/jarvis.sqlite3`. After a crash or restart, the **Tasks** panel lists what was cut off, with **Resume** and **Dismiss**. In a terminal, use `jarvis runs resume ID` or `jarvis runs cancel ID`. `resume` also continues a failed run.
+
+- An email batch continues with the next email. Finished emails are not written again.
+- A code edit keeps the files it read and the diff you approved. A file that was half written when Jarvis stopped is completed. A file that someone else changed stops the edit.
+- If Jarvis stopped while a Fastmail draft was being saved, it cannot tell whether the draft exists. It reports that one so you can check Fastmail Drafts, and does not save it twice.
+- A reply with attached images, voice turns and screen reviews cannot be resumed.
+
+Each run's events are kept for 30 days after it ends. `jarvis runs show ID` prints them.
+
 ## List steps
 
 The list steps build and work on CSV lists in the drafts folder, one step per message. Each step saves its result as a new file, so the next message can name it, or say "that list" for the newest suitable one. Jarvis runs a single step per message and does not suggest the next one. A message that asks for several steps at once ("Find all physio clinics in Leeds and remove anyone I've emailed") runs nothing, and the reply says which steps it needs. Matching, fetching and saving happen in Jarvis's own code; the model only fills in each step's details and writes the email text.

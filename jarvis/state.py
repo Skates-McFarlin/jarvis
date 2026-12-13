@@ -255,6 +255,8 @@ class State:
                 item["idempotent"] = bool(item["idempotent"])
                 item["side_effect_committed"] = bool(item["side_effect_committed"])
                 item["checkpoint"] = json.loads(item["checkpoint"]) if item["checkpoint"] else {}
+                # The stored request is only for resuming. It holds the user's words, and diagnostics reads these rows.
+                item["checkpoint"].pop("request", None)
                 result.append(item)
             return result
 
@@ -432,6 +434,9 @@ class State:
                 db.execute(f"DELETE FROM {table} WHERE turn_id IN (SELECT id FROM turns WHERE task_id=?)", (task_id,))
             db.execute("DELETE FROM tool_targets WHERE event_id IN (SELECT id FROM tool_events WHERE task_id=?)",
                        (task_id,))
+            for table in ("run_events", "run_steps"):
+                db.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT run_id FROM workflow_runs WHERE task_id=?)",
+                           (task_id,))
             # One statement removes every branch row, so parent links never point at a missing turn.
             for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
                           "permission_records", "workflow_runs", "system_one_audit"):
@@ -604,6 +609,17 @@ class State:
         """Untrusted sources (web, email, list) that a saved turn's text may derive from."""
         with self.transaction("BEGIN") as db:
             return self._turn_taint(db, turn_id)
+
+    def last_turn_id(self, task_id: int) -> int:
+        with self.transaction("BEGIN") as db:
+            return int(db.execute("SELECT coalesce(max(id), 0) FROM turns WHERE task_id=?", (task_id,)).fetchone()[0])
+
+    def saved_since(self, task_id: int, turn_id: int, user_text: str) -> str | None:
+        """The reply to user_text if it was saved after turn_id."""
+        with self.transaction("BEGIN") as db:
+            row = db.execute("SELECT final_text FROM turns WHERE task_id=? AND id>? AND user_text=? ORDER BY id LIMIT 1",
+                             (task_id, turn_id, user_text)).fetchone()
+            return row["final_text"] if row is not None else None
 
     def turn_lineage(self, task_id: int, turn_id: int) -> dict:
         """Return persisted metadata and sibling lineage for a specific turn."""

@@ -1,5 +1,6 @@
 """The workspace objective's inspect, review, apply, and verification workflow."""
 
+import base64
 import json
 import os
 import re
@@ -17,10 +18,11 @@ from .cancellation import check_turn
 from .config import JarvisError
 from .core import message
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
+from .run_store import LocalSteps
 from .tool_io import pinned_directory, win_open
 from .tool_repair import heal_arguments, load
 from .tool_schema import TOOLS, ToolError
-from .workspace_files import Folder, decode
+from .workspace_files import Create, Delete, Edit, Folder, decode
 from .workspace_git import GitView
 from .workspace_process import capture_process, readable_output
 
@@ -134,6 +136,29 @@ class Preview:
         return f"{self.summary}\n\n{self.diff or 'No edits proposed.'}\n\nProject checks\n" + (
             "\n".join(checks) if checks else "No checks proposed.")
 
+    def pack(self):
+        """The whole proposal as JSON values, with exact file bytes."""
+        def files(items):
+            return [[getattr(item, name) if name == "path" else base64.b64encode(getattr(item, name)).decode("ascii")
+                     for name in item.__dataclass_fields__] for item in items]
+        return {"summary": self.summary, "edits": files(self.edits), "source_check": self.source_check,
+                "manual": self.manual, "creates": files(self.creates), "deletes": files(self.deletes),
+                "run_checks": self.run_checks}
+
+    @classmethod
+    def unpack(cls, saved):
+        def files(kind, rows):
+            return tuple(kind(path, *map(base64.b64decode, data)) for path, *data in rows)
+        return cls(saved["summary"], files(Edit, saved["edits"]), saved["source_check"],
+                   tuple(map(tuple, saved["manual"])), files(Create, saved["creates"]),
+                   files(Delete, saved["deletes"]), tuple(map(tuple, saved["run_checks"])))
+
+
+def interrupted_write(current, base, patched):
+    """True when current is what an interrupted overwrite of base with patched leaves behind."""
+    start = next((i for i, (a, b) in enumerate(zip(current, patched)) if a != b), min(len(current), len(patched)))
+    return current == patched or current[start:] == base[start:]
+
 
 @dataclass
 class Outcome:
@@ -165,21 +190,42 @@ class InspectionDeadline:
 
 
 class Workspace:
-    def __init__(self, config, state, runtime, root, goal, cancel=None):
+    def __init__(self, config, state, runtime, root, goal, cancel=None, *, run=None, closing=lambda: False):
+        """run keeps the progress. When it already holds some, this continues that work instead of starting over.
+
+        closing tells a stop by the user, which cancels the task, from Jarvis closing, which leaves it resumable.
+        """
         self.folder = Folder(root)
         self.goal = goal.strip()
         if not self.goal or len(self.goal.encode()) > 1200:
             raise ToolError("invalid_goal", "Enter a workspace goal of up to 1,200 UTF-8 bytes.")
         self.config, self.state, self.runtime = config, state, runtime
         self.cancel = cancel if cancel is not None else threading.Event()
-        self.task = state.create("admin", self.goal)
-        self.attempt = uuid4().hex
-        self.preview = None
+        self.run, self.closing = run if run is not None else LocalSteps(), closing
         self.inference = []
         self.outcome = None
-        self.fix_round = 0
-        self._last_failure = None
+        saved = self.run.get("workspace")
+        self.applying = saved is not None and saved["applying"]
+        self.history = saved["history"] if saved else []
+        self.fix_round = saved["fix_round"] if saved else 0
+        self._last_failure = saved["failure"] if saved else None
+        self.attempt = saved["attempt"] if saved else uuid4().hex
+        self.preview = Preview.unpack(saved["preview"]) if saved and saved["preview"] else None
+        if saved:
+            self.task = saved["task"]
+            self.folder.observed = {name: (digest, set(lines)) for name, (digest, lines) in saved["observed"].items()}
+            return
+        self.task = state.create("admin", self.goal)
         self._record("Inspecting selected workspace.")
+        self._save()
+
+    def _save(self):
+        self.run.put("workspace", {
+            "task": self.task, "attempt": self.attempt, "fix_round": self.fix_round, "history": self.history,
+            "failure": self._last_failure, "applying": self.applying,
+            "observed": {name: [digest, sorted(lines)] for name, (digest, lines) in self.folder.observed.items()},
+            "preview": self.preview.pack() if self.preview is not None else None,
+        })
 
     def _budgets(self):
         ctx = getattr(self.config, "context", 4096) or 4096
@@ -199,14 +245,14 @@ class Workspace:
         }, status)
 
     def propose(self, on_progress=lambda _: None, *, failure_context=None):
-        history = []
+        history = self.history
         max_steps, history_bytes, max_tokens, timeout_s = self._budgets()
         mode = replace(self.config.modes["fast"], temperature=0.0, max_tokens=max_tokens)
         deadline = InspectionDeadline(self.cancel, timeout_s)
         details = f"No reviewable proposal was produced within {max_steps} inspection steps."
         prefix = f"Fixing workspace (round {self.fix_round})" if failure_context else "Inspecting workspace"
         try:
-            for step in range(1, max_steps + 1):
+            for step in range(len(history) + 1, max_steps + 1):
                 check_turn(self.cancel)
                 if deadline.expired():
                     raise ToolError("timeout", "Workspace inspection exceeded its time budget.")
@@ -242,6 +288,7 @@ class Workspace:
                     if isinstance(answer, Preview):
                         self.preview = answer
                         self._record("Awaiting workspace approval.", status="waiting")
+                        self._save()
                         return answer
                 except (ToolError, OSError, ValueError) as exc:
                     if isinstance(exc, ToolError) and exc.code == "canceled":
@@ -256,12 +303,14 @@ class Workspace:
                                               if key in {"path", "start", "count", "query"} and
                                               isinstance(value, (str, int))} if isinstance(arguments, dict) else {},
                                 "result": answer})
+                self._save()
             raise ToolError("no_plan", details)
         except (KeyboardInterrupt, JarvisError, ToolError, OSError) as exc:
             stopped = (isinstance(exc, KeyboardInterrupt) or self.cancel.is_set()
                        or getattr(exc, "code", None) == "canceled")
             label = "Workspace inspection stopped." if stopped else str(exc)
-            self._record(label, status="canceled" if stopped else None)
+            if not self.closing():
+                self._record(label, status="canceled" if stopped else None)
             if stopped:
                 raise ToolError("canceled", label) from None
             raise
@@ -273,8 +322,11 @@ class Workspace:
         self.attempt = uuid4().hex
         self.preview = None
         self.outcome = None
+        self.history = []
+        self.applying = False
         self.folder.observed.clear()
         self._record(f"Inspecting workspace for fix round {self.fix_round}.", status="active")
+        self._save()
         return self.propose(on_progress, failure_context=self._last_failure)
 
     def context(self, history, *, failure_context=None, max_bytes=4400):
@@ -341,7 +393,12 @@ class Workspace:
         self._record(self.outcome.detail, status="canceled")
         return self.outcome
 
-    def _apply_edits(self, edits, landed, *, creates=(), deletes=()):
+    def _apply_edits(self, edits, landed, *, creates=(), deletes=(), resumed=False):
+        """Apply the approved files, or finish a batch that a crash cut short.
+
+        A resumed batch accepts a file only when it is untouched, already done or cut off by this batch's own
+        write. Anything else was changed by someone and stops it.
+        """
         with self.folder.pinned(), ExitStack() as stack:
             targets = []
             for edit in sorted(edits, key=lambda item: item.path.casefold()):
@@ -352,7 +409,8 @@ class Workspace:
                     handle = stack.enter_context(win_open(target, writable=True))
                 except (FileNotFoundError, NotADirectoryError) as exc:
                     raise ToolError("stale_file", f"{edit.path} was replaced or removed after review.") from exc
-                if self.folder.read(edit.path, handle) != edit.base:
+                current = self.folder.read(edit.path, handle)
+                if current != edit.base and not (resumed and interrupted_write(current, edit.base, edit.patched)):
                     raise ToolError("stale_file", f"{edit.path} changed after review. Start a fresh inspection.")
                 targets.append((edit, handle))
             delete_targets = []
@@ -365,6 +423,9 @@ class Workspace:
                         if self.folder.read(item.path, handle) != item.base:
                             raise ToolError("stale_file", f"{item.path} changed after review. Start a fresh inspection.")
                 except (FileNotFoundError, NotADirectoryError) as exc:
+                    if resumed:
+                        landed.append(item)
+                        continue
                     raise ToolError("stale_file", f"{item.path} was replaced or removed after review.") from exc
                 delete_targets.append((item, target))
             create_targets = []
@@ -372,7 +433,13 @@ class Workspace:
                 check_turn(self.cancel)
                 target = self.folder.target(item.path)
                 if target.exists() or target.is_symlink():
-                    raise ToolError("file_exists", f"{item.path} already exists after review.")
+                    current = self.folder.read(item.path) if resumed else None
+                    if current is None or not item.content.startswith(current):
+                        raise ToolError("file_exists", f"{item.path} already exists after review.")
+                    if current == item.content:
+                        landed.append(item)
+                        continue
+                    target.unlink()
                 create_targets.append((item, target))
             for edit, handle in targets:
                 check_turn(self.cancel)
@@ -457,17 +524,22 @@ class Workspace:
         )
 
     def apply(self, on_progress=lambda _: None):
-        if self.preview is None or self.outcome is not None or self.state.status(self.task)["status"] != "waiting":
+        resumed = self.applying
+        if (self.preview is None or self.outcome is not None
+                or self.state.status(self.task)["status"] not in ({"waiting", "active"} if resumed else {"waiting"})):
             raise ToolError("no_preview", "There is no pending workspace proposal to apply.")
         preview = self.preview
         self._record("Workspace proposal approved.", status="active")
+        self.applying = True
+        self._save()
         landed = []
         checks = [{"name": subprocess.list2cmdline(command), "status": "manual",
                    "output": "Execution scope could not be enforced."} for command in preview.manual]
         status, detail = "applied", "Workspace review finished."
         try:
             on_progress("Applying approved edits")
-            self._apply_edits(preview.edits, landed, creates=preview.creates, deletes=preview.deletes)
+            self._apply_edits(preview.edits, landed, creates=preview.creates, deletes=preview.deletes,
+                              resumed=resumed)
             check_turn(self.cancel)
             if preview.source_check:
                 on_progress("Running the Python source check")
@@ -533,6 +605,6 @@ class Workspace:
             self._last_failure = None
         self.outcome = Outcome(status, detail, [item.path for item in landed], checks,
                                "".join(item.diff() for item in landed))
-        if self.state.status(self.task)["status"] == "active":
+        if self.state.status(self.task)["status"] == "active" and not (status == "canceled" and self.closing()):
             self._record(detail, self.outcome.landed, checks, status="canceled" if status == "canceled" else None)
         return self.outcome
