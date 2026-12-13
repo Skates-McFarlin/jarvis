@@ -140,7 +140,7 @@ Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis 
 
 ## Plan mode
 
-Press **Plan** under the text box to make Jarvis read-only in that chat. It can then read files in its allowed folders, drafts, email and the web, but every tool that saves something is refused. The check is in code and also covers voice requests and tools started from a terminal.
+Press **Plan** under the text box to make Jarvis read-only in that chat. It can then read files in its allowed folders, drafts, email and the web, but every tool that saves something is refused, and so are [voice commands](#quick-commands) that open apps or change windows. The check is in code and also covers voice requests and tools started from a terminal.
 
 A request that needs a change produces a plan, which opens in the Artifacts pane. It lists up to 8 steps with the exact details each tool will get. You can edit those details, leave steps out, approve or reject.
 
@@ -532,7 +532,7 @@ Set `ptt_vad = true` to filter recordings with Silero.
 
 Start talking while Jarvis speaks and it stops, then treats what you say as the next request. Say "stop" or "never mind" to end the answer and ask nothing. The microphone is open while an answer plays, and closes when it ends. Set `barge_in = false` to keep it closed. Detection uses the Silero model that comes with faster-whisper, so it needs no extra download.
 
-A request that interrupts an answer follows the same limits as "Hey Jarvis": it searches nothing and runs no tools, because the microphone may have heard the speakers rather than you. Text that repeats what Jarvis was saying is ignored.
+A request that interrupts an answer follows the same limits as "Hey Jarvis": it searches nothing, runs no tools and asks before it opens an app or changes a window, because the microphone may have heard the speakers rather than you. Text that repeats what Jarvis was saying is ignored.
 
 A headset works best. Jarvis has no echo cancellation. On open speakers it compares the microphone with its own volume, and pauses for about a second the first time it hears itself. With loud speakers, speak up or use the **✕**, since a short "stop" may go unheard. An answer played with **say the last one again** is stopped with the buttons only.
 
@@ -544,7 +544,7 @@ Simple spoken requests are answered directly, without the language model, so the
 - **Status:** battery, memory, processor, graphics memory, the whole computer, and whether the language model is running.
 - **Apps and windows:** "open calculator", "switch to calendar", "minimize this window", "maximize calendar", "restore this window" and "show me the desktop".
 
-These work with push to talk, "Hey Jarvis" and when you interrupt an answer. Apps are found by their full Start menu name, with or without a well-known maker in front. Jarvis does not close windows by voice. Typed messages are not affected.
+These work with push to talk, "Hey Jarvis" and when you interrupt an answer. After "Hey Jarvis" or an interruption, opening an app or changing a window waits for you to press **Approve & Run** in the Jarvis window, because the microphone may have heard someone else. It is dropped after a minute without an answer. Push to talk runs it at once. In [plan mode](#plan-mode), only lookups and status work. Apps are found by their full Start menu name, with or without a well-known maker in front. Jarvis does not close windows by voice. Typed messages are not affected.
 
 Known phrases run at once. For other wording, System One checks that the request means the command, and anything it does not confirm goes to the language model. Set `quick_commands = false` to send every request to the model, or `command_check = false` under `[system_one.gates]` to accept known phrases only.
 

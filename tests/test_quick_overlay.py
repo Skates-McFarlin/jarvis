@@ -15,9 +15,11 @@ from jarvis.screen_capture import Rect
 from jarvis.screen_uia import Control, WindowTree
 from jarvis.ui.global_hotkey import parse_hotkey
 from jarvis.voice import Voice
+from jarvis.voice_commands import VoiceCommands
 from tests.test_voice import FixtureSpeaker, FixtureSpeech
+from tests.test_voice_commands import Windows
 from tests.test_wake import ScriptedWake, WakeMic
-from tests.test_window_features import qapp, settle, texts, until, window  # noqa: F401
+from tests.test_window_features import FakeVoice, qapp, settle, texts, until, window  # noqa: F401
 
 BOX = Rect(0, 0, 100, 100)
 
@@ -173,6 +175,57 @@ def test_hey_jarvis_answers_about_the_window_in_the_overlay(quick, window, qapp)
         assert len(quick.sent) == 1
     finally:
         voice.close()
+
+
+@pytest.mark.parametrize("answer", ["approve", "reject", "stop", "timeout"])
+def test_hey_jarvis_opens_an_app_only_after_a_click(quick, window, qapp, monkeypatch, answer):  # noqa: F811
+    if answer == "timeout":
+        monkeypatch.setattr("jarvis.runtime_controller.VOICE_APPROVAL_SECONDS", 0.5)
+    mic, windows = WakeMic(), Windows()
+
+    class Speech(FixtureSpeech):
+        @staticmethod
+        def transcribe(frames, cancel):
+            return "Hey Jarvis, open Sketchpad"
+
+    speech = Speech()
+    voice = Voice(window.ctx.turns, mic, speech, speech, FixtureSpeaker(), wake=ScriptedWake(),
+                  commands=VoiceCommands(window.ctx.turns, windows=windows))
+    window.ctx.attach_voice(voice)
+    try:
+        window.overlay.setWakeEnabled(True)
+        until(qapp, mic.opened.is_set)
+        mic.frames.put("wake")
+        until(qapp, lambda: quick.vm.voiceActive)
+        for frame in ("voice", "voice", *[""] * 8):
+            mic.frames.put(frame)
+        until(qapp, lambda: window.workspace.pendingApprovalCount == 1)
+        turn, card = voice.active, window.chat.transcriptModel.messages()[-1].permission
+        assert (card.summary, card.details) == ("Open Sketchpad", "Jarvis heard: “open Sketchpad”")
+        assert quick.vm.status == "Approve it in the Jarvis window" and windows.done == []
+        if answer == "approve":
+            window.chat.approvePermission(card.request_id)
+        elif answer == "reject":
+            window.chat.denyPermission(card.request_id)
+        elif answer == "stop":
+            quick.vm.stop()
+        until(qapp, lambda: turn.finished.is_set() and window.workspace.pendingApprovalCount == 0
+              and not quick.vm.busy)
+        qapp.processEvents()
+        assert windows.done == ([("open", "Sketchpad!App")] if answer == "approve" else [])
+        assert not any(message.is_streaming for message in window.chat.transcriptModel.messages())
+        if answer != "stop":
+            assert texts(window)[-1] == turn.text and quick.sent == []
+            assert ("wasn’t approved" in turn.text) is (answer != "approve")
+    finally:
+        voice.close()
+
+
+def test_a_chat_started_by_voice_keeps_plan_mode(window):  # noqa: F811
+    window.ctx.attach_voice(FakeVoice())
+    window.composer.setPlanMode(True)
+    window.overlay.setWakeEnabled(True)
+    assert window.ctx.state.plan_mode(window.chat.activeTaskId) and window.composer.planMode
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows windows")

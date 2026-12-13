@@ -12,7 +12,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..tool_schema import ToolError
 from ..ui.command_palette_model import PaletteItem, PaletteListModel, filter_palette_items
-from ..voice import WAKE_DETECTED
+from ..voice import APPROVE_IN_WINDOW, AWAITING_APPROVAL, WAKE_DETECTED
 
 # Windows fades a hidden window out, so the picture waits for the fade to finish.
 HIDE_DELAY_MS = 300
@@ -101,7 +101,7 @@ class OverlayVM(QObject):
     @Slot(object)
     def _on_voice_state(self, event: Any) -> None:
         state = str(getattr(event, "state", "idle") or "idle").lower()
-        self._voice_state = state
+        self._voice_state = "approval" if getattr(event, "phase", "") == AWAITING_APPROVAL else state
         self.voiceStateChanged.emit()
         wake_status = str(getattr(event, "wake_status", "") or "")
         wake_enabled = bool(getattr(event, "wake_enabled", False))
@@ -171,6 +171,7 @@ class OverlayVM(QObject):
             "listening": "Listening… press again to send",
             "thinking": "Thinking…",
             "speaking": "Speaking…",
+            "approval": APPROVE_IN_WINDOW,
         }.get(self._voice_state, self._voice_state.capitalize())
 
     @Property(float, notify=voiceLevelChanged)
@@ -394,6 +395,12 @@ class OverlayVM(QObject):
         self._context.adapter.release_voice_ptt(turn)
         return True
 
+    def _voice_chat(self) -> int | None:
+        """The open chat, or a new one that keeps the plan mode chosen for it."""
+        if self._composer_vm is not None:
+            return self._composer_vm.ensure_chat("Voice conversation")
+        return self._chat_vm.ensure_active_task("Voice conversation") if self._chat_vm is not None else None
+
     @Slot()
     def triggerVoiceHud(self) -> None:
         """Start recording. While recording, finish and send instead."""
@@ -409,11 +416,7 @@ class OverlayVM(QObject):
                 self._ensure_voice()
                 ok, reason = self._context.adapter.check_voice_availability()
                 if ok:
-                    task_id = (
-                        self._chat_vm.ensure_active_task("Voice conversation")
-                        if self._chat_vm is not None
-                        else None
-                    )
+                    task_id = self._voice_chat()
                     if task_id is not None:
                         self._context.adapter.start_voice_ptt(task_id)
                 elif reason:
@@ -524,7 +527,7 @@ class OverlayVM(QObject):
             return
         task_id = None
         if enabled:
-            task_id = (self._chat_vm.ensure_active_task("Voice conversation") if self._chat_vm is not None else None)
+            task_id = self._voice_chat()
             if task_id is None:
                 return
         self._wake_enabled = enabled

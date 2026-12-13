@@ -194,6 +194,17 @@ class ComposerVM(QObject):
         if self._chat_vm is not None and self._chat_vm.activeTaskId >= 0:
             self._load_plan_mode()
 
+    def ensure_chat(self, prompt: str, role: str = "admin") -> int | None:
+        """Return the open chat, or start one that keeps the plan mode chosen before it was saved."""
+        if self._chat_vm is None:
+            return None
+        plan_first = self._plan_mode  # Opening the new chat below loads its own setting.
+        task_id = self._chat_vm.ensure_active_task(prompt, role=role)
+        if plan_first and task_id is not None and not self._context.state.plan_mode(task_id):
+            self._context.state.set_plan_mode(task_id, True)
+            self._load_plan_mode()
+        return task_id
+
     @Slot()
     def _load_plan_mode(self) -> None:
         task = self._chat_vm.activeTaskId if self._chat_vm is not None else -1
@@ -419,11 +430,7 @@ class ComposerVM(QObject):
                 return
 
         if self._chat_vm is not None:
-            plan_first = self._plan_mode  # Opening the new chat below loads its own setting.
-            task_id = self._chat_vm.ensure_active_task(prompt, role=self._role_preset)
-            if plan_first and task_id is not None and not self._context.state.plan_mode(task_id):
-                self._context.state.set_plan_mode(task_id, True)
-                self._load_plan_mode()
+            task_id = self.ensure_chat(prompt, role=self._role_preset)
             self._chat_vm.append_user_message(prompt, turn_id=turn_id)
         else:
             task_id = None

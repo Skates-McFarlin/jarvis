@@ -762,6 +762,9 @@ class ChatVM(QObject):
         if req_id:
             status = "approved" if decision == "approved" else ("canceled" if decision == "canceled" else "denied")
             self._transcript_model.resolve_permission_card(req_id, status, reason=reason)  # type: ignore[arg-type]
+        if event.run_id.startswith("voice:"):
+            # Voice runs send no completion event, so the row that held the card ends here.
+            self._transcript_model.finish_streaming(event.turn_id)
 
     @Slot(object)
     def _on_run_completed(self, event: Any) -> None:

@@ -3,7 +3,10 @@
 A request runs here in one of two ways. Either all of it matches a known phrase, or it names one command in other
 words, contains nothing the command does not explain, and System One agrees that this is what was asked. System One
 only checks the one command the words point to: as a free choice between commands it is unreliable on short phrases.
-Everything else goes to the model as before, so a miss costs time, not a wrong action."""
+Everything else goes to the model as before, so a miss costs time, not a wrong action.
+
+Lookups only read. Opening an app or changing a window is refused in plan mode, and needs approval on screen when the
+open microphone picked the request up, because it may not have been the user speaking."""
 
 import ctypes as ct
 import re
@@ -145,6 +148,10 @@ def graphics():
                     "are in use." for card in cards.values())
 
 
+class Refused(Exception):
+    """A command that must not run. The message is the spoken reply."""
+
+
 class VoiceCommands:
     def __init__(self, turns, *, windows=None, now=datetime.now):
         self.turns = turns
@@ -196,18 +203,36 @@ class VoiceCommands:
                                           threshold=CONFIRM, gate="voice_command")
         return (name, None) if answer.verdict and not answer.fallback else None
 
-    def run(self, task_id, text):
-        """Do what a simple request asks and return the reply, or None when the model should answer."""
+    def run(self, task_id, text, *, approve=None):
+        """Do what a simple request asks and return the reply, or None when the model should answer.
+
+        approve is given the action in words and returns whether the user allowed it on screen. Leave it out only
+        when the user pressed a button to speak.
+        """
         found = self.match(text)
         if found is None:
             return None
+
+        def allow(action):
+            self._refuse_in_plan_mode(task_id)
+            if approve is not None:
+                if not approve(action):
+                    raise Refused("I didn’t do that, because it wasn’t approved in the Jarvis window.")
+                self._refuse_in_plan_mode(task_id)  # It may have been turned on during the wait.
+
         try:
-            reply = self._do(*found)
+            reply = self._do(*found, allow)
+        except Refused as exc:
+            reply = str(exc)
         except (OSError, JarvisError, ToolError):
             reply = "Windows didn’t let me do that."
         if reply is not None:
             self._save(task_id, text, reply)
         return reply
+
+    def _refuse_in_plan_mode(self, task_id):
+        if self.turns.state.plan_mode(task_id):
+            raise Refused("Plan mode is on, so I can’t open apps or change windows in this chat.")
 
     def _save(self, task_id, text, reply):
         """Keep the exchange in the conversation, like any other spoken turn."""
@@ -217,11 +242,12 @@ class VoiceCommands:
         except JarvisError:
             pass  # The conversation changed meanwhile. The reply is still true.
 
-    def _do(self, command, app):
+    def _do(self, command, app, allow):
+        """allow raises Refused unless the action it is given may run. Everything that changes something calls it."""
         if app is not None:
-            return self._app(command, app)
+            return self._app(command, app, allow)
         if command in CHANGES_WINDOWS:
-            return self._window(command)
+            return self._window(command, allow)
         now = self.now()
         return {
             "time": lambda: spoken_time(now),
@@ -239,18 +265,21 @@ class VoiceCommands:
         profile = self.turns.active_model_profile
         return f"{getattr(profile, 'name', None) or 'The language model'} is running."
 
-    def _window(self, command):
+    def _window(self, command, allow):
         if command == "desktop":
+            allow("Show the desktop")
             return "Here’s the desktop." if self.windows.show_desktop() else "Windows didn’t let me do that."
-        handle = self.windows.active()
+        handle = self.windows.active()  # Found before asking: answering puts the Jarvis window in front.
         if handle is None:
             return "No other app’s window is in front."
+        allow(f"{command.capitalize()} the window in front")
         done = self.windows.show(handle, command)
         return f"{command.capitalize()}d the window." if done else "Windows didn’t let me do that."
 
-    def _app(self, command, spoken):
+    def _app(self, command, spoken, allow):
         """Act on an app by name. A name that fits no app was not a request for one, so the model answers."""
         if command != "open" and (handle := self.windows.find_window(spoken)) is not None:
+            allow(f"{'Switch to' if command == 'switch' else command.capitalize()} {spoken.title()}")
             done = (self.windows.switch(handle) if command == "switch" else self.windows.show(handle, command))
             verb = "Switched to" if command == "switch" else f"{command.capitalize()}d"
             return f"{verb} {spoken.title()}." if done else f"Windows didn’t let me do that with {spoken.title()}."
@@ -259,5 +288,6 @@ class VoiceCommands:
             return None
         if command != "open":
             return f"{app[0]} isn’t open."
+        allow(f"Open {app[0]}")
         self.windows.open_app(app[1])
         return f"Opening {app[0]}."

@@ -28,7 +28,10 @@ VOICE_STATES = ("Ready", "Listening", "Processing", "Speaking", "Interrupted", "
 _POLL_INTERVAL = 0.005
 WAKE_DETECTED = "wake_detected"  # Reason on the state event sent as soon as "Hey Jarvis" is heard.
 # Turns the open microphone started. What it hears may not be the user, so they search nothing and run no tools.
+# A quick command that opens an app or changes a window needs approval on screen.
 HANDS_FREE = {"wake", "barge_in"}
+AWAITING_APPROVAL = "Awaiting approval"  # Phase while such a command waits.
+APPROVE_IN_WINDOW = "Approve it in the Jarvis window"
 OWN_WORDS = 4  # A spoken answer repeated back for this many words is an echo of it.
 
 
@@ -117,6 +120,8 @@ class Voice:
         self.governor = governor
         self.barge_in = barge_in  # Hears the user over playback. None leaves the microphone closed then.
         self.commands = commands  # Answers simple requests without the model.
+        # Asks the user on screen: (turn, action in words) -> bool. Without it, hands-free actions are refused.
+        self.approve = None
         self.lock = Lock()
         self.closed = Event()
         self.capture_requested = Event()
@@ -748,6 +753,15 @@ class Voice:
                 return self._respond_body(turn, frames)
         return self._respond_body(turn, frames)
 
+    def _approved(self, turn, action):
+        """Ask the user on screen whether a request the open microphone picked up may do *action*."""
+        if self.approve is None:
+            return False
+        self._update(turn, phase=AWAITING_APPROVAL)
+        allowed = self.approve(turn, action) and not turn.cancel.is_set()
+        self._update(turn, phase="Thinking")
+        return allowed
+
     def _respond_body(self, turn, frames):
         import inspect
 
@@ -803,7 +817,8 @@ class Voice:
         })
         self._update(turn, phase="Thinking", transcript=text)
         # Jarvis reading out "open the calculator" must not open it.
-        quick = None if self.commands is None or echoed else self.commands.run(turn.task_id, text)
+        quick = None if self.commands is None or echoed else self.commands.run(
+            turn.task_id, text, approve=(lambda action: self._approved(turn, action)) if hands_free else None)
         if turn.cancel.is_set():
             return
         clauses, text_done, audio_done, failed = Clauses(), Event(), Event(), Event()

@@ -47,6 +47,9 @@ from .tool_schema import TOOLS, ToolError
 from .workspace import Workspace
 
 
+VOICE_APPROVAL_SECONDS = 60  # A request nobody answers must not hold the microphone for longer.
+
+
 @dataclass(frozen=True)
 class RunHandle:
     turn_id: str
@@ -398,6 +401,8 @@ class RuntimeController:
             if voice is not None and voice not in self._voices:
                 self._voices.append(voice)
                 attached = True
+        if attached and hasattr(voice, "approve"):
+            voice.approve = self._approve_voice_command
         if attached and hasattr(voice, "add_listener"):
             voice.add_listener(self._on_voice_event)
             if hasattr(voice, "_emit_state"):
@@ -405,6 +410,14 @@ class RuntimeController:
                     voice._emit_state(reason="attach")
                 except Exception:
                     pass
+
+    def _approve_voice_command(self, turn: Any, action: str) -> bool:
+        """Show an approval card for an action that the open microphone asked for."""
+        emitter = self._new_emitter(turn_id=turn.id, run_id=f"voice:{turn.id}", cancel=turn.cancel)
+        return self._ask_approval(
+            emitter, tool="voice_command", summary=action, details=f"Jarvis heard: “{turn.transcript}”",
+            task_id=turn.task_id, durable=False, cancel=turn.cancel, timeout=VOICE_APPROVAL_SECONDS,
+        ).approved
 
     @property
     def voice(self) -> Any | None:

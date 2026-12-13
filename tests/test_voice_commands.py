@@ -68,8 +68,8 @@ def classifier(probability):
                            evaluate_noul=evaluate, asked=asked)
 
 
-def commands(system_one=None, windows=None):
-    turns = SimpleNamespace(_active_system_one=lambda: system_one)
+def commands(system_one=None, windows=None, plan_mode=lambda _task: False):
+    turns = SimpleNamespace(_active_system_one=lambda: system_one, state=SimpleNamespace(plan_mode=plan_mode))
     return VoiceCommands(turns, windows=windows or Windows(), now=lambda: NOW)
 
 
@@ -129,6 +129,71 @@ def test_names_that_fit_no_app_go_to_the_model_and_refusals_are_reported():
     assert subject.run(1, "Open the calendar invite") is None
     windows.allowed = False
     assert "didn’t let me" in subject.run(1, "Switch to Browser")
+
+
+ACTIONS = [("Open Sketchpad.", "Open Sketchpad"), ("Switch to Browser", "Switch to Browser"),
+           ("Minimize Browser", "Minimize Browser"), ("Maximize this window", "Maximize the window in front"),
+           ("Show desktop", "Show the desktop")]
+
+
+@pytest.mark.parametrize("text, action", ACTIONS)
+def test_actions_wait_for_approval_and_stay_undone_without_it(text, action):
+    windows, asked = Windows(), []
+    windows.open["active"] = 9
+    subject = commands(windows=windows)
+    subject._save = lambda *_: None
+
+    def answer(allowed):
+        def approve(request):
+            assert windows.done == []
+            windows.open["active"] = None  # Clicking the card puts the Jarvis window in front.
+            asked.append(request)
+            return allowed
+        return approve
+
+    assert "wasn’t approved" in subject.run(1, text, approve=answer(False))
+    assert windows.done == []
+    windows.open["active"] = 9
+    assert "wasn’t approved" not in subject.run(1, text, approve=answer(True))
+    assert asked == [action, action] and len(windows.done) == 1
+
+
+@pytest.mark.parametrize("text, _action", ACTIONS)
+def test_plan_mode_refuses_actions_however_they_were_spoken(text, _action):
+    windows = Windows()
+    windows.open["active"] = 9
+    subject = commands(windows=windows, plan_mode=lambda _task: True)
+    subject._save = lambda *_: None
+    for approve in (None, lambda _request: pytest.fail("asked for approval")):
+        assert subject.run(1, text, approve=approve).startswith("Plan mode is on")
+    assert windows.done == []
+    assert subject.run(1, "What time is it?") == "It’s 3:05 PM."
+
+
+def test_plan_mode_turned_on_during_the_wait_still_refuses():
+    windows, on = Windows(), []
+    subject = commands(windows=windows, plan_mode=lambda _task: bool(on))
+    subject._save = lambda *_: None
+    assert subject.run(1, "Open Sketchpad", approve=lambda _request: on.append(1) or True).startswith("Plan mode is on")
+    assert windows.done == []
+
+
+@pytest.mark.parametrize("source, opened", [("ptt", True), ("wake", False), ("barge_in", False)])
+def test_only_the_button_opens_an_app_when_nothing_can_ask(tmp_path, source, opened):
+    with fixture_server() as server:
+        config = Config.load(fixture_config(tmp_path, f"http://127.0.0.1:{server.server_port}"))
+        state = State(tmp_path / "state.sqlite3", config.project)
+        turns = Turns(config, state, make_runtime(config, config.backend))
+        speech, windows = FixtureSpeech(), Windows()
+        voice = Voice(turns, FixtureMic(), speech, speech, FixtureSpeaker(),
+                      commands=VoiceCommands(turns, windows=windows))
+        try:
+            turn = voice.submit_audio(state.create("admin", "Open an app"), ["Open Sketchpad"], source=source)
+            assert turn.finished.wait(5)
+        finally:
+            voice.close()
+        assert (windows.done == [("open", "Sketchpad!App")]) is opened and bool(windows.done) is opened
+        assert ("wasn’t approved" in turn.text) is not opened and server.requests == []
 
 
 def test_stop_phrases():

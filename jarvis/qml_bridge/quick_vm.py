@@ -15,6 +15,7 @@ from .. import quick_context
 from ..app_context import ShellContext
 from ..config import JarvisError
 from ..screen_uia import clean_lines
+from ..voice import APPROVE_IN_WINDOW, AWAITING_APPROVAL
 from .chat_vm import parse_structured_blocks, title_for
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -377,7 +378,8 @@ class QuickVM(QObject):
         elif event.state == "Interrupted":
             self._finish(notice="Stopped.")
         elif event.state != "Ready":
-            self._status = {"Listening": "Listening…", "Speaking": "Speaking…"}.get(event.state, "Thinking…")
+            self._status = (APPROVE_IN_WINDOW if event.phase == AWAITING_APPROVAL else
+                            {"Listening": "Listening…", "Speaking": "Speaking…"}.get(event.state, "Thinking…"))
             self.replyChanged.emit()
 
     @Slot(object)
