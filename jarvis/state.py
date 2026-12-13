@@ -9,6 +9,7 @@ from .knowledge_vec import load_sqlite_vec
 from .memory import SUGGESTIONS_SCHEMA, ensure_suggestion_columns, validate_staged
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
+    mark_earlier_turns,
     migrate_sqlite,
 )
 
@@ -46,23 +47,13 @@ CREATE TABLE IF NOT EXISTS tool_targets (
 );
 """
 
-# Turns whose saved text came from web, email or list content. A reply is marked when its parent is, because the
-# earlier text was in its prompt.
+# Turns whose saved text came from outside content, named in taint.LABELS. A reply is marked when its parent is,
+# because the earlier text was in its prompt.
 _TAINTED_TURNS_SCHEMA = """
 CREATE TABLE tainted_turns (
     turn_id INTEGER PRIMARY KEY REFERENCES turns(id),
     sources TEXT NOT NULL
 )
-"""
-# Chats from before the table existed: mark each mail or list read, and every later turn in the same chat.
-_TAINTED_TURNS_BACKFILL = """
-INSERT INTO tainted_turns
-SELECT later.id, 'email' FROM turns AS later WHERE EXISTS (
-    SELECT 1 FROM turns AS source JOIN tool_turns ON tool_turns.turn_id=source.id
-    WHERE source.task_id=later.task_id AND source.id<=later.id AND (
-        source.final_text LIKE '[Jarvis ran email_search:%' OR source.final_text LIKE '[Jarvis ran email_read:%'
-        OR source.final_text LIKE '[Jarvis ran email_exclusions:%'
-        OR source.final_text LIKE '[Jarvis ran draft_read: read %.csv:%'))
 """
 
 # Chats in plan mode, which can only read until the user approves a plan.
@@ -152,7 +143,7 @@ class State:
         with self.transaction("BEGIN IMMEDIATE") as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tainted_turns'").fetchone() is None:
                 db.execute(_TAINTED_TURNS_SCHEMA)
-                db.execute(_TAINTED_TURNS_BACKFILL)
+                mark_earlier_turns(db)
             db.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (project,))
             db.execute(
                 "INSERT OR IGNORE INTO project_metadata(project, schema_version, metadata) VALUES (?, ?, '{}')",
@@ -660,9 +651,17 @@ class State:
         return set(row["sources"].split(",")) if row is not None else set()
 
     def turn_taint(self, turn_id: int) -> set[str]:
-        """Untrusted sources (web, email, list) that a saved turn's text may derive from."""
+        """Untrusted sources, such as web or email, that a saved turn's text may derive from."""
         with self.transaction("BEGIN") as db:
             return self._turn_taint(db, turn_id)
+
+    def chat_taint(self, task_id: int, parent_turn_id=_UNSET) -> set[str]:
+        """Untrusted sources behind the turn that a new request continues: the given one, or the newest active one."""
+        with self.transaction("BEGIN") as db:
+            if parent_turn_id is _UNSET:
+                active_ids, _, _ = self._active_branch_chain(db, task_id)
+                parent_turn_id = active_ids[-1] if active_ids else None
+            return self._turn_taint(db, parent_turn_id) if parent_turn_id is not None else set()
 
     def last_turn_id(self, task_id: int) -> int:
         with self.transaction("BEGIN") as db:
@@ -750,7 +749,7 @@ class State:
                 })
             return result
 
-    def save_reference_turn(self, task_id, user_text, final_text, links, *, parent_turn_id=_UNSET):
+    def save_reference_turn(self, task_id, user_text, final_text, links, *, parent_turn_id=_UNSET, taint=()):
         """Keep desktop receipts available without feeding web or document evidence into later turns."""
         with self.transaction("BEGIN IMMEDIATE") as db:
             if self._task(db, task_id)["status"] not in {"active", "waiting"}:
@@ -760,7 +759,7 @@ class State:
                 (task_id, self._sprint(db)["generation"], user_text, final_text),
             ).lastrowid
             db.execute("INSERT INTO desktop_references VALUES(?,?)", (turn_id, json.dumps(links)))
-            self._record_branch_turn(db, task_id, int(turn_id), parent_turn_id=parent_turn_id)
+            self._record_branch_turn(db, task_id, int(turn_id), parent_turn_id=parent_turn_id, taint=taint)
             return int(turn_id)
 
     def snapshot(self, task_id, history_limit, *, parent_turn_id=_UNSET):

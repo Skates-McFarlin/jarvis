@@ -47,7 +47,8 @@ def register(commands):
     draft.add_argument("--intent-id", help="Optional write idempotency ID when using --save-draft")
 
 
-def run(args, config, state, backend, output):
+def run(args, config, state, backend, output, *, confirm=None):
+    """confirm asks the user to approve a draft written from outside content."""
     if args.command == "knowledge":
         knowledge = Knowledge(state)
         if args.action == "sync":
@@ -80,7 +81,9 @@ def run(args, config, state, backend, output):
                 "body": result["body"],
                 "format": "text",
             })
-            receipt = ToolFlow(config, state).direct(args.id, "email_draft_create", payload, args.intent_id)
+            receipt = ToolFlow(config, state).direct(
+                args.id, "email_draft_create", payload, args.intent_id, confirm=confirm,
+                taint=() if args.query is None else ("document",))
             result["fastmail_draft"] = receipt.as_dict()
         if args.copy:
             print(f"Subject: {result['subject']}\n\n{result['body']}")

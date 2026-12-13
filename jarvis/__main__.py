@@ -180,7 +180,7 @@ def show_source_answer(chunk):
 
 
 def confirm_untrusted(request):
-    """Ask in the terminal before a turn that read web or email content writes anything."""
+    """Ask in the terminal before a turn that read outside content writes anything."""
     # Keep standard output for the receipt, and drop terminal controls that the content may contain.
     text = f"\n{request.summary}\n\n{request.details}\n\nType approve to continue: "
     print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text), end="", file=sys.stderr, flush=True)
@@ -311,7 +311,7 @@ def main(argv=None):
             if args.command in exec_cli.COMMANDS:
                 return exec_cli.run(args, config, state, backend, output)
             if args.command in project_cli.COMMANDS:
-                project_cli.run(args, config, state, backend, output)
+                project_cli.run(args, config, state, backend, output, confirm=confirm_untrusted)
                 return 0
             if args.command == "task":
                 task_command(args, config, state)

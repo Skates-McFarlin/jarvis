@@ -20,7 +20,7 @@ from .errors import PersistenceError
 from .memory import SCHEMA as MEMORY_SCHEMA
 
 
-CURRENT_SQLITE_SCHEMA_VERSION = 4
+CURRENT_SQLITE_SCHEMA_VERSION = 5
 
 
 PHASE1_CORE_SCHEMA = """
@@ -256,11 +256,46 @@ def _apply_v4_editable_approvals(db: sqlite3.Connection) -> None:
     _exec_sql_script(db, V4_EDITABLE_APPROVALS_SCHEMA)
 
 
+# Saved turns that show outside content, with the name of their source. Files, mail and lists are known by the note
+# that leads their text, and web and knowledge answers by their links.
+_EARLIER_SOURCES = """
+INSERT OR IGNORE INTO tainted_turns
+SELECT later.id, group_concat(DISTINCT source.label) FROM turns AS later JOIN (
+    SELECT turns.id, turns.task_id, CASE
+        WHEN tool_turns.turn_id IS NULL THEN CASE
+            WHEN links LIKE '%"local": true%' THEN 'document'
+            WHEN links LIKE '%"local": false, "diff"%' THEN 'file'
+            WHEN links LIKE '%"local": false%' THEN 'web' END
+        WHEN final_text LIKE '[Jarvis ran email_search:%' OR final_text LIKE '[Jarvis ran email_read:%'
+            OR final_text LIKE '[Jarvis ran email_exclusions:%' THEN 'email'
+        WHEN final_text LIKE '[Jarvis ran draft_read: read %.csv:%' THEN 'list'
+        WHEN final_text LIKE '[Jarvis ran draft_read:%' OR final_text LIKE '[Jarvis ran file_read:%' THEN 'file'
+    END AS label
+    FROM turns LEFT JOIN tool_turns ON tool_turns.turn_id=turns.id
+    LEFT JOIN desktop_references ON desktop_references.turn_id=turns.id
+) AS source ON source.task_id=later.task_id AND source.id<=later.id
+WHERE source.label IS NOT NULL GROUP BY later.id
+"""
+
+
+def mark_earlier_turns(db: sqlite3.Connection) -> None:
+    """Mark turns saved before their source was recorded, and every later turn in the same chat."""
+    db.execute(_EARLIER_SOURCES)
+
+
+def _apply_v5_mark_outside_content(db: sqlite3.Connection) -> None:
+    # A database without the table is marked when State creates it.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tainted_turns'").fetchone() is not None:
+        mark_earlier_turns(db)
+    db.execute("UPDATE project_metadata SET schema_version = 5")
+
+
 DEFAULT_SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(1, "v1_phase1_baseline", _apply_v1_phase1_baseline),
     MigrationStep(2, "v2_hardening_metadata_permissions_recovery", _apply_v2_hardening),
     MigrationStep(3, "v3_durable_runs_events_steps", _apply_v3_durable_runs),
     MigrationStep(4, "v4_editable_approvals", _apply_v4_editable_approvals),
+    MigrationStep(5, "v5_mark_outside_content", _apply_v5_mark_outside_content),
 )
 
 

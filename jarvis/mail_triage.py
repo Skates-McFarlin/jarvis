@@ -89,11 +89,13 @@ class MailTriage:
             sorted_mail.append((email, self.run.get(key)))
         drafts = [(email, draft) for email, result in sorted_mail if (draft := self.draft(email, result)) is not None]
         report = self.report(sorted_mail, len(drafts), len(earlier), more)
-        self.run.memo("report", lambda: self.state.save_reference_turn(self.task, "Sort my unread mail", report, []))
+        self.run.memo("report", lambda: self.state.save_reference_turn(
+            self.task, "Sort my unread mail", report, [], taint=("email",)))
         if not drafts:
             return report
         message = self.save_drafts(attempt, drafts)
-        self.run.memo("saved", lambda: self.state.save_reference_turn(self.task, "Save the reply drafts", message, []))
+        self.run.memo("saved", lambda: self.state.save_reference_turn(
+            self.task, "Save the reply drafts", message, [], taint=("email",)))
         return f"{report}\n\n{message}"
 
     def phase(self, text):

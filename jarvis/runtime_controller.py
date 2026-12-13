@@ -928,7 +928,7 @@ class RuntimeController:
                     state.save_reference_turn(
                         agent.task, with_steering(goal, agent.run.steered), outcome.display(diff=False),
                         [{"label": "Applied changes", "target": "", "location": "", "local": False,
-                          "diff": outcome.diff}] if outcome.diff else [])
+                          "diff": outcome.diff}] if outcome.diff else [], taint=("file",))
                     finish_checked(outcome)
                     emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                           tool_call_id=tool_call_id)

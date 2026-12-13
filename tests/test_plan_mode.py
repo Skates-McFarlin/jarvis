@@ -255,6 +255,7 @@ def test_later_steps_follow_a_file_that_got_another_name(planning):
     saved = [name for name in drafts(planning) if name.startswith("new") and name.endswith("-emails.csv")]
     assert len(saved) == 1 and saved != ["new-emails.csv"]
     assert [row["email"] for row in read_table(planning.root, saved[0]).rows] == [CLINICS[1]]
+    assert planning.state.chat_taint(planning.task) == {"list"}  # The steps read lists, so later writes ask.
 
 
 def test_a_stopped_plan_continues_without_repeating_steps(planning):

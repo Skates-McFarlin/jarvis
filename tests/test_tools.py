@@ -314,6 +314,10 @@ class ToolCLITests(unittest.TestCase):
         self.assertNotIn("format", continuation)
         self.assertIn("SOURCE-PRIVATE", continuation["messages"][-1]["content"])
         self.assertNotIn("SOURCE-PRIVATE", continuation["messages"][0]["content"])
+        # The file this chat read marks the next turn, and this run has nobody to approve the draft.
+        self.ask("Create a draft named draft.md", channel="envelope", error="confirmation_denied")
+        self.assert_no_effects()
+        self.task = str(json.loads(self.run_cli("task", "start", "TASK-PRIVATE"))["id"])
         result = self.ask("Create a draft named draft.md", channel="envelope")
         self.assertEqual(json.loads(result)["status"], "created")
         self.assertIn("response_format", self.server.requests[-1][1])

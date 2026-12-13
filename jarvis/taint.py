@@ -1,8 +1,9 @@
-"""Per-turn taint tracking for web and email content.
+"""Taint tracking for content from outside the chat.
 
-Reading web pages, email or a saved list marks the turn. A marked turn cannot write, save drafts or change the
-clipboard until the user approves that action. ToolFlow.confirm_write enforces this in code, whatever the model says,
-and refuses when the caller has no way to ask the user.
+Reading web pages, email, files, the clipboard, an MCP source or knowledge documents marks the turn, and every later
+turn that continues it. A marked turn cannot write, save drafts or change the clipboard until the user approves that
+action. ToolFlow.confirm_write enforces this in code, whatever the model says, and refuses when the caller has no way
+to ask the user.
 """
 
 from collections.abc import Callable
@@ -10,7 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # Lists in the drafts folder are built from web pages or mail, and a renamed copy looks the same, so all count.
-LABELS = {"web": "web pages", "email": "email", "list": "a saved list",
+LABELS = {"web": "web pages", "email": "email", "list": "a saved list", "file": "a file",
+          "clipboard": "the clipboard", "mcp": "an MCP source", "document": "your knowledge documents",
           "attachment": "text captured from another app", "script": "a script Jarvis wrote"}
 # Gate note on approval requests that carry untrusted content, so the card opens with its preview visible.
 UNTRUSTED_NOTE = "untrusted_content"

@@ -230,10 +230,12 @@ class ToolFlow:
         """Follow the chat's plan mode, which allows only the tools that change nothing."""
         self.only = READ_ONLY_TOOLS if self.state.plan_mode(task_id) else None
 
-    def attempt(self, task_id, channel, confirm=None):
+    def attempt(self, task_id, channel, confirm=None, *, parent_turn_id=_UNSET):
+        """Start one request. It is marked with whatever the turn it continues had read."""
         self.restrict(task_id)
         task, _, _, generation = self.state.snapshot(task_id, 0)
         return Attempt(task, generation, channel, uuid4().hex, confirm or self.confirm,
+                       Taint(self.state.chat_taint(task_id, parent_turn_id)),
                        run=self.run if self.run is not None else LocalSteps())
 
     def guided(self, attempt, names, target=None):
@@ -251,9 +253,9 @@ class ToolFlow:
             "\n\n".join(filter(None, (self.guidance, rules_text(rules))))))
 
     def confirm_write(self, attempt, tool, summary, details, cancel=None, *, content=None, artifact=None):
-        """Require the user's approval before a write in a turn that read web or email content.
+        """Require the user's approval before a write that outside content may have shaped.
 
-        Every write path calls this. It does nothing when the turn read none, or when the user already approved
+        Every write path calls this. It does nothing when the chat read none, or when the user already approved
         this action and nothing untrusted was read since. content is the full text when details are shortened.
         artifact is the same content in the form the user can edit. Returns the user's changes to it, or None.
         """
@@ -349,8 +351,10 @@ class ToolFlow:
             self.log(attempt, "outcome", (name,), result.status)
         return result
 
-    def direct(self, task_id, name, raw, intent_id, *, confirm=None, cancel=None):
+    def direct(self, task_id, name, raw, intent_id, *, confirm=None, cancel=None, taint=()):
+        """Run one tool with the caller's arguments. taint names the untrusted sources they derive from."""
         attempt = self.attempt(task_id, "explicit", confirm)
+        attempt.taint.mark(*taint)
         self.log(attempt, "route", (name,), "explicit")
         self.log(attempt, "proposal", (name,), "received")
         try:
@@ -364,7 +368,7 @@ class ToolFlow:
     def ask(self, task_id, text, mode, channel, on_text, *, cancel=None, route=None, on_budget=None,
             parent_turn_id=_UNSET):
         check_turn(cancel)
-        attempt = self.attempt(task_id, channel)
+        attempt = self.attempt(task_id, channel, parent_turn_id=parent_turn_id)
         route = route if route is not None else lexical_route(text, self.allowed(attempt.task["role"]))
         if route.decision == "text":
             return None
@@ -378,7 +382,7 @@ class ToolFlow:
         """Continue a turn that stopped after the model proposed a tool call. The call is not proposed again."""
         check_turn(cancel)
         call = self.run.get("call")
-        attempt = self.attempt(task_id, call["channel"])
+        attempt = self.attempt(task_id, call["channel"], parent_turn_id=parent_turn_id)
         attempt.taint.mark(*call["taint"])
         names = (call["name"],)
         attempt = self.guided(attempt, names, call["target"])
@@ -431,8 +435,8 @@ class ToolFlow:
             self.state.save_turn(attempt.task, attempt.generation, text,
                                  ADDRESS.sub("[address]", shown if kept is None else kept),
                                  note=note, shown=shown, parent_turn_id=parent_turn_id,
-                                 # A receipt without source text is built by Jarvis and quotes nothing it read.
-                                 taint=attempt.taint.sources if receipt.source is not None else ())
+                                 # A script is a reason to ask about its own result, not something Jarvis read.
+                                 taint=attempt.taint.sources - {"script"})
         except JarvisError:
             # The action already ran. Report it rather than fail the turn, as Core would.
             self.log(attempt, "history", (receipt.tool,), "task_changed")
@@ -756,16 +760,17 @@ class ToolFlow:
             with self.state.transaction("BEGIN") as db:
                 self.guard(db, attempt, writes=False)
             if name == "file_read":
+                attempt.taint.mark("file")
                 relative, text = read_file(self.source_root, args.path)
                 return Receipt("read", name, relative, text)
             if name == "draft_read":
-                receipt = self.read_draft(args.path)
-                if args.path.lower().endswith(".csv"):
-                    attempt.taint.mark("list")
-                return receipt
+                attempt.taint.mark("list" if args.path.lower().endswith(".csv") else "file")
+                return self.read_draft(args.path)
             if name == "clipboard_read":
+                attempt.taint.mark("clipboard")
                 return Receipt("read", name, source=clipboard_read(self.timeout, self.clipboard_fixture))
             if name == "mcp_read":
+                attempt.taint.mark("mcp")
                 return Receipt("read", name, args.source, self.mcp.read(args.source))
             if name in {"email_search", "email_read"}:
                 attempt.taint.mark("email")

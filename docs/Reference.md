@@ -125,12 +125,13 @@ The email tools turn on when a Fastmail token is set. See [Credentials](#credent
 
 Tool source text appears in the explicit result or in a separate, tool-disabled model answer request. It stays out of system instructions and saved turn history. A completed tool turn is saved with a short note built from the receipt, such as the tool name, status, target and counts, followed by the answer with email addresses masked, so later turns know the action ran. The transcript still shows the reply as you saw it. Chat requests and the tool proposal step also get a short session-state block of at most 600 bytes, built by Jarvis: the objective's five newest completed actions (tool, status, short target with addresses masked, time) and the ten newest files in the drafts folder (name, size, modified time, data rows for .csv). The proposal step uses it to decline a request for an action that already ran, unless you ask to run it again. Use `tool-events ID` to inspect route, proposal and outcome codes. The events omit user text, tool arguments, clipboard contents, resource paths and model call IDs.
 
-### Approval after reading web or email content
+### Approval after reading outside content
 
-Once a turn reads web pages, email or a CSV list from the drafts folder, Jarvis cannot write a file, save a draft or change the clipboard until you approve that action. The check is in code, so nothing in the content or the model's reply can skip it. In the window, an approval card shows what would be saved. In a terminal, type `approve`. Any other answer, or input that is not available, saves nothing.
+Once a chat reads web pages, email, files, the clipboard, an MCP source or your knowledge documents, Jarvis cannot write a file, save a draft or change the clipboard until you approve that action. The check is in code, so nothing in the content or the model's reply can skip it. In the window, an approval card shows what would be saved. In a terminal, type `approve`. Any other answer, or input that is not available, saves nothing.
 
-- The mark follows email, list text and text captured by the quick overlay through the chat. If Jarvis read an email earlier in a chat, saving a later reply from that chat to Fastmail asks first. Web answers never enter later prompts, so they do not mark a chat.
-- All CSV lists count, including ones you made, because Jarvis cannot tell where a file's contents came from.
+- The mark stays for the rest of the chat, including text captured by the quick overlay. If Jarvis read an email or answered from a web page earlier in a chat, every later save from that chat asks first. A new chat starts without the mark, and so does editing a message from before the read.
+- All files and CSV lists count, including ones you made, because Jarvis cannot tell where their contents came from.
+- Tools started with `ask --tool` follow the mark of their chat too. `outreach draft --save-draft` asks when `--query` used your knowledge documents.
 - Each list step that saves something asks once. `list_email_drafts` asks once for the whole batch.
 - A batch script always asks, whatever it read, because the model wrote it. It asks once for each CSV, once for all text drafts and once for all emails, and saves nothing until you have approved them all.
 - Voice requests cannot show a card, so these actions are refused with a message to type the request instead.
@@ -444,7 +445,7 @@ The overlay can send three things with your question. It picks the first one it 
 
 Selected text and the clipboard are limited to 8,000 characters each. Jarvis only reads the other app. It sends it no keys and does not change the clipboard. Some apps do not report a selection to Windows, so copy the text first in those. No picture is taken, so an app that draws its own content may offer nothing.
 
-Questions with captured text are answered by the local model and never searched on the web. Leave every item out to let a question use web search. The overlay runs no tools. Each time it opens it starts a new chat, saved with your questions and the answers but not the captured text. The arrow button opens that chat in the main window, where actions that use it [ask for approval](#approval-after-reading-web-or-email-content).
+Questions with captured text are answered by the local model and never searched on the web. Leave every item out to let a question use web search. The overlay runs no tools. Each time it opens it starts a new chat, saved with your questions and the answers but not the captured text. The arrow button opens that chat in the main window, where actions that use it [ask for approval](#approval-after-reading-outside-content).
 
 To change the shortcut, edit the configuration file and restart Jarvis. Use Ctrl, Alt, Shift or Win with a letter, digit, F key or Space, or `"off"`. Jarvis shows a message at startup if another app already uses the shortcut.
 

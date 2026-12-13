@@ -74,7 +74,7 @@ class PlanRun:
         self.run = run if run is not None else LocalSteps()
         self.cancel, self.online, self.parent = cancel, online, parent or {}
         self.status = on_status or (lambda _: None)
-        self.attempt = flow.guided(flow.attempt(task_id, "plan"), ("draft_read",))
+        self.attempt = flow.guided(flow.attempt(task_id, "plan", **self.parent), ("draft_read",))
         self.attempt.taint.mark(*self.run.get("plan_taint", []))
         role = self.attempt.task["role"]
         self.reads = [name for name in TOOLS if name in flow.permitted(role) & READ_ONLY_TOOLS
@@ -299,7 +299,7 @@ class PlanRun:
         return messages
 
     def call(self, tool, arguments, scope, intent):
-        attempt = replace(self.flow.attempt(self.task_id, "plan"), run=ScopedSteps(self.run, scope),
+        attempt = replace(self.flow.attempt(self.task_id, "plan", **self.parent), run=ScopedSteps(self.run, scope),
                           guidance=self.attempt.guidance)
         # The approved step is the only thing this call may do.
         self.flow.only = frozenset({tool})
@@ -314,6 +314,7 @@ class PlanRun:
             self.flow.log(attempt, "outcome", (tool,), exc.code)
             raise
         self.flow.log(attempt, "outcome", (tool,), receipt.status, receipt.target)
+        self.run.put("step_taint", sorted(attempt.taint.sources - {"script"} | set(self.run.get("step_taint", []))))
         return receipt
 
     def renamed(self, arguments):
@@ -331,7 +332,7 @@ class PlanRun:
             self.flow.state.save_turn(
                 task, generation, "\n\n".join([self.text, *self.run.steered]), text, shown=text,
                 note="[Jarvis ran an approved plan: " + ", ".join(step["tool"] for step in steps) + ".]",
-                taint=self.attempt.taint.sources, **self.parent)
+                taint=self.attempt.taint.sources | set(self.run.get("step_taint", [])), **self.parent)
         except JarvisError:
             # The steps already ran. Report them rather than fail the turn.
             self.flow.log(self.attempt, "history", (), "task_changed")

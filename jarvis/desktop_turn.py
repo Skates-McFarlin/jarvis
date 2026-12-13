@@ -192,7 +192,9 @@ class DesktopTurn:
                 if saved is not None:
                     turns.state.save_reference_turn(self.task_id, self.full_prompt, saved,
                                                     serialize_links(self.links),
-                                                    parent_turn_id=self.parent_turn_id)
+                                                    parent_turn_id=self.parent_turn_id,
+                                                    taint={"document" if isinstance(link.target, Path) else "web"
+                                                           for link in self.links})
             if isinstance(self.result, Receipt):
                 receipt_text = self.result.display_text()
                 self._chunk(receipt_text)
