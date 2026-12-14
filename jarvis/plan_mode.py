@@ -22,7 +22,7 @@ from .lists import emails_file
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .request_dump import request_scope
 from .run_store import LocalSteps, ScopedSteps
-from .runtime import pause_turn_limit
+from .runtime import batch_limit, pause_turn_limit
 from .session_state import session_state
 from .taint import Approval, ConfirmRequest, preview
 from .tool_flow import Receipt, provided_intent
@@ -242,6 +242,7 @@ class PlanRun:
 
     # -- Carrying it out ---------------------------------------------------
 
+    @batch_limit()  # One limit for every email the plan writes, over all its steps and rounds.
     def carry_out(self, steps):
         plan_id = self.run.memo("plan_id", lambda: self.attempt.id)
         done, lists = [], []
@@ -279,9 +280,8 @@ class PlanRun:
         while not messages or repeats and not verdict.passed and (before is None or verdict.open < before):
             before = verdict.open if verdict is not None else None
             # A round that stopped part-way keeps its number, so it continues where it was.
-            with pause_turn_limit():
-                receipt = self.call(tool, self.renamed(step["arguments"]), f"{key}.{len(messages)}",
-                                    f"{plan_id}:{number}")
+            receipt = self.call(tool, self.renamed(step["arguments"]), f"{key}.{len(messages)}",
+                                f"{plan_id}:{number}")
             wanted = step["arguments"].get("save_as")
             if wanted and receipt.target and receipt.target != wanted:
                 self.run.put("renamed", {**self.run.get("renamed", {}), wanted.casefold(): receipt.target,

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from jarvis.config import Endpoint, JarvisError, Mode
-from jarvis.runtime import Llama, Ollama, turn_time_limit
+from jarvis.runtime import Llama, Ollama, pause_turn_limit, turn_time_limit
 from tests.fixture_server import fixture_server
 
 
@@ -84,6 +84,22 @@ class TurnTimeLimitTest(unittest.TestCase):
             with turn_time_limit(0.3), turn_time_limit(60):
                 with self.assertRaisesRegex(JarvisError, r"turn exceeded its 0.3s deadline"):
                     runtime.generate(MESSAGES, "fast", FAST)
+
+    def test_a_pause_suspends_the_limit_and_then_gives_back_only_the_paused_time(self):
+        def slow(messages):
+            time.sleep(0.6)
+            return "late answer"
+
+        with fixture_server(slow) as server:
+            runtime = Llama(Endpoint(f"http://127.0.0.1:{server.server_port}", "fixture"), 30, 4096)
+            with turn_time_limit(0.3):
+                started = time.perf_counter()
+                with pause_turn_limit(), pause_turn_limit():
+                    self.assertEqual(runtime.generate(MESSAGES, "fast", FAST).text, "late answer")
+                # One pause inside another is not given back twice.
+                with self.assertRaisesRegex(JarvisError, r"turn exceeded its 0.3s deadline"):
+                    runtime.generate(MESSAGES, "fast", FAST)
+                self.assertLess(time.perf_counter() - started, 1.2)
 
 
 if __name__ == "__main__":

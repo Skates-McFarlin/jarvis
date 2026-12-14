@@ -17,7 +17,7 @@ from .config import JarvisError
 from .ledger import ContactBlocked, Ledger, OutreachDraft, domain_key, email_key
 from .lists import (compare, email_column, emails_file, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
-from .runtime import pause_turn_limit
+from .runtime import batch_limit, batch_limit_reached
 from .steering import needs_new_turn
 from .stop_hooks import OUTREACH_TOOLS, WRITTEN, draft_intent, list_key, row_draft
 from .taint import preview
@@ -40,6 +40,13 @@ def stem(name):
 
 def plural(count, word, many=None):
     return f"{count} {word if count == 1 else many or word + 's'}"
+
+
+def limit_stop():
+    """The error for a batch that has used up its time or tokens, or None."""
+    reached = batch_limit_reached()
+    return reached and ToolError("batch_limit", f"Stopped at the {reached} for writing emails in one request. Resume "
+                                 "the run or ask again to write the rest.")
 
 
 def left_out_note(reasons):
@@ -190,6 +197,7 @@ class ListSteps:
         return self.receipt("list_compare", saved, message)
 
     # Step 3: write emails
+    @batch_limit()
     def write_emails(self, attempt, args, cancel):
         from .outreach import Outreach
         table = read_table(self.root, args.file)
@@ -257,16 +265,17 @@ class ListSteps:
             except ToolError as exc:
                 stop = exc
                 break
+            stop = limit_stop()
+            if stop is not None:
+                break
             if run.take_steering(lambda text: not needs_new_turn(text, allowed)):
                 steered_from = steered_from or number
             self.flow.progress(attempt, "list_write_emails", f"Writing email {number} of {len(batch)}")
             organization = (row.get(names, "") if names else "") or site_domain(address)
             self.add_contact(ledger, table.name, address, organization, row)
             try:
-                # Each email has the turn's time limit to itself, so a long batch is not cut off part-way.
-                with pause_turn_limit():
-                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, own=own, directions=[
-                        *([attempt.guidance] if attempt.guidance else []), *run.steered[-3:]])
+                draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, own=own, directions=[
+                    *([attempt.guidance] if attempt.guidance else []), *run.steered[-3:]])
             except KeyboardInterrupt:
                 stop = ToolError("canceled", "Canceled while writing emails.")
                 break
@@ -281,7 +290,7 @@ class ListSteps:
                 if any(part in text for part in RETRY_MESSAGES):
                     failed += 1
                     continue
-                stop = ToolError("outreach_setup", text)
+                stop = limit_stop() or ToolError("outreach_setup", text)
                 break
             new_rows.append(run.put(key, {"email": address, "organization": organization,
                                           "subject": draft["subject"], "body": draft["body"], "status": WRITTEN}))
@@ -290,6 +299,10 @@ class ListSteps:
         if new_rows:
             saved, _ = self.save(attempt, "list_write_emails", output, EMAIL_COLUMNS, done + new_rows, cancel,
                                  overwrite=True)
+        if stop is not None and stop.code == "batch_limit":
+            # Earlier rounds of a plan wrote to the same file, so count all of it.
+            total = sum(row.get("status") == WRITTEN for row in done + new_rows)
+            raise ToolError(stop.code, f"{stop} {output} has {plural(total, 'email')} so far." if total else str(stop))
         if stop is not None:
             raise ToolError(stop.code, f"{stop} {plural(written, 'email')} written before stopping"
                             + (f", saved to {saved}." if saved else "."))

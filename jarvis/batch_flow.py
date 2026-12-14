@@ -140,7 +140,7 @@ class BatchSteps:
     def run(self, attempt, args, cancel):
         from .tool_flow import Receipt
         check_script(args.script)
-        with pause_turn_limit():
+        with pause_turn_limit():  # A script makes no model requests and has its own limit, MAX_SECONDS.
             result = attempt.run.memo("script", lambda: self.execute(attempt, args.script, cancel))
         attempt.taint.mark(*result["taint"])
         done, table, left_out = (self.save(attempt, args, result["staged"], cancel) if result["staged"]

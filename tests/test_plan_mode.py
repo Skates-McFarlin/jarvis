@@ -2,6 +2,8 @@
 
 import json
 import os
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,7 +13,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtQuick import QQuickItem
 
-from jarvis import artifacts
+from jarvis import artifacts, runtime
+from jarvis.config import Endpoint
 from jarvis.lists import read_table, write_table
 from jarvis.memory import Memory
 from jarvis.plan_mode import PlanRun
@@ -22,6 +25,7 @@ from jarvis.tool_flow import Receipt, ToolFlow
 from jarvis.tool_schema import READ_ONLY_TOOLS, TOOLS, ToolError
 from jarvis.turns import Turns
 from jarvis.web_search import FixtureWeb, WebSearch
+from tests.fixture_server import fixture_server
 from tests.test_artifacts import flow  # noqa: F401 (fixture)
 from tests.test_durable_runs import CLINICS, DurableRunCase
 from tests.test_lists import WEB
@@ -234,6 +238,61 @@ def test_an_outreach_plan_covers_the_whole_list(planning):
     sent = [call for call in planning.mailbox.calls if call["body"]["params"].get("name") == "draft_email"]
     assert len(sent) == 12
     planning.state.complete(planning.task)
+
+
+def served(planning, steps, delay, *, run, turn=180):
+    """Run a plan against a model server that takes *delay* seconds for each email. Returns how many it wrote."""
+    def respond(messages):
+        if "Jarvis's planner" in messages[0]["content"]:
+            return steps
+        time.sleep(delay)
+        return EMAIL
+
+    with fixture_server(respond) as server:
+        model = runtime.Llama(Endpoint(f"http://127.0.0.1:{server.server_port}", "fixture"), 30, 4096)
+        config = replace(planning.config, timeout_seconds=turn)
+        try:
+            return Turns(config, planning.state, model).ask(
+                planning.task, "Do the work", "fast", run=run, confirm=lambda _request: True), None
+        except ToolError as exc:
+            return None, exc
+
+
+def written(planning):
+    return [row["email"] for row in read_table(planning.root, "clinics-emails.csv").rows]
+
+
+def test_emails_do_not_depend_on_what_is_left_of_the_turn(planning):
+    use_outreach(planning, *CLINICS[:2])
+    # Each email takes longer than the whole turn may.
+    receipt, error = served(planning, plan(step("list_write_emails", file="clinics.csv")), 1.2, run=LocalSteps(),
+                            turn=1)
+    assert error is None and "2 with a validated draft" in receipt.display_text()
+
+
+@pytest.mark.parametrize("limit, words", [({"BATCH_SECONDS": 2}, "time limit"), ({"BATCH_TOKENS": 250}, "token limit")])
+def test_a_plan_stops_at_the_batch_limit_and_can_be_resumed(planning, limit, words):
+    rows = [f"info@clinic{number}.example" for number in range(12)]
+    use_outreach(planning, *rows)
+    run, steps = LocalSteps(), plan(step("list_write_emails", file="clinics.csv"))
+    with patch.multiple(runtime, create=True, **limit):
+        receipt, error = served(planning, steps, 0.4, run=run)
+    assert receipt is None and error.code == "batch_limit" and words in str(error)
+    done = written(planning)
+    assert 0 < len(done) < 12 and done == rows[:len(done)]  # What was written is saved.
+    assert f"has {len(done)} email" in str(error)
+    receipt, error = served(planning, steps, 0, run=run)
+    assert error is None and written(planning) == rows
+
+
+def test_the_batch_limit_covers_every_round_of_a_plan(planning):
+    rows = [f"info@clinic{number}.example" for number in range(12)]
+    use_outreach(planning, *rows)
+    # A round writes ten emails. The tokens run out in the second one.
+    with patch.multiple(runtime, create=True, BATCH_TOKENS=90 * 11):
+        _, error = served(planning, plan(step("list_write_emails", file="clinics.csv")), 0, run=LocalSteps())
+    assert error is not None and error.code == "batch_limit" and written(planning) == rows[:11]
+    assert "has 11 emails" in str(error)
 
 
 def test_an_outreach_plan_with_an_unmatched_row_is_not_complete(planning):

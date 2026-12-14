@@ -159,6 +159,10 @@ def read_json_response(response):
 # Monotonic time by which every model request of the current turn must finish, with the limit in seconds.
 _TURN_DEADLINE: contextvars.ContextVar[tuple[float, float] | None] = contextvars.ContextVar(
     "jarvis_turn_deadline", default=None)
+# What one request that writes many emails may use in total, however many rows its list has.
+BATCH_SECONDS = 30 * 60
+BATCH_TOKENS = 500_000  # Prompts and replies.
+_BATCH: contextvars.ContextVar["BatchUse | None"] = contextvars.ContextVar("jarvis_batch", default=None)
 
 
 @contextmanager
@@ -178,14 +182,67 @@ def turn_time_limit(seconds):
 
 @contextmanager
 def pause_turn_limit():
-    """Leave out time spent waiting for the user from the current turn's limit."""
+    """Suspend the current limit while waiting for the user, and then continue with the time that was left.
+
+    Model work belongs in here only under a limit of its own, as in batch_limit.
+    """
+    turn = _TURN_DEADLINE.get()
+    if turn is None:
+        yield  # There is no limit, or an outer pause already suspended it.
+        return
     started = time.perf_counter()
+    _TURN_DEADLINE.set(None)
     try:
         yield
     finally:
-        turn = _TURN_DEADLINE.get()
-        if turn is not None:
-            _TURN_DEADLINE.set((turn[0] + time.perf_counter() - started, turn[1]))
+        _TURN_DEADLINE.set((turn[0] + time.perf_counter() - started, turn[1]))
+
+
+@dataclass
+class BatchUse:
+    """The limits of one batch and the tokens it has used."""
+
+    seconds: float
+    tokens: int
+    used: int = 0
+
+
+@contextmanager
+def batch_limit():
+    """Replace the turn's limit with one time and token limit for a whole batch of model requests.
+
+    A batch inside another shares its limits. Waiting for the user does not count.
+    """
+    if _BATCH.get() is not None:
+        yield
+        return
+    batch = BatchUse(BATCH_SECONDS, BATCH_TOKENS)
+    token = _BATCH.set(batch)
+    try:
+        with pause_turn_limit(), turn_time_limit(batch.seconds):
+            yield
+    finally:
+        _BATCH.reset(token)
+
+
+def batch_limit_reached():
+    """Which limit of the current batch is used up, or None."""
+    batch, deadline = _BATCH.get(), _TURN_DEADLINE.get()
+    if batch is None:
+        return None
+    if batch.used >= batch.tokens:
+        return f"{batch.tokens:,} token limit"
+    if deadline is not None and time.perf_counter() >= deadline[0]:
+        return f"{batch.seconds / 60:g} minute time limit"
+    return None
+
+
+def count_batch_tokens(usage):
+    """Add the tokens of one finished request, as llama.cpp or Ollama reports them, to the current batch."""
+    batch = _BATCH.get()
+    if batch is not None:
+        batch.used += sum(usage.get(key) or 0 for key in (
+            "prompt_tokens", "completion_tokens", "prompt_eval_count", "eval_count"))
 
 
 def loopback_address(url: str) -> tuple[str, int]:
@@ -431,6 +488,7 @@ class Runtime:
                     if result.finish_reason is None:
                         raise JarvisError("Model stream ended without a finish reason.")
                     result.elapsed_ms = elapsed
+                    count_batch_tokens(result.usage)
                     break
                 if kind == "finish":
                     if result.finish_reason is not None:
