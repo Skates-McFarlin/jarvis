@@ -9,6 +9,7 @@ Hard guardrails enforced here:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -404,8 +405,9 @@ def run_qml_app(
     theme_mode: str = "dark",
     enable_system_tray: bool = True,
     app: QApplication | None = None,
+    on_started: Callable[[QmlShellSession], None] | None = None,
 ) -> int:
-    """Launch the QML shell event loop and return the exit code."""
+    """Launch the QML shell event loop and return the exit code. on_started runs once the window is open."""
     qt_app = app or QApplication.instance()
     assert isinstance(qt_app, QApplication)
     session = create_qml_shell(
@@ -422,4 +424,6 @@ def run_qml_app(
         qt_app.aboutToQuit.connect(session.stop_hotkey)
         session.start_knowledge_auto_sync()
         qt_app.aboutToQuit.connect(session.stop_knowledge_auto_sync)
+    if on_started is not None:
+        on_started(session)
     return int(qt_app.exec())

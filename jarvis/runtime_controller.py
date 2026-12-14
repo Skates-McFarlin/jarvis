@@ -121,6 +121,8 @@ class RuntimeController:
         self._shutdown_report: ShutdownReport | None = None
         self._last_recovery_report: RecoveryReport | None = None
         self.memory_suggester = MemorySuggester()
+        # Called when shutdown has canceled the runs, before it waits for them, to end what they may be waiting for.
+        self.on_closing: Callable[[], None] | None = None
 
     def emit_context_budget(
         self,
@@ -1211,6 +1213,8 @@ class RuntimeController:
 
         for tracked in tracked_runs:
             tracked.handle.cancel.set()
+        if self.on_closing is not None:
+            self.on_closing()
 
         unblocked = self.permissions.cancel_all(reason="Application shutting down.", close=True)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -11,7 +12,8 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 
 from ..app_context import ShellContext
 from ..model_registry import ModelTuningConfig, infer_model_source
-from ..model_switcher import NoOpBackendLifecycle
+from ..model_server import autoload_active_model, shared_server_stopped
+from ..model_switcher import NoOpBackendLifecycle, SubprocessLlamaLifecycle
 from .window_layout import ARTIFACTS_RANGE, DRAWER_RANGE, SIDEBAR_RANGE, WindowLayoutStore, clamp_width
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -86,6 +88,8 @@ class AppState(QObject):
     _downloadStateUpdated = Signal(object)
     # Carries (report, result, error) from the model switch worker back to the GUI thread
     _modelSwitchFinished = Signal(object)
+    # A headless run closed the server this window shared
+    _sharedServerStopped = Signal()
 
     def __init__(self, context: ShellContext | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -148,6 +152,7 @@ class AppState(QObject):
 
         self._downloadStateUpdated.connect(self._on_download_state_updated)
         self._modelSwitchFinished.connect(self._on_model_switch_finished)
+        self._sharedServerStopped.connect(self.load_active_model)
 
         if context is not None:
             self._wire_context(context)
@@ -362,6 +367,52 @@ class AppState(QObject):
         reg = getattr(self._context, "model_registry", None) if self._context is not None else None
         prof = reg.get(model_id) if reg is not None else None
         return prof.name if prof is not None else model_id
+
+    def _switch_failure_text(self, decision: Any) -> str:
+        active_name = self._model_display_name(decision.active_model_id)
+        text = (
+            decision.error.user_message
+            if decision.error is not None and getattr(decision.error, "user_message", "")
+            else f"Failed to load {self._model_display_name(decision.target_model_id)}; kept {active_name}"
+        )
+        if not getattr(decision, "model_loaded", True) and "No model is loaded" not in text:
+            text += f" No model is loaded. Choose {active_name} again to retry."
+        return text
+
+    @Slot()
+    def load_active_model(self) -> None:
+        """Load the model this window uses, or share the server that already runs it."""
+        switcher = getattr(self._context, "model_switcher", None)
+        registry = getattr(self._context, "model_registry", None)
+        lifecycle = getattr(switcher, "_lifecycle", None)
+        if registry is None or not isinstance(lifecycle, SubprocessLlamaLifecycle):
+            return
+
+        def report(decision: Any, error: Exception | None) -> None:
+            if error is not None:
+                self.showBanner(f"Could not load the model: {error}", "danger")
+            elif decision is not None and decision.status in ("refused", "rolled_back", "failed"):
+                self.showBanner(self._switch_failure_text(decision), "danger")
+
+        self._start_model_switch(lambda: autoload_active_model(lifecycle, registry, switcher), report,
+                                 quiet_if_busy=True)
+
+    def reclaim_model(self) -> None:
+        """Load the model after a headless run whose server this window shared has ended."""
+        switcher = getattr(self._context, "model_switcher", None)
+        lifecycle = getattr(switcher, "_lifecycle", None)
+        if not isinstance(lifecycle, SubprocessLlamaLifecycle):
+            return
+
+        def wait() -> None:
+            # Messages still work until that server stops, and it may be one that keeps running.
+            if shared_server_stopped(lifecycle, switcher):
+                try:
+                    self._sharedServerStopped.emit()
+                except RuntimeError:
+                    pass  # The window has closed.
+
+        threading.Thread(target=wait, name="jarvis-reclaim-model", daemon=True).start()
 
     def _start_model_switch(
         self,
@@ -899,14 +950,7 @@ class AppState(QObject):
                 elif decision.status == "queued":
                     self.showBanner(f"Queued switch to {target_name} after current turn", "warning")
                 elif decision.status in ("refused", "rolled_back", "failed"):
-                    err_msg = (
-                        decision.error.user_message
-                        if decision.error is not None and getattr(decision.error, "user_message", "")
-                        else f"Failed to load {target_name}; kept {active_name}"
-                    )
-                    if not getattr(decision, "model_loaded", True) and "No model is loaded" not in err_msg:
-                        err_msg += f" No model is loaded. Choose {active_name} again to retry."
-                    self.showBanner(err_msg, "danger")
+                    self.showBanner(self._switch_failure_text(decision), "danger")
 
             if self._start_model_switch(lambda: switcher.request_switch(cleaned, reason="qml_ui"), report):
                 self.showBanner(f"Loading {self._model_display_name(cleaned)}…", "info")

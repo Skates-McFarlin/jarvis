@@ -163,6 +163,8 @@ class ShellContext:
                 lifecycle=lifecycle,
                 on_config_updated=lambda next_cfg: setattr(ctx, "config", next_cfg),
             )
+        # A run that waits for a model to load would otherwise hold up closing.
+        resolved_adapter.controller.on_closing = ctx.model_switcher.cancel_loads
         if config.backend == "llama":
             ctx._connect_recovery()
         return ctx

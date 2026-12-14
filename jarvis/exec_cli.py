@@ -135,7 +135,7 @@ def run_headless(config, state, start, *, as_json=False, model=True):
     """Call start(controller, context) to launch a run, wait for it and return its exit code."""
     controller = RuntimeController(Printer(as_json), state=state, park_approvals=True)
     lifecycle = build_llama_lifecycle(config)
-    handle = None
+    handle = context = None
     try:
         with keep_awake():
             context = ShellContext.create(config, state=state, adapter=HeadlessAdapter(controller),
@@ -152,8 +152,8 @@ def run_headless(config, state, start, *, as_json=False, model=True):
         # Shutting down below keeps the finished steps.
     finally:
         controller.shutdown(timeout=15.0)
-        if lifecycle is not None:
-            lifecycle.unload_current(None)
+        if context is not None:
+            context.model_switcher.shutdown()
     run = controller.journal.run(handle.run_id)
     if run is None:
         raise JarvisError("The run could not be saved, so it did not start.")

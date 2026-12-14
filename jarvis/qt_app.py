@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
-import threading
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
@@ -14,8 +13,8 @@ from PySide6.QtWidgets import QApplication
 from .app_context import ShellContext
 from .config import Config
 from .credentials import isolate_environment
-from .model_server import autoload_active_model, build_llama_lifecycle, reclaim_model
-from .qml_app import run_qml_app
+from .model_server import build_llama_lifecycle
+from .qml_app import QmlShellSession, run_qml_app
 from .runtime_events import PermissionRequestedEvent, RunCanceledEvent, RunCompletedEvent, RunErrorEvent
 from .ui.system_tray import app_icon
 
@@ -81,27 +80,22 @@ def main(argv: list[str] | None = None) -> int:
     def _cleanup_on_quit() -> None:
         if context.model_downloader is not None:
             context.model_downloader.cancel_all()
-        if lifecycle is not None:
-            lifecycle.unload_current(None)
+        if context.model_switcher is not None:
+            context.model_switcher.shutdown()
 
     app.aboutToQuit.connect(_cleanup_on_quit)
 
-    if lifecycle is not None and context.model_registry is not None and context.model_switcher is not None:
-        def load_in_background(load) -> None:
-            threading.Thread(
-                target=load,
-                args=(lifecycle, context.model_registry, context.model_switcher),
-                name="jarvis-llama-autoload",
-                daemon=True,
-            ).start()
+    def on_started(session: QmlShellSession) -> None:
+        app_state = session.app_state
 
         def after_other_process(event) -> None:
             # A headless run that ends or waits for an answer closes the server it started.
             if isinstance(event, (PermissionRequestedEvent, RunCanceledEvent, RunCompletedEvent, RunErrorEvent)):
-                load_in_background(reclaim_model)
+                app_state.reclaim_model()
 
-        load_in_background(autoload_active_model)
         context.adapter.remote_event.connect(after_other_process)
+        app_state.load_active_model()
+
     context.adapter.follow_events()
 
     return run_qml_app(
@@ -109,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         theme_mode="dark" if args.theme == "system" else args.theme,
         enable_system_tray=not args.no_tray,
         app=app,
+        on_started=on_started,
     )
 
 

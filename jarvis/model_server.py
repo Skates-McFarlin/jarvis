@@ -11,7 +11,7 @@ import time
 
 from .config import Config, JarvisError
 from .model_registry import default_model_dir, discover_llama_server
-from .model_switcher import SubprocessLlamaLifecycle
+from .model_switcher import SubprocessLlamaLifecycle, SwitchDecision
 from .runtime import loopback_address, unidentified_server
 from .server_key import ServerKey
 
@@ -66,46 +66,40 @@ def wait_for_alias(lifecycle: SubprocessLlamaLifecycle) -> str | None:
     return alias
 
 
-def autoload_active_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> None:
+def autoload_active_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> SwitchDecision | None:
     """Load the active model at startup, reusing a running server only if it serves that model.
 
     A server serving another model belongs to another program, or to an older Jarvis build. The
     load then fails with the switcher's "another server is running" error instead of Jarvis
-    quietly chatting with the wrong model.
+    quietly chatting with the wrong model. Returns None when there was nothing to load.
     """
     active_id = registry.active_model_id
     deadline = time.monotonic() + LOADING_WAIT_S
     while (not probe_llama_health(lifecycle.host, lifecycle.port) and lifecycle._server_answers()
-           and time.monotonic() < deadline):
+           and time.monotonic() < deadline and not switcher.closing):
         time.sleep(0.5)  # jarvis exec is loading the model.
     if (
         probe_llama_health(lifecycle.host, lifecycle.port)
         and wait_for_alias(lifecycle) == active_id
     ):
         switcher.refresh_server_context()
-        return
-    if registry.is_model_downloaded(active_id):
-        try:
-            switcher.request_switch(
-                active_id,
-                force_reload=True,
-                reason="startup_autoload",
-            )
-        except Exception:
-            pass
+        return None
+    if not registry.is_model_downloaded(active_id):
+        return None
+    return switcher.request_switch(active_id, force_reload=True, reason="startup_autoload")
 
 
-def reclaim_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> None:
-    """Load the model for the window after a headless run whose server it shared has ended."""
+def shared_server_stopped(lifecycle: SubprocessLlamaLifecycle, switcher) -> bool:
+    """Wait for the server of a headless run that has ended. True when the window must load the model itself."""
     if lifecycle._process is not None or not _reclaiming.acquire(blocking=False):
-        return
+        return False
     try:
         deadline = time.monotonic() + STOPPING_WAIT_S
         while lifecycle._server_answers():
-            if time.monotonic() >= deadline:
-                return  # The server belongs to something that is still running.
+            if time.monotonic() >= deadline or switcher.closing:
+                return False  # The server belongs to something that is still running.
             time.sleep(0.5)
-        autoload_active_model(lifecycle, registry, switcher)
+        return not switcher.closing
     finally:
         _reclaiming.release()
 

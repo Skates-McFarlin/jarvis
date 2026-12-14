@@ -36,10 +36,21 @@ from .win_job import KillOnCloseJob
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# How long closing Jarvis may wait for the server to stop. Windows stops one that is still there when Jarvis exits.
+CLOSING_WAIT_S = 2.0
+# How long closing Jarvis may wait for a canceled load to end.
+CANCELED_LOAD_WAIT_S = 5.0
 
 
 class MemoryFitExceeded(JarvisError):
     """The load was not started because its estimated memory use exceeds what is free."""
+
+
+class LoadCanceled(JarvisError):
+    """Jarvis is closing, so no model is loaded any more."""
+
+    def __init__(self) -> None:
+        super().__init__("Jarvis is closing, so the model was not loaded.")
 
 
 # Kept under its old name for callers and tests that import it from here.
@@ -120,6 +131,11 @@ class SubprocessLlamaLifecycle:
         self._recent_output: deque[str] = deque(maxlen=120)
         self.last_command: list[str] = []
         self._job: _KillOnCloseJob | None = None
+        self._closing = threading.Event()
+
+    def cancel_loads(self) -> None:
+        """End a load in progress and refuse later ones, because Jarvis is closing. Safe from any thread."""
+        self._closing.set()
 
     def _read_props(self) -> dict[str, Any] | None:
         conn: http.client.HTTPConnection | None = None
@@ -158,7 +174,7 @@ class SubprocessLlamaLifecycle:
 
     def _wait_until_port_free(self, timeout_s: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout_s)
-        while self._server_answers():
+        while not self._closing.is_set() and self._server_answers():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.1)
@@ -184,11 +200,13 @@ class SubprocessLlamaLifecycle:
             return
         if proc.poll() is None:
             proc.terminate()
+            closing = self._closing.is_set()
             try:
-                proc.wait(timeout=self.shutdown_timeout_s)
+                proc.wait(timeout=min(CLOSING_WAIT_S, self.shutdown_timeout_s) if closing else self.shutdown_timeout_s)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=5.0)
+                if not closing:
+                    proc.wait(timeout=5.0)
         # The process can be gone before the socket is released. Wait so the next load starts on a
         # free port; load_model refuses to start while anything still answers there.
         self._wait_until_port_free(self.shutdown_timeout_s)
@@ -226,6 +244,8 @@ class SubprocessLlamaLifecycle:
                 f"start {profile.name}. Close the other server (or the Jarvis copy that started it) "
                 "and try again."
             )
+        if self._closing.is_set():
+            raise LoadCanceled()
         key = new_key()
         proc = subprocess.Popen(
             cmd,
@@ -280,6 +300,9 @@ class SubprocessLlamaLifecycle:
         if self.health_check is not None:
             deadline = time.monotonic() + self.startup_timeout_s
             while time.monotonic() < deadline:
+                if self._closing.is_set():
+                    self.unload_current(profile)
+                    raise LoadCanceled()
                 if proc.poll() is not None:
                     self._launch_key = None
                     drain_thread.join(timeout=0.5)
@@ -399,6 +422,7 @@ class ModelSwitcher:
         vram_freed_margin_mib: int = 256,
     ) -> None:
         self._lock = threading.RLock()
+        self._closing = threading.Event()
         self.registry = registry
         self._config = config
         self._state = state
@@ -463,6 +487,11 @@ class ModelSwitcher:
         return pending.target_model_id if pending is not None else None
 
     @property
+    def closing(self) -> bool:
+        """True once Jarvis started to close. No model is loaded after that."""
+        return self._closing.is_set()
+
+    @property
     def is_turn_active(self) -> bool:
         if self._active_turns:
             return True
@@ -500,7 +529,7 @@ class ModelSwitcher:
     def apply_pending_if_idle(self) -> SwitchDecision | None:
         """Drain any queued model switch once all active turns have finished or been canceled."""
         with self._lock:
-            if self.is_turn_active or self._pending is None:
+            if self._closing.is_set() or self.is_turn_active or self._pending is None:
                 return None
             pending = self._pending
             self._pending = None
@@ -526,6 +555,8 @@ class ModelSwitcher:
     ) -> SwitchDecision:
         """Switch to target_model_id (or reload if force_reload=True). Queues safely if a turn is active."""
         with self._lock:
+            if self._closing.is_set():
+                raise LoadCanceled()
             target = self.registry.require(target_model_id)
             current = self.registry.active_profile
 
@@ -582,6 +613,8 @@ class ModelSwitcher:
     ) -> SwitchDecision:
         """Persist per-model tuning changes and reload/switch safely (rolling back tuning if reload fails)."""
         with self._lock:
+            if self._closing.is_set():
+                raise LoadCanceled()
             previous_backup = self.registry.require(model_id)
             self.registry.update_tuning(model_id, tuning)
             return self.request_switch(
@@ -591,6 +624,34 @@ class ModelSwitcher:
                 vision_active=vision_active,
                 previous_profile_backup=previous_backup,
             )
+
+    # ------------------------------------------------------------------
+    # Closing
+    # ------------------------------------------------------------------
+    def cancel_loads(self) -> None:
+        """End a load in progress and refuse later ones, because Jarvis is closing.
+
+        This does not wait for the lock, which a load holds until the model is ready.
+        """
+        self._closing.set()
+        cancel = getattr(self._lifecycle, "cancel_loads", None)
+        if callable(cancel):
+            cancel()
+
+    def shutdown(self, timeout: float = CANCELED_LOAD_WAIT_S) -> bool:
+        """Cancel a load in progress, then stop the server. Returns False if the load did not end in time.
+
+        The server then stops when Jarvis exits, because Windows closes its job.
+        """
+        self.cancel_loads()
+        if not self._lock.acquire(timeout=timeout):
+            return False
+        try:
+            self._pending = None
+            self._lifecycle.unload_current(self._running_profile)
+            return True
+        finally:
+            self._lock.release()
 
     # ------------------------------------------------------------------
     # Sequential VRAM teardown + load + OOM rollback
@@ -616,7 +677,7 @@ class ModelSwitcher:
 
         deadline = time.monotonic() + self._vram_teardown_timeout_s
         latest = self._probe_fn()
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._closing.is_set():
             if not latest.has_gpu:
                 return latest, 0
             if latest.used_vram_mib <= max_allowed_used or latest.free_vram_mib >= target_free_floor:
@@ -666,6 +727,8 @@ class ModelSwitcher:
 
         # Phase 3: Load the target model, if it fits in the memory that is free now.
         try:
+            if self._closing.is_set():
+                raise LoadCanceled()
             if fit.overall_status == "oom_risk":
                 steps.append("memory_fit_refused")
                 raise MemoryFitExceeded(fit.over_limit_message(target_profile.name))
@@ -676,6 +739,9 @@ class ModelSwitcher:
                 vision_active=vision_active,
             )
         except Exception as exc:
+            if self._closing.is_set():
+                # The load did not fail by itself. Rolling back would change the model that loads next time.
+                raise LoadCanceled() from exc
             steps.append("load_failed")
             structured = self._classify_switch_error(exc, target_profile)
             self._emit_error(structured, target_profile.id)
@@ -784,6 +850,8 @@ class ModelSwitcher:
         which last until the user loads a model and are not saved.
         """
         with self._lock:
+            if self._closing.is_set():
+                return False
             if isinstance(self._lifecycle, NoOpBackendLifecycle):
                 return False  # Jarvis did not start this server and cannot restart it.
             profile = self._running_profile
@@ -806,10 +874,14 @@ class ModelSwitcher:
                 hardware, _ = self._confirm_vram_freed(hardware, self._running_profile)
                 hardware, fit = self._wait_for_fit(profile, hardware, False)
                 self.registry.update_hardware(hardware)
+                if self._closing.is_set():
+                    raise LoadCanceled()
                 if fit.overall_status == "oom_risk":
                     raise MemoryFitExceeded(fit.over_limit_message(profile.name))
                 self._lifecycle.load_model(profile, hardware=hardware)
             except Exception as exc:
+                if self._closing.is_set():
+                    return False
                 try:
                     self._lifecycle.unload_current(profile)
                 except Exception:
@@ -924,7 +996,7 @@ class ModelSwitcher:
         """Re-probe until profile fits or the teardown timeout passes: freed VRAM can take a moment to show."""
         fit = estimate_memory_fit(profile, hardware, vision_active=vision_active)
         deadline = time.monotonic() + self._vram_teardown_timeout_s
-        while fit.overall_status == "oom_risk" and time.monotonic() < deadline:
+        while fit.overall_status == "oom_risk" and time.monotonic() < deadline and not self._closing.is_set():
             time.sleep(self._vram_poll_interval_s)
             hardware = self._probe_fn()
             fit = estimate_memory_fit(profile, hardware, vision_active=vision_active)
