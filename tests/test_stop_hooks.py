@@ -12,9 +12,11 @@ from jarvis.lists import write_table
 from jarvis.memory import Memory
 from jarvis.state import State
 from jarvis.stop_hooks import CodeChecks, check_outreach, code_checks, recheck, validate_config, waive
+from jarvis.taint import Approval
 from jarvis.workspace import Workspace, recheck_code
 from tests.baseline import ROOT
 from tests.test_artifacts import flow  # noqa: F401 (fixture)
+from tests.test_batch_scripts import contact, recipients
 from tests.test_durable_runs import DurableRunCase
 from tests.test_workspace import ACTIONS, BASE, EXPECTED, GOAL, make_project, plan
 
@@ -116,6 +118,43 @@ def test_fastmail_drafts_must_exist_for_every_row(outreach):
     # A draft whose text changed afterwards is not the one that was saved.
     save_emails(outreach, email("a@alder.example"), email("b@birch.example", "Examplia has another exercise."))
     assert not outreach.check().passed
+
+
+def save_drafts(outreach, **options):
+    return outreach.flow.direct(outreach.task, "list_email_drafts",
+                                json.dumps({"file": "clinics-emails.csv", **options}), None).display_text()
+
+
+@pytest.mark.parametrize("field", ["to", "cc", "bcc"])
+@pytest.mark.parametrize("address", ["ceo@cedar.example", "info@cedar.example"])
+def test_a_recipient_edited_during_approval_is_checked_in_the_ledger(outreach, field, address):
+    contact(outreach, "ceo@cedar.example", "do_not_contact")
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example"))
+    outreach.answers.append(Approval({"edits": {"0": {field: address}}}))
+    text = save_drafts(outreach)
+    assert recipients(outreach) == ["b@birch.example"]
+    assert "1 email was left out because of the outreach ledger" in text
+    # The row itself is allowed, so it still needs its draft and is offered again.
+    assert "row 1 (a@alder.example): the draft is not in Fastmail yet" in text
+    assert "Not complete" not in save_drafts(outreach)
+    assert recipients(outreach) == ["b@birch.example", "a@alder.example"]
+
+
+def test_rows_blocked_after_they_were_written_are_not_offered(outreach):
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example"))
+    contact(outreach, "a@alder.example", "do_not_contact")
+    # The blocked row does not use up the limit, and it does not keep the list open.
+    text = save_drafts(outreach, limit=1)
+    assert [item["to"] for item in outreach.asked[0].artifact["items"]] == ["b@birch.example"]
+    assert recipients(outreach) == ["b@birch.example"]
+    assert "1 email was left out because of the outreach ledger: 1 opted out." in text and "Not complete" not in text
+
+
+def test_an_opt_out_recorded_while_the_list_waits_for_approval_counts(outreach):
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example"))
+    outreach.flow.confirm = lambda request: contact(outreach, "a@alder.example", "do_not_contact") or True
+    text = save_drafts(outreach)
+    assert recipients(outreach) == ["b@birch.example"] and "1 opted out" in text and "Not complete" not in text
 
 
 def test_deleting_a_chat_removes_its_checks(outreach):

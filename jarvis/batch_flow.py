@@ -19,9 +19,8 @@ from pydantic import ValidationError
 
 from . import artifacts, batch_worker
 from .cancellation import check_turn
-from .config import JarvisError
 from .ledger import Ledger
-from .list_flow import plural
+from .list_flow import left_out_note, plural
 from .lists import MAX_ROWS, list_name, read_table, write_table
 from .runtime import pause_turn_limit
 from .taint import preview
@@ -46,8 +45,17 @@ MAX_SECONDS = 300
 CPU_SECONDS = 20
 MEMORY_BYTES = 256 * 1024 * 1024
 MESSAGE_BYTES = 16 * 1024 * 1024
-# Ledger results that mean the address must not get an email.
-BLOCKED = {"opted_out": "opted out", "invalid_address": "bounced"}
+
+
+def intent(draft):
+    """Identifies the content of one draft, so it is saved once per chat."""
+    from .tool_flow import digest
+    return "batch-" + digest(json.dumps([type(draft).__name__, draft.model_dump()], sort_keys=True))[:40]
+
+
+def ledger_key(task_id, draft):
+    """Identifies one draft of one chat in the outreach ledger."""
+    return f"{task_id}-{intent(draft)}"
 
 
 def check_script(script):
@@ -135,12 +143,12 @@ class BatchSteps:
         with pause_turn_limit():
             result = attempt.run.memo("script", lambda: self.execute(attempt, args.script, cancel))
         attempt.taint.mark(*result["taint"])
-        done, table = self.save(attempt, args, result["staged"], cancel) if result["staged"] else ([], None)
-        calls, skipped = result["calls"], result["skipped"]
+        done, table, left_out = (self.save(attempt, args, result["staged"], cancel) if result["staged"]
+                                 else ([], None, []))
+        calls, left_out = result["calls"], [*result.get("left_out", ()), *left_out]
         parts = [f"The batch script finished after {plural(calls, 'tool call')}.", *(done or ["It saved nothing."])]
-        if skipped:
-            parts.append(f"{plural(skipped, 'email')} {'was' if skipped == 1 else 'were'} left out because the outreach "
-                         "ledger lists the address as opted out or bounced.")
+        if left_out:
+            parts.append(left_out_note(left_out))
         message = " ".join(parts)
         return Receipt("created" if done else "ok", "batch_run", table, summary=message, message=message,
                        output=result["output"].strip() or None)
@@ -174,8 +182,11 @@ class BatchSteps:
             output = run_worker(script, list(PARAMETERS), handle, cancel)
         finally:
             flow.only = only
-        kept = [item for item in staged if item["kind"] != "email" or not self.blocked(item["args"])]
-        return {"staged": kept, "skipped": len(staged) - len(kept), "output": output, "calls": calls,
+        emails = [EmailDraftCreate.model_validate(item["args"]) for item in staged if item["kind"] == "email"]
+        reasons = self.blocked(attempt, emails, emails)
+        verdicts = iter(reasons)
+        kept = [item for item in staged if item["kind"] != "email" or next(verdicts) is None]
+        return {"staged": kept, "left_out": [*filter(None, reasons)], "output": output, "calls": calls,
                 "taint": sorted(attempt.taint.sources)}
 
     def call(self, attempt, name, values, staged, cancel):
@@ -244,30 +255,29 @@ class BatchSteps:
         rows = [{str(key): "" if value is None else str(value) for key, value in row.items()} for row in rows]
         return {"kind": "csv", "name": name, "header": header, "rows": rows}
 
-    def blocked(self, args):
-        """Whether any address on an email opted out or bounced. Addresses the ledger does not know are fine."""
+    def blocked(self, attempt, drafts, run):
+        """For each email, why the outreach ledger does not allow it, or None.
+
+        run holds every email of this run as the script wrote it. Those drafts do not count as earlier contact, so one
+        run can write to several people at an organization, and a resumed run can finish.
+        """
         ledger = Ledger(self.flow.state)
+        own = {ledger_key(attempt.task["id"], draft) for draft in run}
         with self.flow.state.transaction("BEGIN") as db:
-            for address in (*args["to"], *args["cc"], *args["bcc"]):
-                try:
-                    if ledger.lookup(db, address)["disposition"] in BLOCKED:
-                        return True
-                except (JarvisError, ValueError):
-                    continue
-        return False
+            return [ledger.refusal(db, (*draft.to, *draft.cc, *draft.bcc), own) for draft in drafts]
 
     # -- Saving ------------------------------------------------------------
 
     def save(self, attempt, args, staged, cancel):
-        """Ask about everything first, then write it. Returns what was saved and the CSV, when there is just one."""
-        from .tool_flow import digest, provided_intent
+        """Ask about everything first, then write it.
+
+        Returns what was saved, the CSV when there is just one, and why emails were left out after approval.
+        """
+        from .tool_flow import provided_intent
         flow, task_id = self.flow, attempt.task["id"]
         tables = [item for item in staged if item["kind"] == "csv"]
         texts = [DraftCreate.model_validate(item["args"]) for item in staged if item["kind"] == "text"]
         emails = [EmailDraftCreate.model_validate(item["args"]) for item in staged if item["kind"] == "email"]
-
-        def intent(draft):
-            return "batch-" + digest(json.dumps([type(draft).__name__, draft.model_dump()], sort_keys=True))[:40]
 
         # The same content is saved once per chat. A resumed run keeps its list, so its approval still matches.
         fresh = set(attempt.run.memo("fresh", lambda: [
@@ -308,6 +318,9 @@ class BatchSteps:
                 approved = {intent(new_emails[index]): draft
                             for index, draft in artifacts.revise_drafts(new_emails, changes).items()}
                 notes.append(artifacts.change_note(artifact, changes))
+        # Approval can change a recipient, and the ledger can change while it waits.
+        reasons = dict(zip(approved, self.blocked(attempt, approved.values(), emails)))
+        approved = {key: draft for key, draft in approved.items() if reasons[key] is None}
 
         with flow.state.transaction("BEGIN IMMEDIATE") as db:
             flow.guard(db, attempt, writes=True)
@@ -324,7 +337,8 @@ class BatchSteps:
                                     if intent(draft) in approved], len(emails) - len(new_emails), cancel))
         except ToolError as exc:
             raise ToolError(exc.code, " ".join([str(exc), *filter(None, done)])) from None
-        return [*filter(None, done), *filter(None, notes)], names[0] if len(names) == 1 else None
+        return [*filter(None, done), *filter(None, notes)], names[0] if len(names) == 1 else None, [
+            *filter(None, reasons.values())]
 
     def write(self, attempt, tool, drafts, repeated, cancel):
         """Write approved drafts. Each is (intent, the draft that identifies it, the draft to save)."""
@@ -343,6 +357,9 @@ class BatchSteps:
                     continue
                 raise ToolError(exc.code, f"{exc} {plural(created, word)} created before stopping.") from None
             created += 1
+            if email:
+                # Copies are often the user's own address, so only the recipients count as contacted.
+                Ledger(self.flow.state).record_draft(ledger_key(attempt.task["id"], draft), final.to, "batch_run draft")
         parts = [f"Created {plural(created, word)} in {place}." + (" Nothing was sent." if email else "")
                  ] if drafts else []
         if repeated:

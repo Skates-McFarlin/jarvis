@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError, field_validator
 
 from .config import JarvisError
+from .lists import FREEMAIL
 from .tool_schema import Strict, strict_json
 
 
@@ -29,12 +30,21 @@ CREATE TABLE IF NOT EXISTS outreach_events (
     FOREIGN KEY(project,email) REFERENCES contacts(project,email)
 );
 CREATE INDEX IF NOT EXISTS outreach_history ON outreach_events(project,email,day,id);
+CREATE TABLE IF NOT EXISTS outreach_drafts (
+    project TEXT NOT NULL, email TEXT NOT NULL, domain TEXT NOT NULL, draft_key TEXT NOT NULL,
+    day TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(project,email,draft_key)
+);
+CREATE INDEX IF NOT EXISTS outreach_drafts_domain ON outreach_drafts(project,domain,email);
 """
 
 LABEL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120,
                                          pattern=r"^[^\x00-\x1f\x7f-\x9f]+$")]
 NOTE = Annotated[str, StringConstraints(strip_whitespace=True, max_length=450,
                                         pattern=r"^[^\x00-\x1f\x7f-\x9f]*$")]
+# Ledger results that mean the address must not get an email, and how to say so.
+BLOCKED = {"opted_out": "opted out", "invalid_address": "bounced", "already_contacted": "already contacted",
+           "organization_already_contacted": "organization already contacted"}
+UNCHECKED = "address the ledger cannot check"
 DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", re.ASCII)
 EMAIL_LOCAL = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}\Z", re.ASCII)
 
@@ -138,7 +148,62 @@ class Ledger:
                 counts[label] = {"inserted": inserted, "duplicates": duplicates}
         return counts
 
-    def lookup(self, db, email):
+    def record_draft(self, draft_key, addresses, source):
+        """Remember who a saved draft is for. It is kept apart from events, because nothing was sent."""
+        rows = []
+        for address in addresses:
+            email = email_key(address)
+            rows.append((self.state.project, email, email.partition("@")[2], draft_key, date.today().isoformat(), source))
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            db.executemany("INSERT OR IGNORE INTO outreach_drafts(project,email,domain,draft_key,day,source) "
+                           "VALUES(?,?,?,?,?,?)", rows)
+
+    def _organization_history(self, db, domain, email, ignore):
+        """The event or draft that counts most for anyone else at this domain, or None."""
+        if domain in FREEMAIL:
+            return None
+        project = self.state.project
+        event = db.execute("""SELECT c.email,e.event_key,e.kind,e.day,e.source FROM contacts c
+            JOIN outreach_events e USING(project,email) WHERE c.project=? AND c.domain=? AND c.email<>?
+            ORDER BY (e.kind='do_not_contact') DESC,e.day DESC,e.id DESC LIMIT 1""",
+                           (project, domain, email)).fetchone()
+        if event is not None:
+            return dict(event)
+        return next(({"email": row["email"], "event_key": row["draft_key"], "kind": "draft_created", "day": row["day"],
+                      "source": row["source"]} for row in db.execute(
+                          "SELECT * FROM outreach_drafts WHERE project=? AND domain=? AND email<>? ORDER BY day DESC",
+                          (project, domain, email)) if row["draft_key"] not in ignore), None)
+
+    def _drafts(self, db, email, ignore):
+        return [dict(row) for row in db.execute("""SELECT draft_key,day,source FROM outreach_drafts
+            WHERE project=? AND email=? ORDER BY day DESC""", (self.state.project, email))
+                if row["draft_key"] not in ignore]
+
+    def disposition(self, db, email, ignore=frozenset()):
+        """Like the disposition from lookup, but also for an address that is not a contact yet.
+
+        ignore holds the keys of drafts that do not count, such as those of the run that is asking.
+        """
+        email = email_key(email)
+        if db.execute("SELECT 1 FROM contacts WHERE project=? AND email=?", (self.state.project, email)).fetchone():
+            return self.lookup(db, email, ignore)["disposition"]
+        if self._drafts(db, email, ignore):
+            return "already_contacted"
+        known = self._organization_history(db, email.partition("@")[2], email, ignore)
+        return "organization_already_contacted" if known else "intro"
+
+    def refusal(self, db, addresses, ignore=frozenset()):
+        """Why an email to these addresses is not allowed, from the first one that is blocked, or None."""
+        for address in addresses:
+            try:
+                reason = BLOCKED.get(self.disposition(db, address, ignore))
+            except ValueError:
+                reason = UNCHECKED
+            if reason:
+                return reason
+        return None
+
+    def lookup(self, db, email, ignore=frozenset()):
         project = self.state.project
         email = email_key(email)
         row = db.execute("""SELECT c.email,c.name,c.role,c.domain,c.source,o.name AS organization,
@@ -150,15 +215,16 @@ class Ledger:
         history = [dict(event) for event in db.execute("""SELECT event_key,day,kind,note,source FROM outreach_events
             WHERE project=? AND email=? ORDER BY day DESC,id DESC""", (project, email))]
         current = next((event for event in history if event["kind"] == "do_not_contact"), history[0] if history else None)
-        sibling = db.execute("""SELECT c.email,e.event_key,e.kind,e.day,e.source FROM contacts c
-            JOIN outreach_events e USING(project,email) WHERE c.project=? AND c.domain=? AND c.email<>?
-            ORDER BY (e.kind='do_not_contact') DESC,e.day DESC,e.id DESC LIMIT 1""",
-                             (project, contact["domain"], email)).fetchone()
+        drafts = self._drafts(db, email, ignore)
+        sibling = self._organization_history(db, contact["domain"], email, ignore)
         status = current["kind"] if current else "new"
-        if status == "new" and sibling:
+        # A draft saved since the last reply still waits to be sent, so another one would repeat it.
+        if drafts and (status == "new" or status == "replied" and drafts[0]["day"] >= current["day"]):
+            disposition = "already_contacted"
+        elif status == "new" and sibling:
             disposition = "organization_already_contacted"
         else:
             disposition = {"new": "intro", "replied": "reply", "contacted": "already_contacted",
                            "bounced": "invalid_address", "do_not_contact": "opted_out"}[status]
-        return {"contact": contact, "status": status, "status_source": current, "history": history,
-                "organization_history_match": dict(sibling) if sibling else None, "disposition": disposition}
+        return {"contact": contact, "status": status, "status_source": current, "history": history, "drafts": drafts,
+                "organization_history_match": sibling, "disposition": disposition}

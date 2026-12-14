@@ -235,11 +235,7 @@ def verify_outreach(root, state, task_id, source, *, waived=(), saved=False):
                 return "more than one draft"
             status = row[column["status"]] if "status" in column else ""
             if status.startswith("skipped"):
-                try:
-                    blocked = ledger.lookup(db, address)["disposition"] not in {"intro", "reply"}
-                except (JarvisError, ValueError):
-                    blocked = False
-                if not blocked:
+                if not ledger.refusal(db, [address]):
                     return "skipped, but the ledger allows it"
                 blocked_rows.append(address)
                 return None
@@ -252,6 +248,9 @@ def verify_outreach(root, state, task_id, source, *, waived=(), saved=False):
             if issue := draft_problem(draft.subject, draft.body, rules):
                 return issue
             if saved and provided_intent(draft_intent(emails, draft)) not in receipts:
+                if ledger.refusal(db, [address]):
+                    blocked_rows.append(address)
+                    return None
                 return "the draft is not in Fastmail yet"
             return None
 

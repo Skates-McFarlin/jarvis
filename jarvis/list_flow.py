@@ -6,6 +6,7 @@ emails, writes one email per call.
 """
 
 import json
+from collections import Counter
 from pathlib import PureWindowsPath
 
 from pydantic import ValidationError
@@ -39,6 +40,13 @@ def stem(name):
 
 def plural(count, word, many=None):
     return f"{count} {word if count == 1 else many or word + 's'}"
+
+
+def left_out_note(reasons):
+    """Say how many emails the outreach ledger blocked. reasons has one entry per email."""
+    counts = ", ".join(f"{count} {reason}" for reason, count in Counter(reasons).items())
+    return (f"{plural(len(reasons), 'email')} {'was' if len(reasons) == 1 else 'were'} left out because of the outreach "
+            f"ledger: {counts}.")
 
 
 class ListSteps:
@@ -318,6 +326,13 @@ class ListSteps:
             db.execute("INSERT OR IGNORE INTO contacts(project,email,domain,name,role,source) VALUES(?,?,?,?,?,?)",
                        (project, address, domain, person, role, source[:120]))
 
+    def refused(self, drafts):
+        """The drafts, by intent, that the outreach ledger does not allow, and why."""
+        ledger = Ledger(self.flow.state)
+        with self.flow.state.transaction("BEGIN") as db:
+            reasons = {intent: ledger.refusal(db, (*draft.to, *draft.cc, *draft.bcc)) for intent, draft in drafts.items()}
+        return {intent: reason for intent, reason in reasons.items() if reason}
+
     # Step 4: Fastmail drafts
     def email_drafts(self, attempt, args, cancel):
         from .tool_flow import provided_intent
@@ -342,11 +357,18 @@ class ListSteps:
                 drafts.append(None)
                 continue
             drafts.append((draft, draft_intent(table, draft)))
+
+        def saved(intent):
+            return self.flow.recorded_write(attempt.task["id"], provided_intent(intent))
+
+        # The ledger may have changed since the emails were written.
+        left_out = dict(attempt.run.memo("left_out", lambda: self.refused(
+            {intent: draft for draft, intent in filter(None, drafts) if not saved(intent)})))
         # One approval covers the batch, so list exactly the drafts this run will create. A resumed run keeps its
         # batch, including the drafts it already saved, so the approval still covers the same content.
         batch = attempt.run.memo("batch", lambda: [
             intent for _, intent in filter(None, drafts)
-            if not self.flow.recorded_write(attempt.task["id"], provided_intent(intent))][:args.limit])
+            if intent not in left_out and not saved(intent)][:args.limit])
         waiting = [(draft, intent) for draft, intent in filter(None, drafts) if intent in batch]
         fresh, approved = [draft for draft, _ in waiting], {intent: draft for draft, intent in waiting}
         if fresh:
@@ -362,7 +384,9 @@ class ListSteps:
                             for index, draft in artifacts.revise_drafts(fresh, changes).items()}
                 stop_hooks.waive(self.root, self.flow.state, attempt.task["id"], table.name,
                                  [draft.to[0] for draft, intent in waiting if intent not in approved])
-                batch = [intent for intent in batch if intent in approved]
+            # Approval can change a recipient, and the ledger can change while it waits.
+            left_out.update(self.refused({intent: draft for intent, draft in approved.items() if not saved(intent)}))
+            batch = [intent for intent in batch if intent in approved and intent not in left_out]
         for item in drafts:
             if created >= args.limit:
                 break
@@ -371,7 +395,7 @@ class ListSteps:
                 invalid += 1
                 continue
             draft, intent = item
-            if intent not in batch and not self.flow.recorded_write(attempt.task["id"], provided_intent(intent)):
+            if intent not in batch and not saved(intent):
                 continue
             if intent in batch:
                 self.flow.progress(attempt, "list_email_drafts",
@@ -389,7 +413,7 @@ class ListSteps:
                 created += 1
             else:
                 replayed += 1
-        remaining = len(rows) - created - replayed - invalid - uncertain
+        remaining = len(rows) - created - replayed - invalid - uncertain - len(left_out)
         message = f"Created {plural(created, 'draft')} in Fastmail Drafts from {table.name}."
         if replayed:
             message += f" {plural(replayed, 'email')} {'was' if replayed == 1 else 'were'} already saved as drafts."
@@ -398,6 +422,8 @@ class ListSteps:
                         f"{'it' if uncertain == 1 else 'them'}.")
         if invalid:
             message += f" {plural(invalid, 'row')} could not be used as an email."
+        if left_out:
+            message += " " + left_out_note(left_out.values())
         if remaining > 0:
             message += f" {plural(remaining, 'email')} in {table.name} {'is' if remaining == 1 else 'are'} not saved yet."
         message += " Nothing was sent."
