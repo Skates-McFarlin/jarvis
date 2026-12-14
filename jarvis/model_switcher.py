@@ -349,6 +349,24 @@ class SwitchDecision:
         }
 
 
+# A context smaller than this leaves too little room for a prompt and its answer.
+MIN_RECOVERY_CONTEXT = 4096
+
+
+def _lighter_profile(profile: ModelProfile, failure_code: str) -> ModelProfile | None:
+    """The same model with settings that need less of what ran out, or None if there are none."""
+    tuning = profile.tuning
+    if failure_code == "gpu_unavailable":
+        if tuning.gpu_layers == 0:
+            return None
+        placement = "cpu" if tuning.mmproj_placement == "gpu" else tuning.mmproj_placement
+        return replace(profile, tuning=replace(tuning, gpu_layers=0, mmproj_placement=placement))
+    if failure_code in {"vram_oom", "ram_oom"} and tuning.context_length > MIN_RECOVERY_CONTEXT:
+        context = max(MIN_RECOVERY_CONTEXT, tuning.context_length // 2)
+        return replace(profile, tuning=replace(tuning, context_length=context))
+    return None
+
+
 @dataclass(frozen=True)
 class _PendingSwitch:
     target_model_id: str
@@ -406,6 +424,8 @@ class ModelSwitcher:
         # Set when a load and its rollback both failed. The registry still names the rollback model,
         # which startup should load, but no server runs it, so asking for it must load it again.
         self._model_unloaded = False
+        # The settings the server was last loaded with. Recovery may have lowered them below the saved ones.
+        self._running_profile: ModelProfile = self.registry.active_profile
 
         # Register post-turn callback on ResourceGovernor if supported.
         if self._governor is not None and hasattr(self._governor, "add_turn_idle_listener"):
@@ -751,6 +771,55 @@ class ModelSwitcher:
                 pass
         return decision
 
+    def recover_backend(self, failure_code: str) -> bool:
+        """Bring the model server back after a request failed. Return whether the request can be tried again.
+
+        Unlike a switch this runs inside the failed turn, because that turn cannot go on without the server.
+        A crash reloads the same settings. Running out of memory, or losing the GPU, reloads lighter ones,
+        which last until the user loads a model and are not saved.
+        """
+        with self._lock:
+            if isinstance(self._lifecycle, NoOpBackendLifecycle):
+                return False  # Jarvis did not start this server and cannot restart it.
+            profile = self._running_profile
+            if failure_code == "backend_crash":
+                # Startup or another turn may have loaded the server while this one waited for the lock.
+                served = getattr(self._lifecycle, "served_model_alias", None)
+                if callable(served) and served() is not None:
+                    return True
+            else:
+                lighter = _lighter_profile(profile, failure_code)
+                if lighter is None:
+                    return False
+                profile = lighter
+            if self._model_unloaded:
+                return False  # Loading already failed. The user has been asked to choose a model.
+
+            hardware = self._probe_fn()
+            try:
+                self._lifecycle.unload_current(self._running_profile)
+                hardware, _ = self._confirm_vram_freed(hardware, self._running_profile)
+                hardware, fit = self._wait_for_fit(profile, hardware, False)
+                self.registry.update_hardware(hardware)
+                if fit.overall_status == "oom_risk":
+                    raise MemoryFitExceeded(fit.over_limit_message(profile.name))
+                self._lifecycle.load_model(profile, hardware=hardware)
+            except Exception as exc:
+                try:
+                    self._lifecycle.unload_current(profile)
+                except Exception:
+                    pass
+                self._model_unloaded = True
+                self._emit_error(StructuredError(
+                    code=failure_code,
+                    user_message=f"The model server stopped and {profile.name} could not be loaded again. "
+                                 "Choose the model again to retry.",
+                    detail=str(exc), recoverable=True, category="runtime",
+                ), profile.id)
+                return False
+            self._sync_services_locked(profile, server_context=self._read_loaded_context())
+            return True
+
     def _read_loaded_context(self) -> int | None:
         reader = getattr(self._lifecycle, "loaded_context", None)
         if not callable(reader):
@@ -782,6 +851,7 @@ class ModelSwitcher:
             profile = replace(profile, tuning=replace(profile.tuning, context_length=int(server_context)))
         if self._governor is not None and hasattr(self._governor, "set_server_context"):
             self._governor.set_server_context(profile.tuning.context_length)
+        self._running_profile = profile
         # The reloaded model has an empty prompt cache, so memory accepted since the last load can join prompts.
         new_prompt_session()
         if self._config is not None:

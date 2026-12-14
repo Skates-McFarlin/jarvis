@@ -633,8 +633,27 @@ class Core:
                 fallback_profile = None
                 action = "recovery_failed"
                 can_retry = False
+                preserved_msg = exc.user_message if isinstance(exc, RuntimeFailureError) else None
 
-                if self.governor is not None:
+                if (self.governor is not None and self.governor.server_context is not None
+                        and self.backend_recover is not None):
+                    # The model switcher runs the server, so it reloads the model. The governor's presets
+                    # describe other models and are not used. A runtime with its own recovery has already
+                    # tried to restart a crashed server.
+                    tried = failure_code == "backend_crash" and getattr(self.runtime, "on_recover", None) is not None
+                    if not tried and attempt < self.max_recovery_attempts and streamed_chunks == 0:
+                        try:
+                            can_retry = bool(self.backend_recover(None, failure_code))
+                        except Exception:
+                            can_retry = False
+                        if can_retry:
+                            self.config = self.governor.config_for(self.config)
+                            action = "backend_restart"
+                    if not can_retry and failure_code != "backend_crash":
+                        preserved_msg = ("The model ran out of memory or lost the graphics card, and this request "
+                                         "could not be tried again with lighter settings. Choose a smaller model or "
+                                         "lower its context length.")
+                elif self.governor is not None:
                     _, fallback_profile = self.governor.apply_failure_fallback(
                         failure_code, reason=str(exc)
                     )
@@ -649,9 +668,6 @@ class Core:
                                 backend_ok = bool(self.backend_recover(fallback_profile, failure_code))
                             except Exception:
                                 backend_ok = False
-                            if backend_ok and self.governor.server_context is not None:
-                                # The server restarted with the fallback preset's context.
-                                self.governor.set_server_context(fallback_profile.context_size)
                         can_retry = (
                             backend_ok
                             and attempt < self.max_recovery_attempts
@@ -701,7 +717,6 @@ class Core:
 
                 attempt += 1
                 fallback_id = fallback_profile.id if fallback_profile is not None else None
-                preserved_msg = exc.user_message if isinstance(exc, RuntimeFailureError) else None
                 base_err = make_runtime_failure_error(
                     failure_code,
                     detail=str(exc),

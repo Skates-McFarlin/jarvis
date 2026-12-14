@@ -163,4 +163,20 @@ class ShellContext:
                 lifecycle=lifecycle,
                 on_config_updated=lambda next_cfg: setattr(ctx, "config", next_cfg),
             )
+        if config.backend == "llama":
+            ctx._connect_recovery()
         return ctx
+
+    def _connect_recovery(self) -> None:
+        """Let the model switcher bring the model server back after a failed request.
+
+        The runtime restarts a crashed server for every kind of request. Running out of memory can shrink
+        the context, so Core handles that: it rebuilds the prompt before it tries again.
+        """
+        switcher = self.model_switcher
+        for service in (self.core, self.turns):
+            if service is not None and service.backend_recover is None:
+                service.backend_recover = lambda _profile, code: switcher.recover_backend(code)
+        if self.runtime is not None and getattr(self.runtime, "on_recover", self) is None:
+            self.runtime.on_recover = (
+                lambda code, _error, _attempt: code == "backend_crash" and switcher.recover_backend(code))

@@ -534,6 +534,7 @@ class Turns:
                                              list_skills(self.config)),
                 guidance=guidance,
             )
+            config = self.config
             try:
                 reply = core.ask(
                     task_id, text, resolved_mode, callback,
@@ -546,7 +547,8 @@ class Turns:
                     on_event=on_event,
                 )
             finally:
-                self.config = core.config
+                if self.config is config:  # Otherwise the model switcher reloaded the model and set it.
+                    self.config = core.config
                 if core.last_recovery is not None:
                     self.last_recovery = core.last_recovery
         if offline and isinstance(reply, Result) and (reply.usable or reply.cut_off):

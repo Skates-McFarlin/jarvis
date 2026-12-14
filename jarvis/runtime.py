@@ -322,13 +322,20 @@ class Runtime:
     def generate(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
                  *, tools=None, envelope=None, cancel=None, private_image=False):
         attempt = 0
+        shown = False
+
+        def show(chunk):
+            nonlocal shown
+            shown = True
+            on_text(chunk)
+
         while True:
             try:
                 return self._generate_once(
                     messages,
                     mode_name,
                     mode,
-                    on_text=on_text,
+                    on_text=show if on_text is not None else None,
                     cancel_after_first=cancel_after_first,
                     tools=tools,
                     envelope=envelope,
@@ -339,6 +346,7 @@ class Runtime:
                 if (
                     self.on_recover is None
                     or err.code == "context_overflow"  # A restart cannot make the prompt fit.
+                    or shown  # A second reply would follow the part the user already has.
                     or attempt >= self.max_recovery_attempts
                     or (cancel is not None and cancel.is_set())
                 ):

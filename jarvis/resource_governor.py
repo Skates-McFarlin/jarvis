@@ -187,17 +187,19 @@ class RuntimeProfile:
         server_context is the context the running model server was started with. When it is given, the
         prompt budget follows the server, not this preset: lower=True lets a smaller preset shrink the
         budget (recovery after a failure), and the budget never grows past the server's context.
+        The hardware settings then belong to the model the switcher loaded, so they are left alone.
         """
         hw = dict(config.hardware)
-        hw["gpu_layers"] = self.gpu_layers
-        hw["active_profile"] = self.id
-        hw["kv_cache_k"] = self.kv_cache_k
-        hw["kv_cache_v"] = self.kv_cache_v
-        hw["kv_cache_type"] = self.kv_cache_type
-        hw["flash_attn"] = self.effective_flash_attn
-        hw["ollama_env"] = self.ollama_env()
-        hw["model_residency"] = self.model_residency
-        hw["vision_projector_placement"] = self.vision_projector_placement
+        if server_context is None:
+            hw["gpu_layers"] = self.gpu_layers
+            hw["active_profile"] = self.id
+            hw["kv_cache_k"] = self.kv_cache_k
+            hw["kv_cache_v"] = self.kv_cache_v
+            hw["kv_cache_type"] = self.kv_cache_type
+            hw["flash_attn"] = self.effective_flash_attn
+            hw["ollama_env"] = self.ollama_env()
+            hw["model_residency"] = self.model_residency
+            hw["vision_projector_placement"] = self.vision_projector_placement
 
         voice_cfg = dict(config.voice)
         if hardware is not None and workload is not None:

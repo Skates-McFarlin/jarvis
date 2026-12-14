@@ -35,7 +35,7 @@ The model picker downloads a fixed version of each model and checks its size and
 | PowerShell will not run the setup script | Use the `powershell -ExecutionPolicy Bypass -File` command from the README. It applies to that one run. |
 | A model stays unavailable | Open the model picker and check that it finished downloading, then select it again. If Jarvis says a file already exists but is not the published one, move that file out of `JarvisModels` and download again. |
 | MiniCPM5 does not start | It needs llama.cpp b12847 or later. Run the runtime setup command from the README again, then restart Jarvis. |
-| The model runs out of memory | Pick a smaller model, close other apps that use the graphics card, or lower the context length in **Diagnostics**. |
+| The model runs out of memory | Pick a smaller model, close other apps that use the graphics card, or lower the context length in **Diagnostics**. If memory runs out during a reply, Jarvis may reload the model with half the context. That lasts until you load a model again. |
 | A document is missing from Knowledge | The Docs list shows each file's status. Scanned PDFs need text recognition first, and old `.doc` files need saving as `.docx`. |
 | Web search says no search was sent | The model behind the search privacy check could not be downloaded. Connect to the internet and try again, or [turn the check off](Reference.md#search-privacy-check). |
 | Search finds only exact words | The search model may not have downloaded. Connect to the internet and sync the folder again. |
