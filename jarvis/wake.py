@@ -1,7 +1,10 @@
 """Opt-in local wake detection and Silero command endpointing."""
 
+import os
 import re
+import shutil
 from collections import deque
+from pathlib import Path
 
 from .config import JarvisError
 from .voice import FRAME, RATE
@@ -11,11 +14,25 @@ WAKE_LABEL = "Hey Jarvis"
 ECHO_HOLDOFF = 0.8
 FRAME_SECONDS = FRAME / RATE
 WAKE_PREFIX = re.compile(r"^\s*hey[\s,]+jarvis\b[\s,.:!?-]*", re.IGNORECASE)
+WAKE_MODEL = "hey_jarvis_v0.1.onnx"
+WAKE_FILES = (WAKE_MODEL, "melspectrogram.onnx", "embedding_model.onnx", "silero_vad.onnx")
+
+
+def keep_models(folder, package):
+    """Copy models that were downloaded into the Python package to folder, which outlives a new .venv."""
+    for name in WAKE_FILES:
+        target, source = folder / name, package / name
+        if not target.is_file() and source.is_file():
+            folder.mkdir(parents=True, exist_ok=True)
+            # An interrupted copy must not look like a model.
+            partial = folder / f"{name}.part"
+            shutil.copyfile(source, partial)
+            os.replace(partial, target)
 
 
 class WakeDetector:
-    def __init__(self, threshold):
-        self.threshold = threshold
+    def __init__(self, threshold, folder):
+        self.threshold, self.folder = threshold, Path(folder)
         self.model, self.vad = None, None
         self.consecutive = 0
 
@@ -24,15 +41,14 @@ class WakeDetector:
             try:
                 from openwakeword import Model, VAD
                 from openwakeword.utils import __file__ as utils_path
-                from pathlib import Path
 
-                assets = Path(utils_path).resolve().parent / "resources" / "models"
-                candidates = list(assets.glob("hey_jarvis*.onnx"))
-                if len(candidates) != 1 or any(not (assets / name).is_file() for name in
-                                               ("melspectrogram.onnx", "embedding_model.onnx", "silero_vad.onnx")):
+                keep_models(self.folder, Path(utils_path).resolve().parent / "resources" / "models")
+                if any(not (self.folder / name).is_file() for name in WAKE_FILES):
                     raise JarvisError("Set up the local openWakeWord ONNX assets before enabling Hey Jarvis.")
-                self.vad = VAD(model_path=str(assets / "silero_vad.onnx"))
-                self.model = Model(wakeword_models=[str(candidates[0])], inference_framework="onnx")
+                self.vad = VAD(model_path=str(self.folder / "silero_vad.onnx"))
+                self.model = Model(wakeword_models=[str(self.folder / WAKE_MODEL)], inference_framework="onnx",
+                                   melspec_model_path=str(self.folder / "melspectrogram.onnx"),
+                                   embedding_model_path=str(self.folder / "embedding_model.onnx"))
             except ImportError as exc:
                 raise JarvisError("Install requirements-wake.txt before enabling Hey Jarvis.") from exc
         self.model.reset()

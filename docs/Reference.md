@@ -595,8 +595,10 @@ Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by 
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-wake.txt
-.\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models()"
+.\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models(['hey_jarvis'], '.jarvis/voice-models/wake')"
 ~~~
+
+Like the other speech models, these are kept in `.jarvis`, so they survive an upgrade or a new `.venv`. Models that an earlier version downloaded into `.venv` are copied there the next time you turn the phrase on.
 
 Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen for the phrase during an answer, or a replay of one, or for about a second after it. To speak during an answer, just [talk over it](#talk-over-an-answer). Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
 

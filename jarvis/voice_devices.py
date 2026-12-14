@@ -374,6 +374,7 @@ def local_voice(config, turns):
                  Whisper(asset("whisper_model", "small.en"), threads, vad),
                  Kokoro(asset("kokoro_model", "kokoro-v1.0.onnx"), asset("kokoro_voices", "voices-v1.0.bin"),
                         opts.get("kokoro_voice", "af_heart"), threads),
-                 Output(opts.get("output_device")), wake=WakeDetector(threshold),
+                 Output(opts.get("output_device")),
+                 wake=WakeDetector(threshold, config.state_dir / "voice-models" / "wake"),
                  barge_in=BargeIn() if opts.get("barge_in", True) else None,
                  commands=VoiceCommands(turns) if opts.get("quick_commands", True) else None)

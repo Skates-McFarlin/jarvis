@@ -13,7 +13,7 @@ from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.turns import Turns
 from jarvis.voice import Voice
-from jarvis.wake import Endpoint, WakeDetector
+from jarvis.wake import WAKE_FILES, Endpoint, WakeDetector, keep_models
 from tests.baseline import fixture_config
 from tests.fixture_server import fixture_server
 from tests.test_voice import ANSWER, PROMPT, FixtureSpeaker, FixtureSpeech
@@ -62,10 +62,25 @@ class ScriptedWake:
 
 
 class WakeTests(unittest.TestCase):
+    def test_models_in_the_python_package_are_kept_outside_it(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        package, kept = folder / "package", folder / "voice-models" / "wake"
+        keep_models(kept, package)
+        self.assertFalse(kept.exists())
+        package.mkdir()
+        for name in WAKE_FILES:
+            (package / name).write_bytes(b"downloaded")
+        kept.mkdir(parents=True)
+        (kept / WAKE_FILES[0]).write_bytes(b"already kept")
+        (kept / f"{WAKE_FILES[1]}.part").write_bytes(b"cut")
+        keep_models(kept, package)
+        self.assertEqual([(kept / name).read_bytes() for name in WAKE_FILES], [b"already kept"] + [b"downloaded"] * 3)
+        self.assertEqual(len(list(kept.iterdir())), len(WAKE_FILES))
+
     def test_false_wake_scores_and_silero_endpoint_contract(self):
         import numpy as np
 
-        detector = WakeDetector(0.65)
+        detector = WakeDetector(0.65, "unused")
         scores = iter([0.12, 0.76, 0.21, 0.68, 0.2, 0.88, 0.93])
         class Backend:
             @staticmethod

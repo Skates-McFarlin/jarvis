@@ -46,11 +46,12 @@ def main():
     parser.add_argument("--wake", type=Path, help="Directory of WAV files with one intended wake per clip")
     parser.add_argument("--echo", type=Path, help="Optional negative WAV files recorded with speakers playing")
     parser.add_argument("--threshold", type=float, default=0.65)
+    parser.add_argument("--models", type=Path, default=Path(".jarvis/voice-models/wake"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not 0.3 <= args.threshold <= 1:
         parser.error("Use a threshold from 0.3 to 1.")
-    detector = WakeDetector(args.threshold)
+    detector = WakeDetector(args.threshold, args.models)
     groups = {}
     for name in ("ordinary", "wake", "echo"):
         directory = getattr(args, name)
