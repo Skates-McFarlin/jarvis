@@ -85,6 +85,19 @@ class TaintTests(unittest.TestCase):
         self.assertIn(("confirm", "approved"), events)
         self.assertIn(("proposal", "repaired"), events)
 
+    def test_memory_suggestions_treat_a_reply_after_outside_content_as_untrusted(self):
+        turns = self.turns("Hello.", READ, "Alice asks for a visit.", "She wants Friday.", "Hello again.")
+        turns.ask(self.task, "Say hello to me please", "fast")
+        self.assertFalse(turns.last_turn_untrusted)
+        clean = self.state.last_turn_id(self.task)
+        turns.ask(self.task, ASK_READ, "fast")
+        self.assertTrue(turns.last_turn_untrusted)
+        turns.ask(self.task, "What does that mean for my project?", "fast")
+        self.assertTrue(turns.last_turn_untrusted)
+        # A branch from before the email never saw it.
+        turns.ask(self.task, "Say hello to me again", "fast", parent_turn_id=clean)
+        self.assertFalse(turns.last_turn_untrusted)
+
     def test_clean_turns_write_without_asking(self):
         turns = self.turns("Dear Alice, please confirm Friday.", SAVE)
         turns.ask(self.task, "Write a short note to Alice", "fast")

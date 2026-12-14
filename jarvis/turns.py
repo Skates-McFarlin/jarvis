@@ -298,7 +298,8 @@ class Turns:
         self.last_budget_plan: ContextBudgetPlan | None = None
         self.last_recovery = None
         self.active_model_profile = None
-        # True unless the last turn was plain chat that read no web page, tool output, document or attachment.
+        # True unless the last turn was plain chat that read no web page, tool output, document or attachment,
+        # and continued no turn that did.
         self.last_turn_untrusted = True
 
     def _sync_governor_between_turns(self):
@@ -496,7 +497,9 @@ class Turns:
                 parent_turn_id=parent_turn_id,
             )
         if reply is None:
-            self.last_turn_untrusted = effective_evidence_query is not None or bool(attachments)
+            # A reply in a chat that read outside content may repeat it. Read this before the turn is saved.
+            self.last_turn_untrusted = (effective_evidence_query is not None or bool(attachments)
+                                        or bool(self.state.chat_taint(task_id, parent_turn_id)))
             core = Core(
                 self.config,
                 self.state,

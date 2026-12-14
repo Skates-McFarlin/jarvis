@@ -69,16 +69,16 @@ def trivial(text):
     return len(stripped.split()) < 4 or bool(TRIVIAL.fullmatch(stripped))
 
 
-def supported(fact, user_text, assistant_text=None):
+def supported(fact, user_text):
     """Code-side guard against facts planted by untrusted text.
 
-    The quote must appear in the user's message. Names, numbers, addresses and links in the value must
-    appear in the user's message, or in the assistant's reply when that turn read no untrusted source.
+    The quote must appear in the user's message, and so must names, numbers, addresses and links in the
+    value. The assistant's reply is only context for the extractor, never support for a fact.
     """
     quote = flat(fact.quote).strip(" \"'“”‘’")
     if len(quote) < 3 or quote not in flat(user_text):
         return False
-    support = flat(user_text) + " " + flat(assistant_text)
+    support = flat(user_text)
     words = WORD.findall(fact.value)
     specific = SPECIFIC.findall(fact.value) + [
         word for index, word in enumerate(words)
@@ -97,7 +97,7 @@ def extraction_messages(user_text, assistant_text, known, pending):
     ]
 
 
-def parse_facts(raw, user_text, assistant_text=None):
+def parse_facts(raw, user_text):
     try:
         facts = Facts.model_validate(strict_json(raw)).facts
     except (ToolError, ValidationError, ValueError):
@@ -108,7 +108,7 @@ def parse_facts(raw, user_text, assistant_text=None):
             validate_entry(fact.key, fact.value)
         except JarvisError:
             continue
-        if supported(fact, user_text, assistant_text) and not any(
+        if supported(fact, user_text) and not any(
                 item.key == fact.key or same_fact(item.value, fact.value) for item in kept):
             kept.append(fact)
     return kept
@@ -133,7 +133,7 @@ def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, 
     provenance = f"chat {task_id}, {datetime.now():%Y-%m-%d %H:%M}"
     decisions = Decisions.of(config, "memory_conflicts", runtime, cancel=cancel)
     staged = []
-    for fact in parse_facts(response.text, user_text, assistant_text):
+    for fact in parse_facts(response.text, user_text):
         if cancel is not None and cancel.is_set():
             break
         try:
@@ -170,7 +170,8 @@ class MemorySuggester:
                 or not getattr(result, "usable", False) or getattr(result, "canceled", False)
                 or trivial(user_text)):
             return None
-        # Tool, web and document turns read untrusted text, so the extractor sees only the user's words.
+        # Tool, web and document turns, and turns that continue them, hold untrusted text, so the extractor
+        # sees only the user's words.
         untrusted = getattr(turns, "last_turn_untrusted", True)
         assistant_text = None if untrusted else getattr(result, "text", None)
         cancel = threading.Event()

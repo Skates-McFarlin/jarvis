@@ -188,10 +188,11 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(parse_facts(facts(*[("note.a", "Prefers short replies.", "short replies", None)] * 4),
                                      USER), [])
 
-    def test_assistant_reply_supports_names_only_when_given(self):
-        raw = facts(("project.lead", "The project lead is Dana.", "I prefer short replies", None))
-        self.assertEqual(parse_facts(raw, USER), [])
-        self.assertEqual(len(parse_facts(raw, USER, "Noted: Dana leads the project.")), 1)
+    def test_names_only_in_the_assistant_reply_are_dropped(self):
+        runtime = FakeRuntime(facts(("project.lead", "The project lead is Dana.", "I prefer short replies", None)))
+        self.assertEqual(suggest(config(), self.state, runtime, 7, USER, "Noted: Dana leads the project."), [])
+        self.assertIn("assistant_reply", runtime.calls[0]["messages"][1]["content"])  # Still read as context.
+        self.assertEqual(Memory(self.state).pending(), [])
 
     def test_invalid_output_and_schema(self):
         self.assertEqual(parse_facts("not json", USER), [])
