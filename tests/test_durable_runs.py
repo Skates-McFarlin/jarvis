@@ -100,6 +100,22 @@ class DurableRunCase(unittest.TestCase):
         return rows[0]
 
 
+    def fail_write(self, event, condition):
+        """Make one database write fail, as if Jarvis had stopped just before it. Returns what undoes that."""
+        with closing(sqlite3.connect(self.state.path)) as db:
+            db.execute(f"CREATE TRIGGER stop_here BEFORE {event} WHEN {condition} "
+                       "BEGIN SELECT RAISE(ABORT, 'stopped here'); END")
+            db.commit()
+
+        def undo():
+            with closing(sqlite3.connect(self.state.path)) as db:
+                db.execute("DROP TRIGGER stop_here")
+                db.execute("UPDATE workflow_runs SET status='interrupted', owner=NULL")
+                db.commit()
+
+        return undo
+
+
 class OutreachBatchTests(DurableRunCase):
     def setUp(self):
         super().setUp()
@@ -232,6 +248,29 @@ class MailTriageTests(DurableRunCase):
         names = set(self.mail.tool_names())
         self.assertEqual(names, {"search_email", "read_email", "draft_email"})
 
+    def test_triage_stopped_while_saving_its_messages_adds_each_once(self):
+        self.mail = Mailbox(self.MAIL[0])
+        self.use_mail(self.mail)
+        self.open()
+        self.reply = lambda messages: '{"category":"reply","summary":"Asks a question.","reply":"Thanks."}'
+        undo = self.fail_write("INSERT ON run_steps", "NEW.key='report'")
+        self.assertEqual(self.jarvis("exec", "--job", "mail-triage")[0], 1)
+        undo()
+        run = self.only_run()["run"]
+        code, out, err = self.jarvis("runs", "resume", run)
+        self.assertEqual(code, 3, out + err)
+        task = self.only_run()["task"]
+        self.assertEqual([turn["user_text"] for turn in self.state.history(task)], ["Sort my unread mail"])
+
+        undo = self.fail_write("INSERT ON run_steps", "NEW.key='saved'")
+        self.assertEqual(self.jarvis("runs", "approve", run)[0], 1)
+        undo()
+        code, out, err = self.jarvis("runs", "resume", run)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([turn["user_text"] for turn in self.state.history(task)],
+                         ["Sort my unread mail", "Save the reply drafts"])
+        self.assertEqual(self.mail.drafts, ["alice@example.com"])
+
     def test_triage_leaves_out_senders_who_opted_out(self):
         self.mail = Mailbox(("M1", "Alice", "alice@example.com", "Boiler visit", "Can you come on Tuesday?"),
                             ("M2", "Bob", "bob@example.org", "Gate code", "What is the gate code?"),
@@ -296,6 +335,26 @@ class WorkspaceRunTests(DurableRunCase):
         self.assertEqual(self.files(), EXPECTED)
         self.assertIn("passed (exit 0)", out)
         self.assertEqual(len(steps), 6)  # The approved edit is applied as shown, without asking the model again.
+
+    def test_code_edit_stopped_around_its_chat_entries_adds_each_once(self):
+        queue = [*ACTIONS, plan()]
+        self.reply = lambda messages: json.dumps(queue[len(json.loads(messages[-1]["content"])["recent_tool_results"])])
+        self.open()
+        undo = self.fail_write("INSERT ON run_steps", "NEW.key='workspace'")
+        self.assertEqual(self.jarvis("exec", "--workspace", str(self.project), GOAL)[0], 1)
+        undo()
+        run = self.only_run()["run"]
+        code, out, err = self.jarvis("runs", "resume", run)
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(len(self.state.list_tasks()), 1)
+
+        undo = self.fail_write("UPDATE ON workflow_runs", "NEW.status='completed'")
+        self.jarvis("runs", "approve", run)
+        undo()
+        code, out, err = self.jarvis("runs", "resume", run)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.files(), EXPECTED)
+        self.assertEqual(len(self.state.history(self.state.list_tasks()[0]["id"])), 1)
 
     def test_half_applied_edit_is_finished_and_foreign_changes_stop_it(self):
         cut = EXPECTED["settings.py"][:12] + BASE["settings.py"][12:]

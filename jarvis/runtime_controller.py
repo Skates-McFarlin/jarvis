@@ -249,7 +249,8 @@ class RuntimeController:
                 return
             self.journal.finish_run(run_id, status, **values)
         except Exception:
-            pass
+            if values.get("db") is not None:
+                raise  # What the caller saved in the same transaction must be undone too.
 
     def _ask_approval(
         self, emitter: EventEmitter, *, tool: str, summary: str, details: str, content: str = "",
@@ -797,13 +798,13 @@ class RuntimeController:
                     checkpoint={"request": {"root": str(root), "goal": goal, "max_fix_rounds": max_fix_rounds}},
                 )
 
-            def finish_checked(outcome: Any) -> None:
+            def finish_checked(outcome: Any, db: Any = None) -> None:
                 if outcome.verified:
-                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status}, db=db)
                 else:
                     # Not complete: the run keeps its steps, so resuming it runs the checks again.
                     self._finish(handle.run_id, "failed", checkpoint={"outcome": outcome.status},
-                                 error_code="stop_hook_failed", error_message=outcome.detail)
+                                 error_code="stop_hook_failed", error_message=outcome.detail, db=db)
 
             emitter.run_started(kind="workspace", prompt=goal, tool_call_id=tool_call_id)
             try:
@@ -899,12 +900,14 @@ class RuntimeController:
                         except ToolError as fix_exc:
                             if fix_exc.code == "canceled" or handle.cancel.is_set():
                                 raise
-                    # Opening the task later shows what was done, without feeding it to the model.
-                    state.save_reference_turn(
-                        agent.task, with_steering(goal, agent.run.steered), outcome.display(diff=False),
-                        [{"label": "Applied changes", "target": "", "location": "", "local": False,
-                          "diff": outcome.diff}] if outcome.diff else [], taint=("file",))
-                    finish_checked(outcome)
+                    # Opening the task later shows what was done, without feeding it to the model. The run ends in the
+                    # same transaction, so resuming it cannot add this a second time.
+                    with state.writing() as db:
+                        state.save_reference_turn(
+                            agent.task, with_steering(goal, agent.run.steered), outcome.display(diff=False),
+                            [{"label": "Applied changes", "target": "", "location": "", "local": False,
+                              "diff": outcome.diff}] if outcome.diff else [], taint=("file",), db=db)
+                        finish_checked(outcome, db)
                     emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
                                           tool_call_id=tool_call_id)
                     return

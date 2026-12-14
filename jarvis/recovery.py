@@ -210,10 +210,12 @@ class RunJournal:
         error_code: str | None = None,
         error_message: str | None = None,
         checkpoint: dict[str, Any] | None = None,
+        db: Any = None,
     ) -> None:
+        """End a run. With db, as part of the caller's open transaction."""
         if status not in {"completed", "canceled", "failed", "interrupted"}:
             status = "failed"
-        with self.state.transaction("BEGIN IMMEDIATE") as db:
+        with self.state.writing(db) as db:
             row = db.execute(
                 "SELECT checkpoint, durable FROM workflow_runs WHERE run_id=? AND project=?",
                 (run_id, self.state.project),

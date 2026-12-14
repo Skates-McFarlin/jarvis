@@ -232,6 +232,21 @@ class LocalSteps:
         """Return the stored result of a step, or run it once and store it."""
         return self._values[key] if key in self._values else self.put(key, work())
 
+    def memo_write(self, state: Any, key: str, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Like memo, for work that only writes to the database of state.
+
+        The work and its step are saved together, so a run that stops between them cannot repeat the work.
+        """
+        if key not in self._values:
+            with state.transaction("BEGIN IMMEDIATE") as db:
+                encoded = json.dumps(work(db), ensure_ascii=False)
+                self._store(db, key, encoded)
+            self._values[key] = json.loads(encoded)
+        return self._values[key]
+
+    def _store(self, db: sqlite3.Connection, key: str, encoded: str) -> None:
+        """Nothing to store. The values in memory are enough."""
+
     @property
     def steered(self) -> list[str]:
         """What the user added while this run worked, oldest first."""
@@ -266,6 +281,9 @@ class ScopedSteps(LocalSteps):
     def memo(self, key: str, work: Callable[[], Any]) -> Any:
         return self.run.memo(self.scope + key, work)
 
+    def memo_write(self, state: Any, key: str, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        return self.run.memo_write(state, self.scope + key, work)
+
     @property
     def steered(self) -> list[str]:
         return self.run.steered
@@ -287,11 +305,14 @@ class RunSteps(LocalSteps):
     def put(self, key: str, value: Any) -> Any:
         encoded = json.dumps(value, ensure_ascii=False)
         with self.state.transaction("BEGIN IMMEDIATE") as db:
-            db.execute("""INSERT INTO run_steps(run_id, key, value) VALUES (?, ?, ?)
-                          ON CONFLICT(run_id, key) DO UPDATE SET value=excluded.value,
-                          updated_at=CURRENT_TIMESTAMP""", (self.run_id, key, encoded))
+            self._store(db, key, encoded)
         self._values[key] = json.loads(encoded)
         return self._values[key]
+
+    def _store(self, db: sqlite3.Connection, key: str, encoded: str) -> None:
+        db.execute("""INSERT INTO run_steps(run_id, key, value) VALUES (?, ?, ?)
+                      ON CONFLICT(run_id, key) DO UPDATE SET value=excluded.value,
+                      updated_at=CURRENT_TIMESTAMP""", (self.run_id, key, encoded))
 
 
 def prune_runs(db: sqlite3.Connection, project: str) -> None:

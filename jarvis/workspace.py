@@ -341,7 +341,7 @@ class Workspace:
             self.task = saved["task"]
             self.folder.observed = {name: (digest, set(lines)) for name, (digest, lines) in saved["observed"].items()}
             return
-        self.task = state.create("admin", self.goal)
+        self.task = self.run.memo_write(state, "task", lambda db: state.create("admin", self.goal, db=db))
         self._record("Inspecting selected workspace.")
         self._save()
 

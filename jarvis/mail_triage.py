@@ -93,13 +93,13 @@ class MailTriage:
         stopped = self.run.memo("stopped", lambda: self.stopped(drafts))
         drafts = [(email, draft) for email, draft in drafts if email["id"] not in stopped]
         report = self.report(sorted_mail, len(drafts), len(earlier), more)
-        self.run.memo("report", lambda: self.state.save_reference_turn(
-            self.task, "Sort my unread mail", report, [], taint=("email",)))
+        self.run.memo_write(self.state, "report", lambda db: self.state.save_reference_turn(
+            self.task, "Sort my unread mail", report, [], taint=("email",), db=db))
         if not drafts:
             return f"{report}\n\n{left_out_note(stopped.values())}" if stopped else report
         message = self.save_drafts(attempt, drafts, list(stopped.values()))
-        self.run.memo("saved", lambda: self.state.save_reference_turn(
-            self.task, "Save the reply drafts", message, [], taint=("email",)))
+        self.run.memo_write(self.state, "saved", lambda db: self.state.save_reference_turn(
+            self.task, "Save the reply drafts", message, [], taint=("email",), db=db))
         return f"{report}\n\n{message}"
 
     def stopped(self, drafts):

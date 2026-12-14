@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .config import JarvisError, ROLES
@@ -297,6 +297,10 @@ class State:
         finally:
             db.close()
 
+    def writing(self, db=None):
+        """A write transaction, or the caller's open one, so that several changes are saved together or not at all."""
+        return self.transaction("BEGIN IMMEDIATE") if db is None else nullcontext(db)
+
     def _task(self, db, task_id):
         row = db.execute("SELECT * FROM tasks WHERE id=? AND project=?", (task_id, self.project)).fetchone()
         if row is None:
@@ -309,10 +313,10 @@ class State:
         row = db.execute("SELECT * FROM projects WHERE name=?", (self.project,)).fetchone()
         return {"generation": row["generation"], "completed": row["completed"], "limit": OBJECTIVES_PER_SPRINT}
 
-    def create(self, role, goal, source_id=None):
+    def create(self, role, goal, source_id=None, *, db=None):
         if role not in ROLES or not goal.strip():
             raise JarvisError("Provide a valid role and a nonempty objective.")
-        with self.transaction("BEGIN IMMEDIATE") as db:
+        with self.writing(db) as db:
             if source_id is not None and self._task(db, source_id)["status"] != "completed":
                 raise JarvisError("A linked task must be completed before its explicit state can be reused.")
             return db.execute(
@@ -684,9 +688,9 @@ class State:
                 })
             return result
 
-    def save_reference_turn(self, task_id, user_text, final_text, links, *, parent_turn_id=_UNSET, taint=()):
+    def save_reference_turn(self, task_id, user_text, final_text, links, *, parent_turn_id=_UNSET, taint=(), db=None):
         """Keep desktop receipts available without feeding web or document evidence into later turns."""
-        with self.transaction("BEGIN IMMEDIATE") as db:
+        with self.writing(db) as db:
             if self._task(db, task_id)["status"] not in {"active", "waiting"}:
                 return None
             turn_id = db.execute(
