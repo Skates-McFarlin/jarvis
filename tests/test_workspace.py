@@ -383,7 +383,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_syntax_slips_in_a_proposal_are_repaired_without_another_request(self):
         replies = iter([json.dumps(action) for action in ACTIONS[:3]]
-                       + ["```json\n" + json.dumps(ACTIONS[3])[:-1] + ",}\n```", json.dumps(plan())[:-1]])
+                       + ["```json\n" + json.dumps(ACTIONS[3])[:-1] + ",}\n```", json.dumps(plan()) + "}"])
         server = self.enterContext(fixture_server(lambda _messages: next(replies)))
         endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
         config = replace(self.config, endpoints=self.config.endpoints | {"llama": endpoint})
@@ -391,6 +391,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("+++ b/panel.py", agent.propose().diff)
         self.assertEqual(len(agent.inference), 5)
         self.assertEqual((self.project / "panel.py").read_bytes(), BASE["panel.py"].encode())
+
+    def test_a_plan_with_unclosed_brackets_is_requested_again(self):
+        cut = '{"action":"workspace_plan","arguments":{"summary":"Replace the panel.","deletes":["panel.py"'
+        contexts, replies = [], iter([*map(json.dumps, ACTIONS), cut, json.dumps(plan())])
+
+        def respond(messages):
+            contexts.append(messages[-1]["content"])
+            return next(replies)
+
+        server = self.enterContext(fixture_server(respond))
+        endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = replace(self.config, endpoints=self.config.endpoints | {"llama": endpoint})
+        agent = Workspace(config, self.state, make_runtime(config, "llama"), self.project, GOAL)
+        diff = agent.propose().diff
+        self.assertIn("+++ b/panel.py", diff)
+        self.assertNotIn("+++ /dev/null", diff)
+        self.assertEqual(len(agent.inference), len(ACTIONS) + 2)
+        self.assertIn("Provide one complete JSON value", contexts[-1])
 
     def test_noisy_check_output_is_clipped_while_it_is_captured(self):
         script = ("import sys; print('FIRST LINE'); print('noise ' * 20000); "

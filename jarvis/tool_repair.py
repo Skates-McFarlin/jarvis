@@ -2,7 +2,7 @@
 
 A proposal is parsed strictly first. If that fails it gets one repair pass with no model call, and the result must
 pass the same strict parser and Pydantic schema. Only slips with a single reading are repaired. Duplicate keys,
-unterminated strings, several values, unknown fields and out-of-range values still fail.
+unterminated strings, unclosed brackets, several values, unknown fields and out-of-range values still fail.
 
 Used only for model output. Arguments the user supplies and frames from MCP servers stay strict.
 """
@@ -60,7 +60,8 @@ def normalize_json(raw):
     """Rewrite near-JSON as JSON text, or return None when the slip is not one this module repairs.
 
     Handles a code fence, trailing commas, single quotes, unquoted keys, Python literals, raw line breaks and stray
-    backslashes in strings, and missing or extra closing brackets at the end.
+    backslashes in strings, and extra closing brackets at the end. Unclosed brackets mean the text may have been cut
+    off, and closing them would run the call with the missing fields at their defaults, so they are refused.
     """
     if len(raw) > MAX_CHARS:
         return None
@@ -116,12 +117,7 @@ def normalize_json(raw):
                 return None
             last = "value"
         out.append(token)
-    if stack:
-        # Close brackets only after a complete value, never after a dangling key or comma.
-        if last != "value":
-            return None
-        out.extend(CLOSERS[opener] for opener in reversed(stack))
-    return "".join(out) or None
+    return None if stack else "".join(out) or None
 
 
 def load(raw):

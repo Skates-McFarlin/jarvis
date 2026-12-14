@@ -27,7 +27,6 @@ class RepairTests(unittest.TestCase):
             '{"action":"email_search","arguments":{"query":"from:alice","limit":5,},}',
             "{'action':'email_search','arguments':{'query':'from:alice','limit':5}}",
             '{action:"email_search",arguments:{query:"from:alice",limit:5}}',
-            '{"action":"email_search","arguments":{"query":"from:alice","limit":5}',
             '{"action":"email_search","arguments":{"query":"from:alice","limit":5}}}',
         ):
             with self.subTest(raw=raw):
@@ -79,6 +78,25 @@ class RepairTests(unittest.TestCase):
         # A flat list of words could be one command or several, so it is not wrapped.
         with self.assertRaises(ToolError):
             heal_arguments("workspace_plan", '{"summary":"s","run_checks":["pytest","-q"]}')
+
+    def test_unclosed_brackets_fail_instead_of_defaulting_the_rest(self):
+        for name, raw in (
+            ("workspace_plan", '{"summary":"s","deletes":["old.py"'),
+            ("workspace_plan", '{"summary":"s","deletes":["old.py"]'),
+            ("email_draft_create", '{"subject":"Update","body":"Hello"'),
+            ("email_draft_create", '```json\n{"subject":"Update","body":"Hello"\n```'),
+            ("email_search", '{"query":"from:alice","limit":1'),
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ToolError) as caught:
+                    heal_arguments(name, raw)
+                self.assertEqual(caught.exception.code, "invalid_json")
+        for raw in ('{"action":"email_search","arguments":{"query":"from:alice"',
+                    '{"action":"email_search","arguments":{"query":"from:alice"}',
+                    '{"action":"email_search","arguments":"{\\"query\\":\\"from:alice\\""}'):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ToolError):
+                    heal_envelope(raw)
 
     def test_adjacent_numbers_are_not_joined(self):
         self.assertIsNone(normalize_json('{"limit": 1 0}'))
