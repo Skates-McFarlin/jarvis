@@ -27,8 +27,7 @@ class KnowledgeAutoSyncTests(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
-        config = replace(Config.load(ROOT / "jarvis.toml"), state_dir=self.base / "state", project="auto-sync",
-                         system_one={})
+        config = replace(Config.load(ROOT / "jarvis.toml"), state_dir=self.base / "state", project="auto-sync")
         self.ctx = ShellContext.create(config, create_runtime=False, auto_connect_quit=False)
         self.addCleanup(self.ctx.adapter.shutdown, timeout=3.0)
         self.session = create_qml_shell(self.ctx, enable_system_tray=False, enable_mica=False, show_window=False,

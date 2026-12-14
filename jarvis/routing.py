@@ -10,9 +10,10 @@ Provides:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Collection, Literal, Sequence
 
+from .decisions import DEEP, DOCUMENTS, Decisions
 from .tool_schema import TOOLS
 from .web_route import WebRoute, route_web
 
@@ -479,7 +480,7 @@ class RoutingDecision:
     use_tools: bool = False
     use_workspace: bool = False
     confidence: float = 1.0
-    system_one_used: bool = False
+    main_model_used: bool = False
 
     @property
     def category_label(self) -> str:
@@ -507,7 +508,7 @@ class RoutingDecision:
             "use_tools": self.use_tools,
             "use_workspace": self.use_workspace,
             "confidence": self.confidence,
-            "system_one_used": self.system_one_used,
+            "main_model_used": self.main_model_used,
         }
 
 
@@ -545,76 +546,44 @@ def _is_complex_prompt(text: str) -> bool:
     return False
 
 
-def _apply_system_one_tiebreaker(
+CERTAIN = 0.80  # Below this confidence, the main model may settle the mode or the use of documents.
+
+
+def _apply_decisions(
     decision: RoutingDecision,
     text: str,
     *,
     forced_runtime: RuntimeMode | None,
-    knowledge_available: bool,
-    system_one: Any | None,
-    task_id: int | None = None,
+    knowledge_matches: bool,
+    decisions: Decisions | None,
 ) -> RoutingDecision:
-    """Invoke System One ONLY when deterministic confidence is below threshold (0ms on high confidence)."""
-    if system_one is None or not getattr(system_one, "active", False):
-        return decision
-    gates = getattr(system_one, "gates", None)
-    if gates is not None and not getattr(gates, "routing_tiebreaker", True):
-        return decision
-    threshold = getattr(getattr(system_one, "thresholds", None), "routing_confidence_threshold", 0.80)
-    if decision.confidence >= threshold:
+    """Let the main model settle a message that no rule recognised. Without an answer the rules' choice stands."""
+    if decisions is None or decision.category != "quick_conversational" or decision.confidence >= CERTAIN:
         return decision
 
-    # Only tie-break ambiguous/default turns (never override strong explicit categories).
-    if decision.category == "quick_conversational":
-        from dataclasses import replace as _replace
-        # 1. Check knowledge retrieval vs direct reply if local knowledge base has docs.
-        if knowledge_available:
-            kb_choice = system_one.evaluate_choice(
-                text,
-                "Does answering this request require retrieving from the local knowledge base or can it be answered directly?",
-                ("knowledge", "direct"),
-                gate="routing_tiebreaker_knowledge",
-                task_id=task_id,
+    # Documents are used only when a stored one matches, so there is nothing to decide without a match.
+    if knowledge_matches and (likely := decisions.documents(text)) is not None and likely >= DOCUMENTS:
+        return replace(
+            decision,
+            category="knowledge_grounded_qa",
+            reason="main_model_documents",
+            budget_profile="knowledge",
+            use_knowledge=True,
+            confidence=likely,
+            main_model_used=True,
+        )
+    if forced_runtime is None and (likely := decisions.deep(text)) is not None:
+        if likely >= DEEP:
+            return replace(
+                decision,
+                category="complex_reasoning",
+                resolved_mode="thinking",
+                reason="main_model_deep",
+                budget_profile="deep",
+                confidence=likely,
+                main_model_used=True,
             )
-            if not kb_choice.fallback and kb_choice.choice == "knowledge" and kb_choice.confidence >= 0.65:
-                resolved = forced_runtime or decision.resolved_mode
-                return _replace(
-                    decision,
-                    category="knowledge_grounded_qa",
-                    resolved_mode=resolved,
-                    reason="system_one_knowledge_tiebreak",
-                    budget_profile="knowledge",
-                    use_knowledge=True,
-                    confidence=kb_choice.confidence,
-                    system_one_used=True,
-                )
-
-        # 2. Break Fast vs Thinking mode tie when in Auto mode.
-        if forced_runtime is None:
-            mode_choice = system_one.evaluate_choice(
-                text,
-                "Does this request require deep multi-step thinking or a fast direct response?",
-                ("fast", "thinking"),
-                gate="routing_tiebreaker_mode",
-                task_id=task_id,
-            )
-            if not mode_choice.fallback and mode_choice.choice == "thinking" and mode_choice.confidence >= 0.70:
-                return _replace(
-                    decision,
-                    category="complex_reasoning",
-                    resolved_mode="thinking",
-                    reason="system_one_thinking_tiebreak",
-                    budget_profile="deep",
-                    confidence=mode_choice.confidence,
-                    system_one_used=True,
-                )
-            if not mode_choice.fallback:
-                return _replace(
-                    decision,
-                    confidence=max(decision.confidence, mode_choice.confidence),
-                    system_one_used=True,
-                )
-
+        return replace(decision, confidence=max(decision.confidence, 1 - likely), main_model_used=True)
     return decision
 
 
@@ -633,11 +602,11 @@ def classify_request(
     search_automatic: bool = True,
     tool_mode: str | None = None,
     workspace_active: bool = False,
-    system_one: Any | None = None,
-    on_event: Any | None = None,
-    task_id: int | None = None,
+    privacy: Any | None = None,
+    knowledge_matches: bool | None = None,
+    decisions: Decisions | None = None,
 ) -> RoutingDecision:
-    """Fast, deterministic request classifier with zero LLM calls.
+    """Classify a request by rules. Only a message no rule recognises is put to the main model, if *decisions* is given.
 
     Reuses `route_web`, `lexical_route`, `SCREENSHOT_INTENT`, and registered `TOOLS`.
     """
@@ -723,9 +692,7 @@ def classify_request(
         supplied=public_queries,
         local_input=local_input,
         automatic=search_automatic,
-        system_one=system_one,
-        on_event=on_event,
-        task_id=task_id,
+        privacy=privacy,
     )
     if web_route.queries:
         default_runtime = "thinking" if complex_cue else "fast"
@@ -813,7 +780,7 @@ def classify_request(
     resolved = forced_runtime or default_runtime
     profile = "deep" if norm_mode == "deep" else "quick"
     # High confidence for short/simple conversational turns; lower confidence for longer
-    # borderline turns so System One can tie-break only when genuinely ambiguous.
+    # borderline turns, which the main model may settle.
     words = request.split()
     borderline = (len(words) >= 12) or (knowledge_available and len(words) >= 6 and "?" in request)
     default_conf = 0.65 if borderline else 0.92
@@ -828,11 +795,10 @@ def classify_request(
         tool_route=tool_route,
         confidence=default_conf,
     )
-    return _apply_system_one_tiebreaker(
+    return _apply_decisions(
         decision,
         request,
         forced_runtime=forced_runtime,
-        knowledge_available=knowledge_available,
-        system_one=system_one,
-        task_id=task_id,
+        knowledge_matches=knowledge_available if knowledge_matches is None else knowledge_matches,
+        decisions=decisions,
     )

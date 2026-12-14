@@ -37,7 +37,6 @@ from .runtime import Llama, pause_turn_limit
 from .session_state import CSV_COUNT_BYTES, ADDRESS, draft_files, draft_root, session_state, short_target
 from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
-from .system_one import narrow_tools, screen_private_query
 from .taint import Approval, ConfirmRequest, Taint, describe, preview
 from .tool_io import (MAX_BYTES as MAX_DRAFT_TEXT, clipboard_read, clipboard_write, publish_draft,
                       read_file, relative_parts, scoped_parts, utf8_bytes)
@@ -48,7 +47,8 @@ from .batch_flow import SCRIPT_ERRORS, BatchSteps
 from .guidance import RULES_FILE, folder_rules, rules_text
 from .list_flow import ListSteps
 from .lists import CSV_EXTENSIONS, read_table
-from .web_route import public_queries
+from .query_privacy import privacy_check
+from .web_route import public_queries, screen_queries
 from .web_search import WebSearch, resolve_provider
 
 # Room for a script in a tool proposal, and how often the model may correct one that failed.
@@ -166,7 +166,7 @@ def completed_native(reply):
 
 
 class ToolFlow:
-    def __init__(self, config, state, runtime=None, *, web=None, on_event=None, system_one=None, confirm=None,
+    def __init__(self, config, state, runtime=None, *, web=None, on_event=None, confirm=None,
                  run=None, guidance=""):
         # The skills this request loaded, as text.
         self.guidance = guidance
@@ -175,7 +175,6 @@ class ToolFlow:
         self.run = run
         self.web = web
         self.on_event = on_event
-        self.system_one = system_one
         self.last_budget_plan: ContextBudgetPlan | None = None
         opts = config.tools
         self.source_root = self.absolute(opts.get("source_root", config.fixtures_dir / "tool-inputs"))
@@ -314,15 +313,10 @@ class ToolFlow:
             self.on_event.tool_progress(tool=name, stage="progress", status="running", detail=detail,
                                         tool_call_id=attempt.id)
 
-    def screen_queries(self, queries, task_id):
-        """Refuse public queries that the System One privacy gate marks as private."""
-        if self.system_one is None:
-            return
-        for query in queries:
-            screen = screen_private_query(query, self.system_one, on_event=self.on_event, task_id=task_id)
-            if screen.blocked:
-                raise ToolError("private_query",
-                                "System One privacy gate blocked this query as potentially private or confidential.")
+    def screen_queries(self, queries):
+        """Refuse public queries that the privacy check marks as private or could not judge."""
+        if (privacy := privacy_check(self.config)) is not None:
+            screen_queries(queries, privacy)
 
     def web_search(self):
         return self.web if self.web is not None else WebSearch(self.config)
@@ -335,7 +329,7 @@ class ToolFlow:
         try:
             args = validate_arguments(name, raw)
             cleaned_queries = public_queries(args.queries)
-            self.screen_queries(cleaned_queries, task_id)
+            self.screen_queries(cleaned_queries)
             web = self.web_search()
             if attempt:
                 with self.state.transaction("BEGIN") as db:
@@ -477,14 +471,6 @@ class ToolFlow:
         if attempt.channel == "native" and not isinstance(self.runtime, Llama):
             raise ToolError("unsupported_mode", "Use envelope tool mode with Ollama.")
         candidate_names = route.names
-        if self.system_one is not None and len(candidate_names) > 2:
-            candidate_names = narrow_tools(
-                text,
-                candidate_names,
-                {n: TOOLS[n].description for n in candidate_names if n in TOOLS},
-                self.system_one,
-                task_id=attempt.task["id"],
-            )
         options = ({"tools": native_definitions(candidate_names)} if attempt.channel == "native"
                    else {"envelope": envelope_schema(candidate_names)})
         if cancel is not None:

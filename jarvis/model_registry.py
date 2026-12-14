@@ -60,6 +60,30 @@ RETIRED_MODEL_IDS = ("qwen-3.5-35b-a3b", "gemma-4-e4b", "lfm2.5-8b-a1b", "gemma-
 
 
 @dataclass(frozen=True)
+class ModelFilePin:
+    """The exact published file a catalog download must match."""
+
+    revision: str  # Hugging Face commit
+    size: int
+    sha256: str
+
+
+_QWEN_REVISION = "3885219b6810b007914f3a7950a8d1b469d598a5"
+
+# Keyed by (repository, file). Kept out of ModelProfile so saved profiles cannot carry an old or edited hash.
+# Every downloadable catalog file needs an entry; the downloader refuses files without one.
+MODEL_FILE_PINS: dict[tuple[str, str], ModelFilePin] = {
+    ("openbmb/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q4_K_M.gguf"): ModelFilePin(
+        "9f0e57b2c67d789c4d746ea10090653fa37886c9", 9115883936,
+        "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"),
+    ("unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf"): ModelFilePin(
+        _QWEN_REVISION, 5680522464, "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"),
+    ("unsloth/Qwen3.5-9B-GGUF", "mmproj-F16.gguf"): ModelFilePin(
+        _QWEN_REVISION, 918166080, "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"),
+}
+
+
+@dataclass(frozen=True)
 class ModelCapabilities:
     """Feature capability flags for a registered model profile."""
 

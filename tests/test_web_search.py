@@ -180,6 +180,28 @@ class WebCLITests(unittest.TestCase):
             self.assertEqual(result.citations[0]["url"], OFFICIAL)
         self.assertEqual([call.args for call in capture.call_args_list], [("cedar ferry fare",)] * 4)
 
+    def test_cli_searches_go_through_the_privacy_check(self):
+        missing = self.folder / "missing.toml"
+        missing.write_text(self.config_path.read_text(encoding="utf-8").replace("privacy_check = false",
+                                                                                 "privacy_check = true"),
+                           encoding="utf-8")
+        arguments = json.dumps({"source": "web", "query": "cedar ferry fare"})
+        # An empty cache and no downloads, as on a new computer without a connection.
+        no_model = {**os.environ, "FASTEMBED_CACHE_PATH": str(self.folder / "cache"), "HF_HUB_OFFLINE": "1"}
+        result = subprocess.run([sys.executable, "-X", "utf8", "-m", "jarvis", "--config", str(missing), "search",
+                                 "cedar ferry fare"], cwd=ROOT, capture_output=True, encoding="utf-8", timeout=60,
+                                env=no_model)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("No search was sent", result.stderr)
+        self.assertIn("No search was sent", self.cli("ask", self.task, "--text", CURRENT, config=missing, env=no_model))
+        gathered = subprocess.run([sys.executable, "-X", "utf8", "-m", "jarvis", "--config", str(missing), "ask",
+                                   self.task, "--tool", "list_gather", "--arguments", arguments], cwd=ROOT,
+                                  capture_output=True, encoding="utf-8", timeout=60, env=no_model)
+        self.assertNotEqual(gathered.returncode, 0)
+        self.assertIn("No search was sent", gathered.stderr)
+        self.assertEqual(json.loads(self.cli("search", "cedar ferry fare", env=no_model))["status"], "ok")
+
     def test_redirect_and_budget(self):
         result = json.loads(self.cli("search", "cedar ferry redirects"))
         self.assertEqual((result["status"], result["fetches"], result["sources"]), ("partial", 1, []))

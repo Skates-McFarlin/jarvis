@@ -223,6 +223,14 @@ Messages wait above the text box until Jarvis takes them, and you can edit or re
 
 A message that a run finishes without using is sent as your next request, in the chat where you typed it. If you press **Stop** or the run fails, waiting messages go back into the text box.
 
+## Attach files to a message
+
+The paperclip adds PDF, `.docx` and UTF-8 text files to a message. PDF and Word files can be up to 25 MiB, and text files up to 1 MiB. A long file is shortened to the parts that best match the question. If a file cannot be read, nothing is sent and the draft stays in the composer.
+
+- A message with files never searches the web and runs no tools.
+- The files go with that message only. Their names are saved in the chat, but their text is not, so attach them again for another question, or to edit or regenerate the message after a restart.
+- Files sent while Jarvis works wait for the next turn, because a running task takes only text.
+
 ## Run jobs without the window
 
 `jarvis exec` runs one request or job and exits. It needs no window, uses the model server the window already started or starts the active model itself, and keeps the PC awake until it is done.
@@ -268,7 +276,7 @@ Chat replies, list steps, code edits and mail triage store each finished step in
 - An email batch continues with the next email. Finished emails are not written again.
 - A code edit keeps the files it read and the diff you approved. A file that was half written when Jarvis stopped is completed. A file that someone else changed stops the edit.
 - If Jarvis stopped while a Fastmail draft was being saved, it cannot tell whether the draft exists. It reports that one so you can check Fastmail Drafts, and does not save it twice.
-- A reply with attached images, voice turns and screen reviews cannot be resumed.
+- A reply with attached files or images, voice turns and screen reviews cannot be resumed.
 
 Each run's events are kept for 30 days after it ends. `jarvis runs show ID` prints them.
 
@@ -427,6 +435,18 @@ Jarvis recognizes requests such as “search,” “look up” and “verify.”
 
 Only standalone public terms belong in a search. Jarvis builds its default query from the current single-line request and screens for common private references. `--public-query` supplies the exact public topic when the local prompt includes private context. It can be used up to twice. File-backed prompts and multiline messages require separate public terms for a lookup. For example, `ask 1 --file private-notes.txt --public-query "Ontario public ferry fare policy"` keeps the file out of the provider request. For `search`, add a second query with `--also`.
 
+### Search privacy check
+
+Every search, from the window or the command line, passes two checks before it is sent. The first looks for common private patterns, such as email addresses, file paths, access keys and the word "confidential". The second is a small classifier on your computer that judges whether the terms are about private people or business, such as "overdue invoice for" a named customer.
+
+The second check makes mistakes both ways. On 105 test queries it was not trained on, it stopped 42 of 45 private ones and wrongly stopped 6 of 60 public ones. Most of those were names it did not know or recent news. Do not rely on it to catch everything. If it stops a public search, word the search differently.
+
+It uses the same embedding model as Knowledge, which Jarvis downloads from Hugging Face the first time either one needs it. If the model cannot be downloaded or loaded, Jarvis sends no search and says so. To search with the pattern check only, set `privacy_check = false` under `[search]`.
+
+The classifier was trained on made-up queries. `python -m tests.evals.query_privacy_eval` measures it.
+
+### Search limits
+
 The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. Web evidence and search turns stay out of saved task history and durable memory. Tool events record route and outcome codes.
 
 Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. Voice and desktop chat use this same turn entry point.
@@ -547,7 +567,7 @@ Simple spoken requests are answered directly, without the language model, so the
 
 These work with push to talk, "Hey Jarvis" and when you interrupt an answer. After "Hey Jarvis" or an interruption, opening an app or changing a window waits for you to press **Approve & Run** in the Jarvis window, because the microphone may have heard someone else. It is dropped after a minute without an answer. Push to talk runs it at once. In [plan mode](#plan-mode), only lookups and status work. Apps are found by their full Start menu name, with or without a well-known maker in front. Jarvis does not close windows by voice. Typed messages are not affected.
 
-Known phrases run at once. For other wording, System One checks that the request means the command, and anything it does not confirm goes to the language model. Set `quick_commands = false` to send every request to the model, or `command_check = false` under `[system_one.gates]` to accept known phrases only.
+Only phrases Jarvis knows run this way, such as "is my battery low" or "make this window bigger". Any other wording goes to the language model. Set `quick_commands = false` to send every request to the model.
 
 #### Hey Jarvis
 
@@ -587,8 +607,6 @@ Source code is split at functions, classes and other definitions, and each passa
 
 Semantic search covers documents and HTML pages. It uses the BGE-small weights, which download once to `%LOCALAPPDATA%\JarvisRuntime\fastembed`. Set `FASTEMBED_CACHE_PATH` to keep them elsewhere. Text search still works without them.
 
-`retrieval_verification` under `[system_one.gates]` is off. With it on, a small classifier removes retrieved passages it rates as irrelevant. On 60 questions over two real folders it discarded 37 of the 47 correct passages that search had found.
-
 Indexing skips dependency, build, `vendor`, `backup` and `backups` folders, Python virtual environments under any name, and hidden folders other than `.github`. JSON, CSV, XML and YAML files over 64 KiB are listed as skipped data files. The rules are the constants at the top of `jarvis/knowledge.py`.
 
 | Source | Citation |
@@ -614,13 +632,25 @@ py -3.11 -X utf8 -m jarvis knowledge search "facial expression outline"
 py -3.11 -X utf8 -m jarvis ask 1 --text "What does the pilot cover?" --evidence-query "facial expression outline"
 ```
 
+### Decisions by the main model
+
+Fixed rules settle most messages at once. For three things the rules cannot settle, Jarvis asks the running model one multiple-choice question and reads how likely it finds each option:
+
+- In **Auto**, whether a message that no rule recognizes needs **Deep** thinking.
+- Whether such a message should be answered from your documents. This is asked only when a document in Knowledge matches.
+- Whether a suggested fact contradicts a saved one. The result is shown with the suggestion for you to review.
+
+Each question takes about a third of a second. If the model is stopped, takes longer than five seconds or gives no clear answer, the rules decide. The Ollama backend does not answer these questions. Turn them off with `routing = false` or `memory_conflicts = false` under `[decisions]` in `jarvis.toml`.
+
+The cutoffs were set for MiniCPM5-15B-A2.5B at Q4_K_M. On 58 test examples that were not used to set them, the model found all 26 that should be acted on and raised no false alarms. On an earlier set of 94 examples it found all 38 and raised 3 false alarms out of 56. Another model may need other cutoffs. Run `python -m tests.evals.decisions_eval` with the model server running to check, and change them in `jarvis/decisions.py`.
+
 ### Memory and outreach
 
 To nominate durable facts, add a `memory` map to an objective state patch. For example, `{"memory":{"product.name":"Examplia"}}`. The third completion queues a job for the closed generation. `memory run` processes it explicitly, and the next model-backed text or draft request also drains pending jobs. Different values staged for the same key surface as a conflict until resolved. `memory set KEY VALUE --source NOTE` applies an explicit revision immediately. `memory list --history` exposes sources and past values. `memory forget KEY --source NOTE` suppresses recall while keeping the audit history.
 
-The desktop app can also suggest facts. After a chat turn ends, a background pass reads the turn and proposes up to three facts. It returns nothing for most turns. The main model writes the suggestions at temperature 0 with a JSON schema. System One cannot write text, so it only runs the optional conflict check on each suggestion. The pass is skipped for short or pleasantry-only messages and for turns that only ran a tool. A new message cancels it, so it never delays a reply.
+The desktop app can also suggest facts. After a chat turn ends, a background pass reads the turn and proposes up to three facts. It returns nothing for most turns. The main model writes the suggestions at temperature 0 with a JSON schema, and then [checks each one](#decisions-by-the-main-model) against up to five similar saved facts. The pass is skipped for short or pleasantry-only messages and for turns that only ran a tool. A new message cancels it, so it never delays a reply.
 
-A suggestion must quote the user's own words. Names, numbers, addresses and links in it must appear in the user's message. For turns that read web pages, emails, documents, tool results or attachments, the extractor sees only the user's message. A suggestion that repeats a known fact, a pending one or one you dismissed is dropped. One that changes a known fact is shown as a replacement of the old value. A saved fact under another key that the suggestion may contradict is shown with it: one with the same last key part, such as `user.name` for `profile.name`, or one the System One conflict check flags. At most 12 suggestions wait at once, and unreviewed ones expire after 14 days.
+A suggestion must quote the user's own words. Names, numbers, addresses and links in it must appear in the user's message. For turns that read web pages, emails, documents, tool results or attachments, the extractor sees only the user's message. A suggestion that repeats a known fact, a pending one or one you dismissed is dropped. One that changes a known fact is shown as a replacement of the old value. A saved fact under another key that the suggestion may contradict is shown with it: one with the same last key part, such as `user.name` for `profile.name`, or one the main model says it contradicts. At most 12 suggestions wait at once, and unreviewed ones expire after 14 days.
 
 **Add a fact** in the **Memory** panel saves one by hand, and each saved fact can be edited or forgotten there. These changes apply from your next message.
 

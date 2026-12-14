@@ -11,10 +11,12 @@ from collections import defaultdict
 from uuid import uuid4
 
 from .config import JarvisError
+from .decisions import CONFLICT
 
 
 KEY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\Z")
 MAX_PENDING = 12
+MAX_COMPARED = 5  # Saved facts the main model compares with a new one.
 PENDING_DAYS = 14
 SOURCE_BYTES = 512
 _prompt_session = uuid4().hex
@@ -68,6 +70,10 @@ def new_prompt_session():
     return _prompt_session
 
 
+def fact_words(key, value):
+    return set(re.findall(r"[a-z0-9_]{2,}", f"{key} {value}".lower()))
+
+
 def same_fact(left, right):
     return " ".join(str(left or "").casefold().split()) == " ".join(str(right or "").casefold().split())
 
@@ -75,7 +81,7 @@ def same_fact(left, right):
 def possible_conflicts(key, value, active, flagged=(), *, exclude=None):
     """Saved facts a suggestion may contradict, for the user to see when they review it.
 
-    *flagged* holds keys the System One conflict check named. Without it, a saved fact under another key
+    *flagged* holds keys the conflict check named. Without it, a saved fact under another key
     with the same last part (user.name and profile.name) and a different value is still shown.
     """
     leaf = key.rsplit(".", 1)[-1]
@@ -142,15 +148,31 @@ class Memory:
         return [dict(row) for row in db.execute("""SELECT generation,queued_at,finished_at FROM sprint_memory_jobs
             WHERE project=? ORDER BY generation""", (self.state.project,))]
 
-    def check_conflicts(self, key, value, *, system_one=None):
-        """Opt-in System One conflict check against top similar existing durable memory facts."""
-        validate_entry(key, value)
-        from .system_one import check_memory_conflicts
+    def check_conflicts(self, key, value, decisions):
+        """Keys of the most similar saved facts that the main model says this one contradicts."""
+        if decisions is None:
+            return []
         with self.state.transaction("BEGIN") as db:
             existing = self.prompt_records(db)
-        return check_memory_conflicts(key, value, existing, system_one)
+        prefix, words = key.split(".")[0], fact_words(key, value)
+        ranked = []
+        for name, record in existing.items():
+            known = record.get("value")
+            if isinstance(known, str) and known.strip():
+                score = (10 * (name == key) + 4 * (name.split(".")[0] == prefix)
+                         + len(words & fact_words(name, known)))
+                if score:
+                    ranked.append((-score, name, known))
+        found = []
+        for _, name, known in sorted(ranked)[:MAX_COMPARED]:
+            likely = decisions.conflict(known, value)
+            if likely is None:
+                break  # The model is busy or stopped, so the other facts would fare no better.
+            if likely >= CONFLICT:
+                found.append(name)
+        return found
 
-    def propose_fact(self, key, value, source, *, quote=None, task_id=None, replaces=None, system_one=None):
+    def propose_fact(self, key, value, source, *, quote=None, task_id=None, replaces=None, decisions=None):
         """Stage a suggested fact for the user to accept or dismiss. Nothing reaches a prompt from here.
 
         Returns status "pending" for a new suggestion, "updated" when it replaced a pending suggestion
@@ -159,8 +181,8 @@ class Memory:
         validate_entry(key, value)
         quote = " ".join(str(quote or value).split())[:SOURCE_BYTES]
         provenance = clip_source(source)
-        conflict = self.check_conflicts(key, value, system_one=system_one)
-        result = {"key": key, "value": value, "source": provenance, "conflict": conflict.as_dict()}
+        flagged = self.check_conflicts(key, value, decisions)
+        result = {"key": key, "value": value, "source": provenance}
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             project = self.state.project
             self._expire(db)
@@ -174,12 +196,12 @@ class Memory:
                                    (project, key)).fetchall()
             if any(same_fact(row["value"], value) for row in dismissed):
                 return result | {"status": "dismissed"}
-            # System One conflicts stay a note: accepting a replacement forgets the old key, so only the
+            # Conflicts the model names stay a note: accepting a replacement forgets the old key, so only the
             # same key or the extractor's explicit choice may name it.
             replaces_key = key if key in active else replaces if replaces in active else None
             replaces_value = active.get(replaces_key)
             # Facts under other keys that this one may contradict are shown at review, not replaced.
-            conflicts = possible_conflicts(key, value, active, conflict.conflicting_keys, exclude=replaces_key)
+            conflicts = possible_conflicts(key, value, active, flagged, exclude=replaces_key)
             result["possible_conflicts"] = conflicts
             same_key = next((row["id"] for row in pending if row["key"] == key), None)
             fields = (value, quote, replaces_key, replaces_value, task_id, provenance, json.dumps(conflicts))

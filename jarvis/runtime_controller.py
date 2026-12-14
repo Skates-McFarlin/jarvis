@@ -40,7 +40,6 @@ from .runtime_events import (
 from .screen_review import INTENT as SCREENSHOT
 from .state import _UNSET
 from .steering import Steering, with_steering
-from .system_one import score_action_risk
 from .taint import UNTRUSTED_NOTE, Approval, ConfirmRequest
 from .tool_flow import Receipt
 from .tool_schema import TOOLS, ToolError
@@ -91,7 +90,6 @@ class RuntimeController:
         *,
         state: Any | None = None,
         governor: Any | None = None,
-        system_one: Any | None = None,
         flush_interval_ms: float = 25.0,
         max_queue_size: int = 256,
         max_coalesced_chars: int = 16384,
@@ -102,7 +100,6 @@ class RuntimeController:
         self._sequences = SequenceGenerator()
         self._state = state
         self.governor = governor
-        self.system_one = system_one
         self.journal: RunJournal | None = RunJournal(state) if state is not None else None
         self.park_approvals = park_approvals
         # Runs whose events are stored, by kind. Chat tokens and runs without a journal entry are not stored.
@@ -121,18 +118,6 @@ class RuntimeController:
         self._shutdown_report: ShutdownReport | None = None
         self._last_recovery_report: RecoveryReport | None = None
         self.memory_suggester = MemorySuggester()
-
-    def _active_system_one(self) -> Any | None:
-        if self.system_one is not None:
-            return self.system_one
-        if self.governor is not None:
-            return getattr(self.governor, "system_one", None)
-        return None
-
-    def set_system_one(self, classifier: Any | None) -> None:
-        """Bind or clear the optional CPU-only System One classifier."""
-        with self._lock:
-            self.system_one = classifier
 
     def emit_context_budget(
         self,
@@ -839,16 +824,6 @@ class RuntimeController:
                 proposals = 0
                 while True:
                     check_turn(handle.cancel)
-                    risk = score_action_risk(
-                        "workspace_apply",
-                        preview.display(),
-                        goal,
-                        self._active_system_one(),
-                        is_write=True,
-                        on_event=emitter,
-                        task_id=agent.task,
-                        run_id=handle.run_id,
-                    )
                     round_key = idempotency_key or f"workspace:{agent.task}:{agent.attempt}"
                     if idempotency_key and agent.fix_round:
                         round_key += f":fix{agent.fix_round}"
@@ -865,10 +840,6 @@ class RuntimeController:
                         tool_call_id=tool_call_id,
                         idempotency_key=round_key,
                         payload=preview,
-                        risk_level=risk.risk_level,
-                        risk_confidence=risk.confidence,
-                        gate_notes=risk.gate_notes,
-                        requires_confirmation=risk.requires_confirmation,
                         cancel=handle.cancel,
                         artifact=preview.artifact(agent.folder.root),
                         withdraw=handle.steering.pending,
@@ -1120,20 +1091,7 @@ class RuntimeController:
             emitter.run_started(kind="tool", task_id=task_id, prompt=name, tool_call_id=tool_call_id)
             try:
                 check_turn(handle.cancel)
-                risk = score_action_risk(
-                    name,
-                    raw,
-                    summary or f"Run {name}",
-                    self._active_system_one(),
-                    is_write=is_write,
-                    on_event=emitter,
-                    task_id=task_id,
-                    run_id=handle.run_id,
-                )
-                effective_require_permission = bool(
-                    require_permission or (risk.system_one_used and risk.requires_confirmation)
-                )
-                if effective_require_permission:
+                if require_permission:
                     decision = self._ask_approval(
                         emitter,
                         task_id=task_id,
@@ -1143,11 +1101,7 @@ class RuntimeController:
                         details=raw,
                         tool_call_id=tool_call_id,
                         idempotency_key=resolved_idem,
-                        payload={"tool": name, "arguments": raw, "risk": risk.as_dict()},
-                        risk_level=risk.risk_level,
-                        risk_confidence=risk.confidence,
-                        gate_notes=risk.gate_notes,
-                        requires_confirmation=risk.requires_confirmation,
+                        payload={"tool": name, "arguments": raw},
                         cancel=handle.cancel,
                     )
                     if decision.decision == "canceled" or handle.cancel.is_set():

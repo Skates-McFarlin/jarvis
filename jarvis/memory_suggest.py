@@ -1,10 +1,8 @@
 """Suggest durable memory facts after a chat turn. The user accepts or dismisses each suggestion.
 
 The extraction pass runs on a background thread after the reply has finished and is canceled when
-the next turn starts, so it never delays a reply. The main model always writes the suggestions:
-System One cannot write text, and as a yes/no pre-check its NLI model scored stated facts below
-plain requests on a live sample, so it would have dropped real facts. System One still runs the
-optional conflict check when a suggestion is staged.
+the next turn starts, so it never delays a reply. The main model writes the
+suggestions and then checks each one against similar saved facts.
 """
 
 import json
@@ -17,6 +15,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints, ValidationError
 
 from .config import JarvisError
+from .decisions import Decisions
 from .memory import Memory, same_fact, validate_entry
 from .tool_schema import Strict, ToolError, strict_json
 
@@ -115,7 +114,7 @@ def parse_facts(raw, user_text, assistant_text=None):
     return kept
 
 
-def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, system_one=None, cancel=None):
+def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, cancel=None):
     """Stage up to MAX_FACTS suggestions from one turn. Returns the suggestions that are now pending."""
     if trivial(user_text) or (cancel is not None and cancel.is_set()):
         return []
@@ -132,13 +131,14 @@ def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, 
     if response.canceled or not response.usable:
         return []
     provenance = f"chat {task_id}, {datetime.now():%Y-%m-%d %H:%M}"
+    decisions = Decisions.of(config, "memory_conflicts", runtime, cancel=cancel)
     staged = []
     for fact in parse_facts(response.text, user_text, assistant_text):
         if cancel is not None and cancel.is_set():
             break
         try:
             result = memory.propose_fact(fact.key, fact.value, provenance, quote=fact.quote, task_id=task_id,
-                                         replaces=fact.replaces, system_one=system_one)
+                                         replaces=fact.replaces, decisions=decisions)
         except JarvisError:
             continue
         if result["status"] in {"pending", "updated"}:
@@ -173,8 +173,6 @@ class MemorySuggester:
         # Tool, web and document turns read untrusted text, so the extractor sees only the user's words.
         untrusted = getattr(turns, "last_turn_untrusted", True)
         assistant_text = None if untrusted else getattr(result, "text", None)
-        finder = getattr(turns, "_active_system_one", None)
-        system_one = finder() if callable(finder) else None
         cancel = threading.Event()
         with self._lock:
             if self._cancel is not None:
@@ -182,16 +180,15 @@ class MemorySuggester:
             self._cancel = cancel
         thread = threading.Thread(
             target=self._run,
-            args=(turns.config, turns.state, turns.runtime, task_id, user_text, assistant_text, system_one, cancel),
+            args=(turns.config, turns.state, turns.runtime, task_id, user_text, assistant_text, cancel),
             name="jarvis-memory-suggest", daemon=True,
         )
         thread.start()
         return thread
 
-    def _run(self, config, state, runtime, task_id, user_text, assistant_text, system_one, cancel):
+    def _run(self, config, state, runtime, task_id, user_text, assistant_text, cancel):
         try:
-            staged = suggest(config, state, runtime, task_id, user_text, assistant_text,
-                             system_one=system_one, cancel=cancel)
+            staged = suggest(config, state, runtime, task_id, user_text, assistant_text, cancel=cancel)
             self.last_error = None
         except Exception as exc:  # A failed suggestion pass must never affect the chat.
             self.last_error = f"{type(exc).__name__}: {exc}"

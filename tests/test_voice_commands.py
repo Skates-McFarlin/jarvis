@@ -1,7 +1,6 @@
 """Simple spoken requests answered from Python: what matches, what must not, and that no model runs."""
 
 from datetime import datetime
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,12 +9,11 @@ from jarvis import voice_commands
 from jarvis.config import Config
 from jarvis.runtime import make_runtime
 from jarvis.state import State
-from jarvis.system_one import NoulResult, SystemOneClassifier
 from jarvis.turns import Turns
 from jarvis.voice import Voice
 from jarvis.voice_commands import VoiceCommands
 from jarvis.window_control import WindowControl
-from tests.baseline import ROOT, fixture_config
+from tests.baseline import fixture_config
 from tests.fixture_server import fixture_server
 from tests.test_voice import FixtureMic, FixtureSpeaker, FixtureSpeech
 
@@ -57,19 +55,8 @@ class Windows:
         return True
 
 
-def classifier(probability):
-    asked = []
-
-    def evaluate(context, question, *, threshold, gate):
-        asked.append((context, question))
-        return NoulResult(probability >= threshold, probability, 1 - probability, threshold, 1.0)
-
-    return SimpleNamespace(active=True, loaded=True, gates=SimpleNamespace(command_check=True), warm=lambda: True,
-                           evaluate_noul=evaluate, asked=asked)
-
-
-def commands(system_one=None, windows=None, plan_mode=lambda _task: False):
-    turns = SimpleNamespace(_active_system_one=lambda: system_one, state=SimpleNamespace(plan_mode=plan_mode))
+def commands(windows=None, plan_mode=lambda _task: False):
+    turns = SimpleNamespace(state=SimpleNamespace(plan_mode=plan_mode))
     return VoiceCommands(turns, windows=windows or Windows(), now=lambda: NOW)
 
 
@@ -79,29 +66,25 @@ def commands(system_one=None, windows=None, plan_mode=lambda _task: False):
     ("How much battery do I have left?", "battery"), ("How much RAM is free?", "memory"),
     ("What’s my CPU usage?", "processor"), ("System status.", "computer"), ("Is the model loaded?", "model"),
     ("Show me the desktop.", "desktop"), ("Minimise this window", "minimize"), ("Maximize it.", "maximize"),
+    ("What time do you have?", "time"), ("What day do we have today?", "date"), ("Is my battery low?", "battery"),
+    ("Is the battery still charging?", "battery"), ("Am I running low on memory?", "memory"),
+    ("Is this computer out of memory?", "memory"), ("Is the CPU working hard?", "processor"),
+    ("How's the GPU looking?", "graphics"), ("Please hide this window now.", "minimize"),
+    ("Get this window out of the way.", "minimize"), ("Make this window bigger.", "maximize"),
 ])
-def test_known_phrases_need_no_classifier(text, expected):
+def test_known_phrases(text, expected):
     assert commands().match(text) == (expected, None)
-
-
-def test_other_wording_runs_only_when_system_one_agrees():
-    yes, no = classifier(0.95), classifier(0.6)
-    assert commands(yes).match("Am I running low on memory?") == ("memory", None)
-    assert yes.asked == [("The user told their computer: Am I running low on memory.",
-                          "The user is asking how much memory is free on this computer.")]
-    assert commands(no).match("Am I running low on memory?") is None
-    assert commands(None).match("Am I running low on memory?") is None
 
 
 @pytest.mark.parametrize("text", [
     "What time is it in Tokyo?", "What is the time complexity of quicksort?", "How long do laptop batteries last?",
     "Don't minimize this window.", "How do I hide a window?", "What is a GPU?", "What GPU do I have?", "What a day!",
-    "How much time do I have left?", "What day is Christmas on?", "Why is this window so big?",
+    "What is RAM?", "Make this bigger.", "Hide me.", "Is the CPU the processor?", "Is it hard on the battery?",
+    "Does my laptop have a low battery warning?", "How much time do I have left?", "What day is Christmas on?", "Why is this window so big?",
     "Tell me the time and then write a long story about the clock tower in the village where I grew up.", "",
 ])
-def test_words_the_command_does_not_explain_go_to_the_model(text):
-    asked = classifier(1.0)  # Agrees with anything, as it does with some of these.
-    assert commands(asked).match(text) is None and asked.asked == []
+def test_other_requests_go_to_the_model(text):
+    assert commands().match(text) is None
 
 
 @pytest.mark.parametrize("text, done, reply", [
@@ -241,20 +224,3 @@ def test_status_replies(monkeypatch):
     assert voice_commands.graphics() == "1.5 of 8 gigabytes of graphics memory are in use."
     assert [voice_commands.spoken_time(datetime(2026, 1, 1, hour)) for hour in (0, 12)] == [
         "It’s 12:00 AM.", "It’s 12:00 PM."]
-
-
-MODEL = ROOT / ".jarvis" / "models" / "deberta-v3-small-nli" / "system_one_nli.onnx"
-
-
-@pytest.mark.skipif(not MODEL.is_file(), reason="needs the local System One model")
-def test_the_real_classifier_confirms_and_rejects():
-    real = SystemOneClassifier.from_app_config(SimpleNamespace(
-        system_one={"enabled": True, "driver": "onnx", "model_path": str(MODEL)}, state_dir=Path(".jarvis")))
-    assert real.warm() and real.loaded
-    subject = commands(real)
-    for text, name in (("What time do you have?", "time"), ("Is my battery low?", "battery"),
-                       ("Am I running low on memory?", "memory"), ("Is the CPU working hard?", "processor"),
-                       ("Get this window out of the way.", "minimize"), ("Make this window bigger.", "maximize")):
-        assert subject.match(text) == (name, None), text
-    for text in ("What is RAM?", "Make this bigger."):
-        assert subject.match(text) is None, text

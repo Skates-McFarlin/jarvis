@@ -1094,7 +1094,7 @@ class WorkspaceVM(QObject):
         try:
             report = export_diagnostic_bundle(
                 Path(path), config=ctx.config, state=ctx.state, governor=ctx.governor,
-                system_one=ctx.system_one, recovery_report=ctx.adapter.last_recovery_report)
+                recovery_report=ctx.adapter.last_recovery_report)
         except (JarvisError, OSError, ValueError) as exc:
             self._show_banner(f"The report could not be saved: {exc}", "danger")
             return

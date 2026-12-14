@@ -18,6 +18,7 @@ clipboard_write = false
 [search]
 provider = "auto"  # Brave if a key is set, otherwise Exa without a key.
 automatic = true
+privacy_check = true  # Stops searches that look private. See "Search privacy check" in docs/Reference.md.
 max_queries = 2
 max_fetches = 5
 timeout_seconds = 12
@@ -72,33 +73,7 @@ suggestions = true  # Suggest facts after chat turns. Nothing is saved until you
 [overlay]
 hotkey = "Ctrl+Alt+J"  # Opens the quick overlay from any app. "off" turns the shortcut off.
 
-[system_one]
-enabled = true
-driver = "onnx"
-model_path = ".jarvis/models/deberta-v3-small-nli/system_one_nli.onnx"
-models_dir = ".jarvis/models"
-cpu_threads = 2
-n_ctx = 2048
-idle_unload_seconds = 120.0
-min_available_ram_mib = 1024
-
-[system_one.gates]
-privacy_gate = true
-risk_scoring = true
-routing_tiebreaker = true
-tool_narrowing = true
-retrieval_verification = false  # Dropped most of the correct passages when measured on real folders.
-memory_conflict_check = true
-command_check = true  # Confirms spoken commands phrased in unusual ways. See [voice] quick_commands.
-
-[system_one.thresholds]
-noul_default = 0.50
-privacy_block_threshold = 0.65
-privacy_uncertain_low = 0.35
-risk_high_threshold = 0.45
-risk_alignment_threshold = 0.60
-routing_confidence_threshold = 0.80
-tool_narrowing_min_tools = 2
-tool_narrowing_max_tools = 4
-retrieval_min_score = 3.0
-memory_conflict_threshold = 0.65
+[decisions]
+# The main model settles these itself, in about a third of a second each.
+routing = true  # Whether an unclear message needs Deep thinking or your documents.
+memory_conflicts = true  # Whether a suggested fact contradicts a saved one.

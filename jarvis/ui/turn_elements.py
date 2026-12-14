@@ -152,10 +152,7 @@ class PermissionCard:
     idempotency_key: str | None = None
     file_changes: list[ProposedFileChange] = field(default_factory=list)
     diff_expanded: bool = False
-    risk_level: str | None = None
-    confidence: float | None = None
     gate_notes: tuple[str, ...] = ()
-    requires_confirmation: bool = True
     # The content is an artifact, so the card only links to the Artifacts pane.
     has_artifact: bool = False
 
@@ -172,10 +169,7 @@ class PermissionCard:
             status="pending",
             idempotency_key=event.idempotency_key,
             file_changes=file_changes,
-            risk_level=getattr(event, "risk_level", None),
-            confidence=getattr(event, "risk_confidence", None),
             gate_notes=gate_notes,
             diff_expanded=UNTRUSTED_NOTE in gate_notes,
-            requires_confirmation=bool(getattr(event, "requires_confirmation", True)),
             has_artifact=has_artifact,
         )

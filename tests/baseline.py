@@ -28,6 +28,10 @@ def fixture_config(folder, url):
     text = text.replace('fixtures_dir = "fixtures"', f'fixtures_dir = "{(ROOT / "fixtures").as_posix()}"')
     # Without a key this provider stops before the network, so fixture runs stay offline.
     text = text.replace('provider = "auto"', 'provider = "brave"')
+    # The search privacy check downloads its model, and decisions by the main model would add requests that the
+    # fixture server cannot answer.
+    for setting in ("privacy_check", "routing", "memory_conflicts"):
+        text = text.replace(f"{setting} = true", f"{setting} = false")
     config = Path(folder) / "jarvis.toml"
     config.write_text(text, encoding="utf-8")
     return config

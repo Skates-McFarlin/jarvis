@@ -24,6 +24,8 @@ The window remembers its size, position and side panel widths in `.jarvis\window
 
 Jarvis starts the model server itself when llama.cpp is installed and the selected model is downloaded. Models are stored in the `JarvisModels` folder in your user folder. Models you already have in [Jan](https://jan.ai) are found too.
 
+The model picker downloads a fixed version of each model and checks its size and SHA-256 before using it. An interrupted download resumes when you try again, and a file that fails the check is deleted. Downloads connect directly, not through a proxy, and only to public HTTPS addresses.
+
 `scripts\setup-runtime.ps1` without `-RuntimeOnly` also downloads two verified Qwen 3.5 9B files, about 11 GB in total. With `-Vision` it downloads one of them and its image file.
 
 ## Common problems
@@ -31,8 +33,9 @@ Jarvis starts the model server itself when llama.cpp is installed and the select
 | Problem | What to try |
 | --- | --- |
 | PowerShell will not run the setup script | Use the `powershell -ExecutionPolicy Bypass -File` command from the README. It applies to that one run. |
-| A model stays unavailable | Open the model picker and check that it finished downloading, then select it again. |
+| A model stays unavailable | Open the model picker and check that it finished downloading, then select it again. If Jarvis says a file already exists but is not the published one, move that file out of `JarvisModels` and download again. |
 | MiniCPM5 does not start | It needs llama.cpp b12847 or later. Run the runtime setup command from the README again, then restart Jarvis. |
 | The model runs out of memory | Pick a smaller model, close other apps that use the graphics card, or lower the context length in **Diagnostics**. |
 | A document is missing from Knowledge | The Docs list shows each file's status. Scanned PDFs need text recognition first, and old `.doc` files need saving as `.docx`. |
+| Web search says no search was sent | The model behind the search privacy check could not be downloaded. Connect to the internet and try again, or [turn the check off](Reference.md#search-privacy-check). |
 | Search finds only exact words | The search model may not have downloaded. Connect to the internet and sync the folder again. |

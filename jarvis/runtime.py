@@ -4,6 +4,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import queue
 import select
 import threading
@@ -116,6 +117,7 @@ class Result:
     canceled: bool = False
     cancel_close_ms: float | None = None
     tool_calls: list[dict] = field(default_factory=list)
+    first_token_logprobs: list[dict] = field(default_factory=list)
 
     @property
     def usable(self):
@@ -279,6 +281,10 @@ class Runtime:
                 if not recovered:
                     raise
 
+    def choose(self, prompt, letters, *, cancel=None):
+        """Probability of each of *letters* as the whole reply to *prompt*, or None if the backend cannot say."""
+        return None
+
     def _generate_once(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
                        *, tools=None, envelope=None, cancel=None, private_image=False):
         merged = merge_consecutive_user(messages)
@@ -413,6 +419,9 @@ class Runtime:
                         raise KeyboardInterrupt
                 elif kind == "usage":
                     result.usage.update(data)
+                elif kind == "logprobs":
+                    if data and not result.first_token_logprobs:
+                        result.first_token_logprobs = data[0].get("top_logprobs") or []
                 elif kind in {"text", "reasoning"} and data:
                     if not isinstance(data, str):
                         raise JarvisError("Model stream returned a non-text content fragment.")
@@ -490,6 +499,20 @@ class Llama(Runtime):
             body["reasoning_format"] = "deepseek"
         return "/v1/chat/completions", body
 
+    def choose(self, prompt, letters, *, cancel=None):
+        """Read the probabilities of the first token. No recovery is tried: the caller can do without an answer."""
+        mode = Mode(max_tokens=1, temperature=0, top_p=1, top_k=0)
+        path, body = self.request([{"role": "user", "content": prompt}], "fast", mode)
+        body |= {"logprobs": True, "top_logprobs": 20}
+        result = self._exchange(path, body, None, False, None, None, cancel, False)
+        if result.canceled or not result.first_token_logprobs:
+            return None
+        shares = {}
+        for token in result.first_token_logprobs:
+            if (letter := token["token"].strip()) and len(letter) == 1 and letter in letters:
+                shares[letter] = shares.get(letter, 0.0) + math.exp(token["logprob"])
+        return shares
+
     def events(self, response):
         for event in sse(response):
             if event == "[DONE]":
@@ -501,6 +524,8 @@ class Llama(Runtime):
             for choice in frame.get("choices", []):
                 delta = choice.get("delta", {})
                 yield "reasoning", delta.get("reasoning_content")
+                if choice.get("logprobs"):
+                    yield "logprobs", choice["logprobs"].get("content")
                 yield "text", delta.get("content")
                 if "tool_calls" in delta:
                     if not isinstance(delta["tool_calls"], list) or choice.get("index", 0) != 0:

@@ -30,7 +30,10 @@ HISTORY_SUMMARY_TOKENS = 192
 # tokenizer splits numbers into single digits and gives the separators in numbers, dates and hashes a token each.
 # Across 40 samples it never came out below the real count for either model. It overcounts English prose by about
 # 5 to 20 per cent and number-heavy text by up to 2.5 times on MiniCPM5, which keeps several digits in one token.
-_NUMERIC_RUN_RE = re.compile(r"""\s?[^\s"'\[\]{}()<>]*\d[^\s"'\[\]{}()<>]*""")
+# The lookbehind only lets a match start where a word starts. Without it, a long word with no digit, such as minified
+# code, is scanned again from each of its characters.
+_NUMERIC_RUN_RE = re.compile(
+    r"""(?:\s|(?<![^\s"'\[\]{}()<>]))[^\s"'\[\]{}()<>]*\d[^\s"'\[\]{}()<>]*""")
 _PUNCT_RE = re.compile(r"""[!-/:-@\[-`{-~]""")
 _WORD_RE_TOKENS = re.compile(r"[^\W\d_]+")
 _LINE_BREAK_RE = re.compile(r"\n[ \t]*")
@@ -806,6 +809,12 @@ def fit_attachments(
         condensed, _ = extract_priority_lines(raw_text, query=query, max_tokens=text_budget)
         entry = {**meta, text_key: condensed}
         entry_tokens = estimate_json_tokens(entry)
+        # Quotes and line breaks take more room once they are written as JSON, so trim until the entry fits.
+        while used + entry_tokens > max_tokens and text_budget > 10:
+            text_budget = max(10, min(text_budget - 1, text_budget * remaining_budget // entry_tokens))
+            condensed, _ = extract_priority_lines(condensed, query=query, max_tokens=text_budget)
+            entry = {**meta, text_key: condensed}
+            entry_tokens = estimate_json_tokens(entry)
         if used + entry_tokens <= max_tokens:
             fitted.append(entry)
             used += entry_tokens

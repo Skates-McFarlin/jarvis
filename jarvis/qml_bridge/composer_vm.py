@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import time
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
 from ..app_context import ShellContext
+from ..attachments import AttachedFile
 from ..config import JarvisError
 from ..steering import with_steering
 
@@ -31,6 +34,14 @@ _ROLES = (
 _ROLE_IDS = tuple(r["id"] for r in _ROLES)
 # Runs that go on while the user chats.
 _BACKGROUND_KINDS = ("knowledge_sync", "model_switch")
+# How long Send waits for attached files that are still being read. Most are done before the user presses Send.
+_READ_SECONDS = 0.5
+# Ends a message that was sent with files, so the chat shows their names. Their text is never saved.
+_ATTACHED = re.compile(r"\s*\[Attached: [^\n]+\]\s*\Z")
+
+
+def _with_names(text: str, files: list[AttachedFile]) -> str:
+    return f"{text}\n\n[Attached: {', '.join(file.name for file in files)}]".strip() if files else text
 
 
 @QmlElement
@@ -70,7 +81,9 @@ class ComposerVM(QObject):
         self._text: str = ""
         self._mode: str = "auto"
         self._role_preset: str = "admin"
-        self._attachments: list[dict[str, str]] = []
+        self._attachments: list[AttachedFile] = []
+        # The files of each turn sent since Jarvis started, for Edit and Regenerate.
+        self._sent_files: dict[str, list[AttachedFile]] = {}
         self._active_turn_id: str | None = None
         self._editing_turn: int = -1  # saved turn the next send replaces
         self._editing_task: int = -1
@@ -131,7 +144,7 @@ class ComposerVM(QObject):
 
     @Property("QVariantList", notify=attachmentsChanged)
     def attachments(self) -> list[dict[str, str]]:
-        return list(self._attachments)
+        return [{"name": file.name, "path": str(file.path)} for file in self._attachments]
 
     @Property(bool, notify=isBusyChanged)
     def isBusy(self) -> bool:
@@ -155,7 +168,8 @@ class ComposerVM(QObject):
     @Property("QVariantList", notify=queueChanged)
     def queue(self) -> list[dict[str, str]]:
         """Messages that wait for the current run."""
-        return [{"id": item["id"], "text": item["text"], "kind": item["kind"]} for item in self._queue]
+        return [{"id": item["id"], "text": _with_names(item["text"], item["files"]), "kind": item["kind"]}
+                for item in self._queue]
 
     # -- Slots -------------------------------------------------------------
 
@@ -232,18 +246,25 @@ class ComposerVM(QObject):
         if not cleaned:
             return
         p = Path(cleaned)
-        if any(a["path"] == str(p) for a in self._attachments):
+        if any(file.path == p and not file.error for file in self._attachments):
             return
-        self._attachments.append({"name": p.name, "path": str(p)})
+        # Attaching a file that could not be read tries it again.
+        self._set_attachments([*(file for file in self._attachments if file.path != p), AttachedFile(p)])
+
+    def _set_attachments(self, files: list[AttachedFile]) -> None:
+        self._attachments = list(files)
         self.attachmentsChanged.emit()
         self.textChanged.emit()
+
+    def _attach_again(self, files: list[AttachedFile]) -> None:
+        """Put the files of a message that comes back beside any the user has added since."""
+        known = {file.path for file in self._attachments}
+        self._set_attachments(self._attachments + [file for file in files if file.path not in known])
 
     @Slot(int)
     def removeAttachment(self, index: int) -> None:
         if 0 <= index < len(self._attachments):
-            self._attachments.pop(index)
-            self.attachmentsChanged.emit()
-            self.textChanged.emit()
+            self._set_attachments(self._attachments[:index] + self._attachments[index + 1:])
 
     @Slot()
     def send(self) -> None:
@@ -261,23 +282,38 @@ class ComposerVM(QObject):
             return
         if self._refuse_while_loading():
             return
-        if self._attachments:
-            attached_names = ", ".join(a["name"] for a in self._attachments)
-            prompt = f"{prompt}\n\n[Attached: {attached_names}]".strip()
         replaces = self._editing_turn
         if replaces >= 0 and self._refuse_while_busy():
+            return
+        files = self._attachments
+        if self._refuse_unread(files):
             return
 
         # Clear composer immediately for responsive UX
         self._text = ""
-        self._attachments.clear()
-        self.textChanged.emit()
-        self.attachmentsChanged.emit()
+        self._set_attachments([])
         self._stop_editing()
         if replaces < 0 and (self._queue or self._working_runs()):
-            self._enqueue(prompt, kind)
+            self._enqueue(prompt, kind, files)
         else:
-            self._submit(prompt, replaces, edited=True)
+            self._submit(prompt, replaces, edited=True, files=files)
+
+    def _refuse_unread(self, files: list[AttachedFile]) -> bool:
+        """Keep the draft when a file has no text to send, so a message never goes out without its files."""
+        end = time.monotonic() + _READ_SECONDS
+        for file in files:
+            if not file.wait(max(0.0, end - time.monotonic())):
+                self._warn(f"Still reading {file.name}. Send again in a moment.")
+                return True
+            if file.error:
+                self._warn(f"Nothing was sent, because {file.name} could not be read. {file.error} "
+                           "Remove it or attach it again.")
+                return True
+        return False
+
+    def _warn(self, text: str) -> None:
+        if self._app_state is not None:
+            self._app_state.showBanner(text, "warning")
 
     # -- Messages sent while a run works -----------------------------------
 
@@ -297,9 +333,12 @@ class ComposerVM(QObject):
                 return run
         return next((run for run in runs if run.kind == "workspace"), None)
 
-    def _enqueue(self, text: str, kind: str) -> None:
+    def _enqueue(self, text: str, kind: str, files: list[AttachedFile]) -> None:
         run = self._run_to_steer()
-        item = {"id": uuid4().hex, "text": text, "kind": kind, "run_id": run.run_id if run is not None else "",
+        if files:
+            kind = "follow_up"  # A working run takes only text, so files wait for a turn of their own.
+        item = {"id": uuid4().hex, "text": text, "files": files, "kind": kind,
+                "run_id": run.run_id if run is not None else "",
                 "code_edit": run is not None and run.kind == "workspace" and kind == "redirect",
                 "task": self._chat_vm.activeTaskId if self._chat_vm is not None else -1,
                 "mode": _MODE_TO_RUNTIME.get(self._mode, "fast")}
@@ -310,14 +349,14 @@ class ComposerVM(QObject):
         self.queueChanged.emit()
         self._drain_timer.start(0)
 
-    def _take_back(self, message_id: str) -> str | None:
+    def _take_back(self, message_id: str) -> dict[str, Any] | None:
         """Remove a waiting message, unless its run just took it."""
         item = next((item for item in self._queue if item["id"] == message_id), None)
         if item is None or item["offered"] and not self._context.adapter.unsteer(item["run_id"], message_id):
             return None
         self._queue.remove(item)
         self.queueChanged.emit()
-        return item["text"]
+        return item
 
     @Slot(str)
     def removeQueued(self, message_id: str) -> None:
@@ -325,9 +364,11 @@ class ComposerVM(QObject):
 
     @Slot(str)
     def editQueued(self, message_id: str) -> None:
-        text = self._take_back(message_id)
-        if text is not None:
-            self.setText(with_steering(text, [self._text] if self._text.strip() else []))
+        item = self._take_back(message_id)
+        if item is not None:
+            parts = [text for text in (item["text"], self._text) if text.strip()]
+            self.setText("\n\n".join(parts))
+            self._attach_again(item["files"])
 
     @Slot(object)
     def _on_steering_applied(self, event: Any) -> None:
@@ -353,14 +394,16 @@ class ComposerVM(QObject):
     def _on_run_stopped(self, event: Any) -> None:
         """Put the messages that waited for a stopped run back into the composer."""
         self._turn_ended(event.turn_id)
-        waiting = [item["text"] for item in self._queue if item["run_id"] == event.run_id]
-        if waiting:
+        stopped = [item for item in self._queue if item["run_id"] == event.run_id]
+        if stopped:
+            waiting = [item["text"] for item in stopped if item["text"]]
             self._queue = [item for item in self._queue if item["run_id"] != event.run_id]
             self.queueChanged.emit()
             draft = [self._text] if self._text.strip() else []
             # A failed edit has just brought its own text back, and that comes first.
             parts = draft + waiting if self.isEditing else waiting + draft
             self.setText("\n\n".join(parts))
+            self._attach_again([file for item in stopped for file in item["files"]])
         self._drain_timer.start(0)
 
     def _turn_ended(self, turn_id: str) -> None:
@@ -389,7 +432,7 @@ class ComposerVM(QObject):
             if self.follow_code_edit is None or not self.follow_code_edit(item["text"]):
                 self.setText(with_steering(item["text"], [self._text] if self._text.strip() else []))
         elif item["task"] in (-1, self._chat_vm.activeTaskId):
-            self._submit(item["text"], mode=item["mode"])
+            self._submit(item["text"], mode=item["mode"], files=item["files"])
         else:
             self._submit_elsewhere(item)
 
@@ -400,8 +443,16 @@ class ComposerVM(QObject):
         self._turn_tasks[turn_id] = item["task"]
         self._elsewhere.add(turn_id)
         self._chat_vm.show_elsewhere(turn_id)
-        self._context.adapter.submit_turn(self._context.turns, item["task"], item["text"], mode=item["mode"],
-                                          turn_id=turn_id)
+        self._context.adapter.submit_turn(self._context.turns, item["task"],
+                                          _with_names(item["text"], item["files"]), mode=item["mode"],
+                                          turn_id=turn_id, **self._file_args(turn_id, item["files"]))
+
+    def _file_args(self, turn_id: str, files: list[AttachedFile]) -> dict[str, Any]:
+        """What a turn with files needs. It runs no tools: they cannot see the files, and some search the web."""
+        if not files:
+            return {}
+        self._sent_files[turn_id] = files
+        return {"attachments": tuple(file.for_turn() for file in files), "tool_mode": "off"}
 
     def _refuse_while_loading(self) -> bool:
         # The model server is down while it loads; keep the draft so the user can send it after.
@@ -416,8 +467,11 @@ class ComposerVM(QObject):
         self._app_state.showBanner("Wait for the current reply to finish, or stop it, then try again.", "warning")
         return True
 
-    def _submit(self, prompt: str, replaces: int = -1, *, edited: bool = False, mode: str | None = None) -> None:
-        """Send a prompt, as a new version of the saved turn *replaces* when one is given."""
+    def _submit(self, text: str, replaces: int = -1, *, edited: bool = False, mode: str | None = None,
+                files: list[AttachedFile] | None = None) -> None:
+        """Send a message, as a new version of the saved turn *replaces* when one is given."""
+        files = files or []
+        prompt = _with_names(text, files)
         turn_id = uuid4().hex
         self._active_turn_id = turn_id
         branch: dict[str, Any] = {}
@@ -425,7 +479,8 @@ class ComposerVM(QObject):
             try:
                 branch["parent_turn_id"] = self._chat_vm.begin_replacement(prompt, replaces, turn_id, edited=edited)
             except JarvisError as exc:
-                self.setText(prompt)
+                self.setText(text)
+                self._attach_again(files)
                 self._app_state.showBanner(str(exc), "warning")
                 return
 
@@ -449,6 +504,7 @@ class ComposerVM(QObject):
             mode=runtime_mode,
             turn_id=turn_id,
             **branch,
+            **self._file_args(turn_id, files),
         )
 
     @Slot()
@@ -464,6 +520,7 @@ class ComposerVM(QObject):
         if self.isEditing:
             self._stop_editing()
             self.setText("")
+            self._set_attachments([])
 
     @Slot()
     def _stop_editing(self) -> None:
@@ -479,11 +536,28 @@ class ComposerVM(QObject):
 
     @Slot(str, int)
     def _on_edit_failed(self, text: str, replaces: int) -> None:
-        if not self._text.strip():  # keep anything typed since
-            self._on_edit_requested(text, replaces)
+        if not self._text.strip() and not self._attachments:  # keep anything added since
+            # The chat was loaded again, so its messages no longer name the turn that failed.
+            self._edit(text, replaces, self._sent_files.get(self._active_turn_id or "", []))
 
     @Slot(str, int)
     def _on_edit_requested(self, text: str, replaces: int) -> None:
+        self._edit(text, replaces, self._files_of(text, replaces))
+
+    def _files_of(self, prompt: str, saved_turn: int) -> list[AttachedFile]:
+        """The files sent with a message in the open chat, if Jarvis still has them."""
+        for msg in reversed(self._chat_vm.transcriptModel.messages()):
+            if (msg.role == "user" and msg.text == prompt and msg.turn_id in self._sent_files
+                    and (-1 if msg.turn_db_id is None else msg.turn_db_id) == saved_turn):
+                return self._sent_files[msg.turn_id]
+        return []
+
+    def _edit(self, text: str, replaces: int, files: list[AttachedFile]) -> None:
+        if _ATTACHED.search(text):
+            text = _ATTACHED.sub("", text)
+            self._set_attachments(files)
+            if not files:
+                self._warn("Jarvis does not save attached files. Attach them again before you send.")
         self.setText(text)
         self._editing_turn = replaces
         self._editing_task = self._chat_vm.activeTaskId
@@ -505,4 +579,10 @@ class ComposerVM(QObject):
     def _on_regenerate_requested(self, prompt: str, replaces: int) -> None:
         if self._refuse_while_loading() or self._refuse_while_busy():
             return
-        self._submit(prompt, replaces)
+        files = self._files_of(prompt, replaces) if _ATTACHED.search(prompt) else []
+        if files:
+            prompt = _ATTACHED.sub("", prompt)
+        elif _ATTACHED.search(prompt):
+            self._warn("Jarvis does not save attached files. Edit the message and attach them again.")
+            return
+        self._submit(prompt, replaces, files=files)

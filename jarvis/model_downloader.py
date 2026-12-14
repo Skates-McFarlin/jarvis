@@ -1,26 +1,102 @@
 """Resumable background GGUF / mmproj model downloader for Jarvis.
 
 Strict import boundary: this module must never import PySide6 or any GUI toolkit.
-Downloads catalog models from Hugging Face into ~/JarvisModels using atomic .part
-files with HTTP Range resume support and cancellation.
+Downloads catalog models from Hugging Face into ~/JarvisModels using .part files with
+HTTP Range resume support and cancellation. A file gets its final name only after its
+size and SHA-256 match the pin in model_registry. Every connection, redirects included,
+is HTTPS to a public address.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import http.client
 from pathlib import Path
+import socket
 import threading
-from typing import Callable
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from typing import Callable, Iterator
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .config import JarvisError
-from .model_registry import ModelProfile, default_model_dir
+from .model_registry import MODEL_FILE_PINS, ModelFilePin, ModelProfile, default_model_dir
+from .public_http import TLS, public_url, resolve_public
+from .tool_schema import ToolError
 
 
 HF_BASE_URL = "https://huggingface.co"
 _CHUNK_BYTES = 1024 * 512  # 512 KiB
 _USER_AGENT = "Jarvis-Desktop/1.0"
+_CONNECT_SECONDS = 10
+_READ_SECONDS = 30
+_MAX_REDIRECTS = 5
+
+
+class _Canceled(Exception):
+    pass
+
+
+def _connect(host: str) -> socket.socket:
+    """Open TLS to a public address of host, using the addresses that were checked."""
+    for family, kind, protocol, _, address in resolve_public(host, 443):
+        raw = socket.socket(family, kind, protocol)
+        try:
+            raw.settimeout(_CONNECT_SECONDS)
+            raw.connect(address)
+        except OSError:
+            raw.close()
+            continue
+        try:
+            raw.settimeout(_READ_SECONDS)
+            return TLS.wrap_socket(raw, server_hostname=host)
+        except BaseException:
+            raw.close()
+            raise
+    raise OSError(f"Could not connect to {host}.")
+
+
+@contextmanager
+def _open_url(url: str, offset: int) -> Iterator[http.client.HTTPResponse]:
+    """GET url from offset, checking the destination of each redirect before connecting to it."""
+    headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "identity", "Connection": "close"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    for _ in range(_MAX_REDIRECTS + 1):
+        try:
+            url = public_url(url)
+            parsed = urlsplit(url)
+            if parsed.scheme != "https":
+                raise ToolError("destination_denied", "Model downloads require HTTPS.")
+            sock = _connect(parsed.hostname)
+        except ToolError:
+            raise JarvisError("The download was stopped because it led to an address that is not public HTTPS.") from None
+        connection = http.client.HTTPConnection(parsed.netloc)
+        connection.auto_open = False
+        connection.sock = sock
+        try:
+            connection.request("GET", urlunsplit(("", "", parsed.path, parsed.query, "")), headers=headers)
+            with connection.getresponse() as response:
+                if response.status not in {301, 302, 303, 307, 308}:
+                    yield response
+                    return
+                url = urljoin(url, response.getheader("Location", ""))
+        finally:
+            connection.close()
+            sock.close()
+    raise JarvisError("The download was redirected too many times.")
+
+
+def _matches_pin(path: Path, pin: ModelFilePin, cancel_event: threading.Event) -> bool:
+    if path.stat().st_size != pin.size:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK_BYTES * 8):
+            if cancel_event.is_set():
+                raise _Canceled
+            digest.update(chunk)
+    return digest.hexdigest() == pin.sha256
 
 
 @dataclass(frozen=True)
@@ -36,10 +112,13 @@ class ModelDownloadState:
     error: str = ""
     gguf_path: str = ""
     mmproj_path: str = ""
+    verifying: bool = False
 
     @property
     def detail_text(self) -> str:
         if self.status == "downloading":
+            if self.verifying:
+                return "Checking the downloaded file"
             pct = int(round(self.progress * 100))
             dl_gb = self.downloaded_bytes / (1024 ** 3)
             if self.total_bytes > 0:
@@ -90,6 +169,7 @@ class ModelDownloadManager:
         """Start downloading a profile's GGUF (and companion mmproj if configured) in a background thread."""
         if not profile.download_repo or not profile.download_gguf_file:
             raise JarvisError(f"Model {profile.name} does not have a configured download source.")
+        self._local_filenames(profile)  # Refuse a file without a pinned hash before starting.
 
         with self._lock:
             existing = self._states.get(profile.id)
@@ -139,19 +219,21 @@ class ModelDownloadManager:
             except Exception:
                 pass
 
-    def _local_filenames(self, profile: ModelProfile) -> list[tuple[str, Path]]:
-        """Build ordered list of (remote_url, local_target_path) files to download."""
+    def _local_filenames(self, profile: ModelProfile) -> list[tuple[str, Path, ModelFilePin]]:
+        """Build ordered list of (remote_url, local_target_path, pin) files to download."""
         assert profile.download_repo and profile.download_gguf_file
         repo = profile.download_repo.strip("/")
+
+        def target(remote: str, local_name: str) -> tuple[str, Path, ModelFilePin]:
+            pin = MODEL_FILE_PINS.get((repo, remote))
+            if pin is None:
+                raise JarvisError(f"Jarvis has no published checksum for {remote}, so it cannot download it safely.")
+            return f"{HF_BASE_URL}/{repo}/resolve/{pin.revision}/{remote}", self._model_dir / local_name, pin
+
         gguf_local_name = Path(profile.gguf_path).name if profile.gguf_path else profile.download_gguf_file
         if not gguf_local_name.lower().endswith(".gguf"):
             gguf_local_name = profile.download_gguf_file
-        files: list[tuple[str, Path]] = [
-            (
-                f"{HF_BASE_URL}/{repo}/resolve/main/{profile.download_gguf_file}",
-                self._model_dir / gguf_local_name,
-            )
-        ]
+        files = [target(profile.download_gguf_file, gguf_local_name)]
         if profile.download_mmproj_file and profile.capabilities.vision:
             mm_local_name = (
                 Path(profile.mmproj_path).name
@@ -160,111 +242,102 @@ class ModelDownloadManager:
             )
             if not mm_local_name.lower().endswith(".gguf"):
                 mm_local_name = f"mmproj-{profile.id}.gguf"
-            files.append(
-                (
-                    f"{HF_BASE_URL}/{repo}/resolve/main/{profile.download_mmproj_file}",
-                    self._model_dir / mm_local_name,
-                )
-            )
+            files.append(target(profile.download_mmproj_file, mm_local_name))
         return files
+
+    def _fetch_file(
+        self,
+        url: str,
+        dest: Path,
+        pin: ModelFilePin,
+        cancel_event: threading.Event,
+        report: Callable[..., None],
+    ) -> None:
+        """Download one file to dest, or raise and leave dest untouched."""
+        if dest.is_file() and dest.stat().st_size > 0:
+            report(pin.size, verifying=True)
+            if not _matches_pin(dest, pin, cancel_event):
+                raise JarvisError(f"{dest} already exists but is not the published file. Move it aside, then try again.")
+            return
+
+        part_path = Path(f"{dest}.part")
+        done = part_path.stat().st_size if part_path.is_file() else 0
+        if done > pin.size:
+            done = 0
+        if done < pin.size:
+            with _open_url(url, done) as resp:
+                if resp.status == 206 and done:
+                    if resp.getheader("Content-Range", "") != f"bytes {done}-{pin.size - 1}/{pin.size}":
+                        raise JarvisError(f"The server sent the wrong part of {dest.name}. Try again later.")
+                elif resp.status == 200:
+                    done = 0
+                    if resp.length is not None and resp.length != pin.size:
+                        raise JarvisError(f"The server offered a different file from the published {dest.name}.")
+                else:
+                    raise JarvisError(f"The server could not provide {dest.name} (HTTP {resp.status}).")
+
+                report(done)
+                last_report = done
+                with part_path.open("ab" if done else "wb") as handle:
+                    while True:
+                        if cancel_event.is_set():
+                            raise _Canceled
+                        chunk = resp.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        done += len(chunk)
+                        if done > pin.size:
+                            break
+                        handle.write(chunk)
+                        if done - last_report >= 2 * 1024 * 1024:
+                            last_report = done
+                            report(done)
+
+        # A dropped connection ends the read without an error. Keep the partial file so a retry resumes.
+        if done < pin.size:
+            raise JarvisError(f"The download of {dest.name} was interrupted. Try again to resume it.")
+        report(pin.size, verifying=True)
+        if done > pin.size or not _matches_pin(part_path, pin, cancel_event):
+            # Resuming from bad bytes can never succeed.
+            part_path.unlink()
+            raise JarvisError(f"{dest.name} did not match its published SHA-256, so it was deleted. Try again.")
+        part_path.replace(dest)
 
     def _run_download(self, profile: ModelProfile, cancel_event: threading.Event) -> None:
         try:
             self._model_dir.mkdir(parents=True, exist_ok=True)
             targets = self._local_filenames(profile)
+            total = sum(pin.size for _, _, pin in targets)
+            finished = 0
 
-            # Estimate total bytes across all files (fallback to profile estimates until Content-Length is known).
-            file_totals: list[int] = [0] * len(targets)
-            file_done: list[int] = [0] * len(targets)
-
-            for idx, (url, dest) in enumerate(targets):
+            # The weights come last, because a model counts as downloaded once they are in place.
+            for url, dest, pin in reversed(targets):
                 if cancel_event.is_set():
-                    self._emit_state(ModelDownloadState(model_id=profile.id, status="canceled"))
-                    return
+                    raise _Canceled
 
-                if dest.is_file() and dest.stat().st_size > 0:
-                    size = dest.stat().st_size
-                    file_totals[idx] = size
-                    file_done[idx] = size
-                    continue
+                def report(done: int, *, verifying: bool = False) -> None:
+                    self._emit_state(
+                        ModelDownloadState(
+                            model_id=profile.id,
+                            status="downloading",
+                            downloaded_bytes=finished + done,
+                            total_bytes=total,
+                            progress=min(0.99, (finished + done) / total),
+                            current_file=dest.name,
+                            verifying=verifying,
+                        )
+                    )
 
-                part_path = Path(f"{dest}.part")
-                existing_bytes = part_path.stat().st_size if part_path.is_file() else 0
-                headers = {"User-Agent": _USER_AGENT}
-                if existing_bytes > 0:
-                    headers["Range"] = f"bytes={existing_bytes}-"
-
-                req = Request(url, headers=headers)
-                try:
-                    resp = urlopen(req, timeout=30)
-                except HTTPError as exc:
-                    if exc.code == 416 and existing_bytes > 0:
-                        # Range not satisfiable usually means the partial file is already complete.
-                        part_path.replace(dest)
-                        size = dest.stat().st_size
-                        file_totals[idx] = size
-                        file_done[idx] = size
-                        continue
-                    raise
-
-                with resp:
-                    status_code = getattr(resp, "status", 200)
-                    content_length = int(resp.headers.get("Content-Length") or 0)
-                    if status_code == 206 and existing_bytes > 0:
-                        file_total = existing_bytes + content_length
-                        open_mode = "ab"
-                    else:
-                        existing_bytes = 0
-                        file_total = content_length
-                        open_mode = "wb"
-
-                    file_totals[idx] = file_total
-                    file_done[idx] = existing_bytes
-
-                    # Estimate remaining files' sizes if not yet fetched so overall progress is smooth.
-                    est_total = sum(file_totals)
-                    if idx == 0 and len(targets) > 1 and file_totals[1] == 0:
-                        est_total += max(0, profile.estimated_mmproj_mib * 1024 * 1024)
-
-                    last_emit_bytes = existing_bytes
-                    with part_path.open(open_mode) as handle:
-                        while True:
-                            if cancel_event.is_set():
-                                self._emit_state(ModelDownloadState(model_id=profile.id, status="canceled"))
-                                return
-                            chunk = resp.read(_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            handle.write(chunk)
-                            file_done[idx] += len(chunk)
-                            if file_done[idx] - last_emit_bytes >= 2 * 1024 * 1024:
-                                last_emit_bytes = file_done[idx]
-                                done_all = sum(file_done)
-                                prog = min(0.99, done_all / est_total) if est_total > 0 else 0.0
-                                self._emit_state(
-                                    ModelDownloadState(
-                                        model_id=profile.id,
-                                        status="downloading",
-                                        downloaded_bytes=done_all,
-                                        total_bytes=est_total,
-                                        progress=prog,
-                                        current_file=dest.name,
-                                    )
-                                )
-
-                # A dropped connection ends the read without an error. Keep the partial file so a retry resumes.
-                if file_total and file_done[idx] != file_total:
-                    raise JarvisError(f"The download of {dest.name} was interrupted. Try again to resume it.")
-                part_path.replace(dest)
+                self._fetch_file(url, dest, pin, cancel_event, report)
+                finished += pin.size
 
             gguf_dest = targets[0][1]
             mmproj_dest = targets[1][1] if len(targets) > 1 else None
-            total_done = sum(p.stat().st_size for _, p in targets if p.is_file())
             completed_state = ModelDownloadState(
                 model_id=profile.id,
                 status="completed",
-                downloaded_bytes=total_done,
-                total_bytes=total_done,
+                downloaded_bytes=total,
+                total_bytes=total,
                 progress=1.0,
                 current_file=gguf_dest.name,
                 gguf_path=str(gguf_dest),
@@ -276,19 +349,14 @@ class ModelDownloadManager:
                 except Exception:
                     pass
             self._emit_state(completed_state)
-        except (HTTPError, URLError, OSError, JarvisError) as exc:
-            self._emit_state(
-                ModelDownloadState(
-                    model_id=profile.id,
-                    status="failed",
-                    error=str(exc),
-                )
-            )
+        except _Canceled:
+            self._emit_state(ModelDownloadState(model_id=profile.id, status="canceled"))
+        except http.client.HTTPException:
+            self._fail(profile.id, "The connection to the model server was interrupted. Try again to resume.")
+        except (OSError, JarvisError) as exc:
+            self._fail(profile.id, str(exc))
         except Exception as exc:
-            self._emit_state(
-                ModelDownloadState(
-                    model_id=profile.id,
-                    status="failed",
-                    error=f"Unexpected download error: {exc}",
-                )
-            )
+            self._fail(profile.id, f"Unexpected download error: {exc}")
+
+    def _fail(self, model_id: str, error: str) -> None:
+        self._emit_state(ModelDownloadState(model_id=model_id, status="failed", error=error))

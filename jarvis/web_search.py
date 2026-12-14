@@ -31,6 +31,7 @@ STOP_WORDS = set("about after answer are can could current find for from has hav
 class SearchSettings(Strict):
     provider: Literal["auto", "exa", "brave", "fixture", "off"] = "auto"
     automatic: bool = True
+    privacy_check: bool = True
     max_queries: int = Field(default=2, ge=1, le=2)
     max_fetches: int = Field(default=5, ge=1, le=5)
     timeout_seconds: float = Field(default=12, gt=0, le=60)
@@ -346,7 +347,7 @@ def primary_score(url, query_terms):
 
 
 class WebSearch:
-    def __init__(self, config, *, provider=None, transport=None, clock=None, system_one=None):
+    def __init__(self, config, *, provider=None, transport=None, clock=None):
         try:
             self.settings = SearchSettings.model_validate(config.search)
         except ValidationError:
@@ -355,7 +356,6 @@ class WebSearch:
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.transport = transport or PublicHTTP()
         self.provider = provider
-        self.system_one = system_one
         if provider is None and self.name == "brave":
             self.provider = BraveSearch(config.credentials)
         elif provider is None and self.name == "exa":
@@ -368,28 +368,12 @@ class WebSearch:
             self.provider = self.transport = FixtureWeb(data)
             self.clock = clock or (lambda: data["retrieved_at"])
 
-    def lookup(self, queries, cancel=None, *, system_one=None, on_event=None, task_id=None, run_id=None):
+    def lookup(self, queries, cancel=None):
         check_cancel(cancel)
         if self.provider is None:
             return Lookup("unavailable", self.name, issues=("provider_disabled",))
         if len(queries) > self.settings.max_queries:
             raise ToolError("query_budget", "Supply fewer public queries for this search configuration.")
-        active_sys1 = system_one if system_one is not None else self.system_one
-        if active_sys1 is not None:
-            from .system_one import screen_private_query
-            for query in queries:
-                screen = screen_private_query(
-                    query,
-                    active_sys1,
-                    on_event=on_event,
-                    task_id=task_id,
-                    run_id=run_id,
-                )
-                if screen.blocked:
-                    raise ToolError(
-                        "private_query",
-                        "System One privacy gate blocked this query as potentially private or confidential.",
-                    )
         started = time.monotonic()
         budget = FetchBudget(self.settings, started + self.settings.timeout_seconds)
         hits, issues, sources = {}, [], {}

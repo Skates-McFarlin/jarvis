@@ -129,8 +129,6 @@ class HeadlessAdapter:
     def __init__(self, controller):
         self.controller = controller
 
-    def set_system_one(self, classifier):
-        self.controller.set_system_one(classifier)
 
 
 def run_headless(config, state, start, *, as_json=False, model=True):

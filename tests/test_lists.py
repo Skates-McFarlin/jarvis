@@ -216,7 +216,9 @@ class ListTurnTests(unittest.TestCase):
 
     def make(self, toml="", runtime=None, web=None):
         tmp = Path(self.tmp.name)
-        base = Path("jarvis.toml").read_text(encoding="utf-8")
+        # The search privacy check downloads its model, so these turns run without it.
+        base = Path("jarvis.toml").read_text(encoding="utf-8").replace("privacy_check = true",
+                                                                                   "privacy_check = false")
         (tmp / "jarvis.toml").write_text(base + "\n" + toml, encoding="utf-8")
         config = Config.load(tmp / "jarvis.toml")
         state = State(config.state_dir / "state.db", config.project)

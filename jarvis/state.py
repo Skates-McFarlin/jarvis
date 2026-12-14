@@ -90,26 +90,6 @@ CREATE TABLE IF NOT EXISTS model_registry_meta (
 );
 """
 
-_SYSTEM_ONE_AUDIT_SCHEMA = """
-CREATE TABLE IF NOT EXISTS system_one_audit (
-    id INTEGER PRIMARY KEY,
-    project TEXT NOT NULL REFERENCES projects(name),
-    task_id INTEGER REFERENCES tasks(id),
-    run_id TEXT,
-    gate TEXT NOT NULL,
-    query_type TEXT NOT NULL,
-    verdict TEXT NOT NULL,
-    confidence REAL NOT NULL,
-    latency_ms REAL NOT NULL,
-    fallback INTEGER NOT NULL DEFAULT 0 CHECK(fallback IN (0, 1)),
-    context_redacted TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_system_one_audit_project ON system_one_audit(project, id DESC);
-"""
-
-
 def validate_state(state: dict) -> None:
     if not isinstance(state, dict) or set(state) - set(STATE_FIELDS):
         raise JarvisError("State must be an object with only the documented task fields.")
@@ -137,7 +117,7 @@ class State:
             db.executescript(_PLAN_MODE_SCHEMA)
             db.executescript(_STOP_CHECKS_SCHEMA)
             db.executescript(_MODEL_REGISTRY_SCHEMA)
-            db.executescript(_SYSTEM_ONE_AUDIT_SCHEMA)
+            db.execute("DROP TABLE IF EXISTS system_one_audit")  # The log of a removed feature.
             db.executescript(SUGGESTIONS_SCHEMA)
             ensure_suggestion_columns(db)
         with self.transaction("BEGIN IMMEDIATE") as db:
@@ -199,51 +179,6 @@ class State:
                 (self.project, limit),
             ).fetchall()
             return [dict(row) | {"recoverable": bool(row["recoverable"])} for row in rows]
-
-    def log_system_one_audit(
-        self,
-        *,
-        gate: str,
-        query_type: str,
-        verdict: str,
-        confidence: float,
-        latency_ms: float,
-        fallback: bool,
-        context_redacted: str,
-        detail: str = "",
-        task_id: int | None = None,
-        run_id: str | None = None,
-    ) -> int:
-        with self.transaction("BEGIN IMMEDIATE") as db:
-            return db.execute(
-                """INSERT INTO system_one_audit(
-                       project, task_id, run_id, gate, query_type, verdict,
-                       confidence, latency_ms, fallback, context_redacted, detail
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    self.project,
-                    task_id,
-                    run_id,
-                    str(gate),
-                    str(query_type),
-                    str(verdict),
-                    float(confidence),
-                    float(latency_ms),
-                    int(bool(fallback)),
-                    str(context_redacted),
-                    str(detail),
-                ),
-            ).lastrowid
-
-    def system_one_audits(self, limit: int = 100) -> list[dict]:
-        with self.transaction("BEGIN") as db:
-            rows = db.execute(
-                """SELECT id, task_id, run_id, gate, query_type, verdict, confidence,
-                          latency_ms, fallback, context_redacted, detail, created_at
-                   FROM system_one_audit WHERE project=? ORDER BY id DESC LIMIT ?""",
-                (self.project, limit),
-            ).fetchall()
-            return [dict(row) | {"fallback": bool(row["fallback"])} for row in rows]
 
     def permission_records(self, limit: int = 100) -> list[dict]:
         with self.transaction("BEGIN") as db:
@@ -484,7 +419,7 @@ class State:
                            (task_id,))
             # One statement removes every branch row, so parent links never point at a missing turn.
             for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
-                          "permission_records", "workflow_runs", "system_one_audit", "plan_mode", "stop_checks"):
+                          "permission_records", "workflow_runs", "plan_mode", "stop_checks"):
                 db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             db.execute("UPDATE tasks SET source_id=NULL WHERE source_id=?", (task_id,))
             db.execute("DELETE FROM tasks WHERE id=?", (task_id,))

@@ -56,7 +56,7 @@ class Config:
     search: dict = field(default_factory=dict)
     vision: dict = field(default_factory=dict)
     voice: dict = field(default_factory=dict)
-    system_one: dict = field(default_factory=dict)
+    decisions: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     overlay: dict = field(default_factory=dict)
@@ -91,7 +91,7 @@ class Config:
             local.get("search", {}),
             local.get("vision", {}),
             local.get("voice", {}),
-            local.get("system_one", {}),
+            local.get("decisions", {}),
             local.get("diagnostics", {}),
             local.get("memory", {}),
             local.get("overlay", {}),
@@ -106,6 +106,8 @@ class Config:
             raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
         if not isinstance(config.memory.get("suggestions", True), bool):
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
+        if any(not isinstance(value, bool) for value in config.decisions.values()):
+            raise JarvisError("Set each [decisions] entry to true or false in TOML.")
         if not isinstance(config.overlay.get("hotkey", ""), str):
             raise JarvisError('Set [overlay] hotkey to a key combination such as "Ctrl+Alt+J", or "off", in TOML.')
         if not isinstance(config.skills.get("root", ""), str):

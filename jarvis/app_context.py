@@ -41,7 +41,6 @@ class ShellContext:
     core: Core | None = None
     turns: Turns | None = None
     governor: ResourceGovernor | None = None
-    system_one: Any | None = None
     model_registry: ModelRegistry | None = None
     model_switcher: ModelSwitcher | None = None
     model_downloader: ModelDownloadManager | None = None
@@ -83,7 +82,6 @@ class ShellContext:
         state: State | None = None,
         adapter: QtRuntimeAdapter | None = None,
         governor: ResourceGovernor | None = None,
-        system_one: Any | None = None,
         model_registry: ModelRegistry | None = None,
         model_switcher: ModelSwitcher | None = None,
         model_downloader: ModelDownloadManager | None = None,
@@ -99,23 +97,16 @@ class ShellContext:
             if governor is not None
             else ResourceGovernor(hardware=_initial_host_hardware())
         )
-        resolved_system_one = system_one
-        if resolved_system_one is None:
-            resolved_system_one = getattr(resolved_governor, "system_one", None)
-        if resolved_system_one is None:
-            from .system_one import SystemOneClassifier
-            resolved_system_one = SystemOneClassifier.from_app_config(config, state=resolved_state)
-        resolved_governor.register_system_one(resolved_system_one)
         resolved_runtime = runtime
         if resolved_runtime is None and create_runtime:
             resolved_runtime = make_runtime(config, config.backend)
         resolved_core = (
-            Core(config, resolved_state, resolved_runtime, governor=resolved_governor, system_one=resolved_system_one)
+            Core(config, resolved_state, resolved_runtime, governor=resolved_governor)
             if resolved_runtime is not None
             else None
         )
         resolved_turns = (
-            Turns(config, resolved_state, resolved_runtime, governor=resolved_governor, system_one=resolved_system_one)
+            Turns(config, resolved_state, resolved_runtime, governor=resolved_governor)
             if resolved_runtime is not None
             else None
         )
@@ -128,14 +119,11 @@ class ShellContext:
             else QtRuntimeAdapter(
                 state=resolved_state,
                 governor=resolved_governor,
-                system_one=resolved_system_one,
                 auto_connect_quit=auto_connect_quit,
             )
         )
         if adapter is not None and getattr(resolved_adapter.controller, "governor", None) is None:
             resolved_adapter.controller.governor = resolved_governor
-        if adapter is not None and getattr(resolved_adapter.controller, "system_one", None) is None:
-            resolved_adapter.set_system_one(resolved_system_one)
         resolved_registry = (
             model_registry
             if model_registry is not None
@@ -156,7 +144,6 @@ class ShellContext:
             core=resolved_core,
             turns=resolved_turns,
             governor=resolved_governor,
-            system_one=resolved_system_one,
             model_registry=resolved_registry,
             model_switcher=model_switcher,
             model_downloader=resolved_downloader,

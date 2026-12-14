@@ -276,7 +276,7 @@ def _collect_config_summary(config: Any) -> dict[str, Any]:
         "search": dict(getattr(config, "search", {}) or {}),
         "vision": dict(getattr(config, "vision", {}) or {}),
         "voice": dict(getattr(config, "voice", {}) or {}),
-        "system_one": dict(getattr(config, "system_one", {}) or {}),
+        "decisions": dict(getattr(config, "decisions", {}) or {}),
         "diagnostics": request_dump_summary(config),
     }
 
@@ -344,7 +344,6 @@ def _collect_state_sections(state: Any) -> dict[str, Any]:
         "permission_records": state.permission_records(limit=100),
         "uncertain_tool_writes": state.uncertain_tool_writes(),
         "errors": state.error_events(limit=100),
-        "system_one_audits": state.system_one_audits(limit=200) if hasattr(state, "system_one_audits") else [],
     }
 
 
@@ -356,7 +355,6 @@ def export_diagnostic_bundle(
     settings: Mapping[str, Any] | None = None,
     recovery_report: Any | None = None,
     governor: Any | None = None,
-    system_one: Any | None = None,
     extra_logs: Mapping[str, Any] | None = None,
     redact_content: bool = True,
     extra_paths: Sequence[tuple[str, Path | str | None]] = (),
@@ -406,8 +404,6 @@ def export_diagnostic_bundle(
             "uncertain_tool_writes": state_data["uncertain_tool_writes"],
         }
         sections["errors.json"] = state_data["errors"]
-        if state_data.get("system_one_audits"):
-            sections["system_one_audits.json"] = state_data["system_one_audits"]
 
     if settings is not None:
         sections["settings.json"] = dict(settings)
@@ -426,14 +422,6 @@ def export_diagnostic_bundle(
             ]
         sections["governor.json"] = gov_payload
 
-    if system_one is not None and hasattr(system_one, "status"):
-        sys1_status = system_one.status()
-    elif governor is not None and getattr(governor, "system_one", None) is not None and hasattr(governor.system_one, "status"):
-        sys1_status = governor.system_one.status()
-    else:
-        sys1_status = {"status": "unavailable", "available": False, "loaded": False, "device": "cpu", "n_gpu_layers": 0}
-    sections["system_one.json"] = sys1_status
-
     if extra_logs:
         sections["extra_logs.json"] = dict(extra_logs)
 
@@ -444,7 +432,6 @@ def export_diagnostic_bundle(
         "platform": platform.platform(),
         "redact_content": bool(redact_content),
         "screen_audits_excluded": screen_audits_excluded,
-        "system_one": sys1_status.get("status", "unavailable"),
         "files": sorted(["manifest.json", *sections.keys()]),
     }
 

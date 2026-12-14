@@ -583,66 +583,9 @@ class ResourceGovernor:
         self._failed_profile_ids: set[str] = set()
         self._history: list[GovernorDecision] = []
         self._turn_idle_listeners: list[Callable[[], None]] = []
-        self._auxiliary_models: dict[str, Any] = {}
         # Context of the model server the model switcher started; None while no switcher manages one.
         self._server_context: int | None = None
         self._active_profile: RuntimeProfile = self.select_profile(self._hardware, self._workload)
-
-    def register_auxiliary_model(self, slot: str, model: Any | None) -> None:
-        """Register an optional CPU-only auxiliary model slot (e.g. 'system_one')."""
-        with self._lock:
-            if model is None:
-                self._auxiliary_models.pop(slot, None)
-            else:
-                self._auxiliary_models[slot] = model
-
-    def register_system_one(self, classifier: Any | None) -> None:
-        """Register or clear the optional CPU-only System One classifier slot."""
-        self.register_auxiliary_model("system_one", classifier)
-
-    @property
-    def system_one(self) -> Any | None:
-        with self._lock:
-            return self._auxiliary_models.get("system_one")
-
-    def unload_auxiliary_under_pressure(self, *, available_ram_mib: int | None = None) -> list[str]:
-        """Unload registered auxiliary CPU models when RAM is tight or after an OOM failure."""
-        with self._lock:
-            items = list(self._auxiliary_models.items())
-            ram_avail = (
-                available_ram_mib
-                if available_ram_mib is not None
-                else (self._hardware.ram_available_mib if self._hardware.ram_available_mib > 0 else None)
-            )
-        unloaded: list[str] = []
-        for slot, model in items:
-            try:
-                fn = getattr(model, "unload_for_memory_pressure", None)
-                if callable(fn):
-                    if fn(available_ram_mib=ram_avail):
-                        unloaded.append(slot)
-                elif hasattr(model, "unload") and callable(model.unload):
-                    if model.unload():
-                        unloaded.append(slot)
-            except Exception:
-                pass
-        return unloaded
-
-    def check_auxiliary_idle_unload(self, *, now: float | None = None) -> list[str]:
-        """Unload idle auxiliary CPU models between turns."""
-        with self._lock:
-            if self._active_turns:
-                return []
-            items = list(self._auxiliary_models.items())
-        unloaded: list[str] = []
-        for slot, model in items:
-            try:
-                fn = getattr(model, "unload_if_idle", None)
-                if callable(fn) and fn(now=now):
-                    unloaded.append(slot)
-            except Exception:
-                pass
-        return unloaded
 
     @property
     def hardware(self) -> HardwareProfile:
@@ -968,8 +911,6 @@ class ResourceGovernor:
         reason: str = "",
     ) -> tuple[GovernorDecision | None, RuntimeProfile | None]:
         """Step down immediately after an aborted inference failure so recovery can proceed safely."""
-        if failure_code == "ram_oom":
-            self.unload_auxiliary_under_pressure(available_ram_mib=0)
         with self._lock:
             self._failed_profile_ids.add(self._active_profile.id)
             fallback = self.select_fallback_profile(failure_code, current_profile=self._active_profile)
@@ -1077,8 +1018,6 @@ class ResourceGovernor:
                 listener()
             except Exception:
                 pass
-        if not self._active_turns:
-            self.check_auxiliary_idle_unload()
         return decision
 
     def apply_pending_if_idle(self) -> GovernorDecision | None:
@@ -1145,16 +1084,6 @@ class ResourceGovernor:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            aux_status: dict[str, Any] = {}
-            for slot, model in self._auxiliary_models.items():
-                if hasattr(model, "status") and callable(model.status):
-                    try:
-                        aux_status[slot] = model.status()
-                    except Exception:
-                        aux_status[slot] = {"status": "unavailable"}
-                else:
-                    aux_status[slot] = {"status": "registered"}
-            system_one_status = aux_status.get("system_one", {"status": "unavailable", "available": False, "loaded": False})
             return {
                 "hardware": self._hardware.to_dict(),
                 "workload": asdict(self._workload),
@@ -1168,6 +1097,4 @@ class ResourceGovernor:
                 "active_turn_count": len(self._active_turns),
                 "validated_profile_count": len(self.validated_profiles()),
                 "history_count": len(self._history),
-                "system_one": system_one_status,
-                "auxiliary_models": aux_status,
             }

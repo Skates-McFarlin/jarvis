@@ -109,7 +109,7 @@ class ListSteps:
         if not args.query:
             raise ToolError("invalid_arguments", "Say what to find, such as 'donut shops in Leeds'.")
         query = public_queries([args.query])[0]
-        self.flow.screen_queries([query], attempt.task["id"])
+        self.flow.screen_queries([query])
         web = self.flow.web_search()
         if web.provider is None:
             raise ToolError("web_unavailable", "Web search is turned off, so Jarvis cannot find organisations.")

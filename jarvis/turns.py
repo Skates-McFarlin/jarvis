@@ -20,11 +20,13 @@ from .context_budget import (
     estimate_messages_tokens,
 )
 from .core import Core, make_system, message
+from .decisions import Decisions
 from .guidance import list_skills, select_skills, skill_text
 from .knowledge import Knowledge
 from .plan_mode import PlanRun
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .public_http import check_cancel
+from .query_privacy import privacy_check
 from .request_dump import request_scope
 from .routing import RoutingDecision, capability_question, classify_request, list_tool
 from .runtime import Result, turn_time_limit
@@ -35,12 +37,13 @@ from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
-from .web_route import EXPLICIT, WebRoute, route_web
+from .web_route import EXPLICIT, PRIVACY_CHECK_UNAVAILABLE, WebRoute, route_web
 from .web_search import Lookup, resolve_provider
 
 
 PUBLIC_CLARIFICATION = ("No live lookup took place. Give me a standalone public query without local or private "
                         "details, or use an offline turn.")
+REFUSALS = {"private_query": PUBLIC_CLARIFICATION, "privacy_check_unavailable": PRIVACY_CHECK_UNAVAILABLE}
 CAPABILITY_LABEL = ("Reference: features Jarvis can run (do not describe unless the user asks what Jarvis can do; "
                     "never repeat completed actions)")
 WEB_FEATURE = "Web search: Jarvis searches the public web for requests to look up or verify current facts."
@@ -285,11 +288,10 @@ def source_date(source):
 
 class Turns:
     def __init__(self, config, state, runtime, *, web=None, screen=None, governor=None,
-                 system_one=None, on_recovery=None, backend_recover=None):
+                 on_recovery=None, backend_recover=None):
         self.config, self.state, self.runtime, self.web = config, state, runtime, web
         self.screen = screen
         self.governor = governor
-        self.system_one = system_one
         self.on_recovery = on_recovery
         self.backend_recover = backend_recover
         self.last_routing: RoutingDecision | None = None
@@ -298,13 +300,6 @@ class Turns:
         self.active_model_profile = None
         # True unless the last turn was plain chat that read no web page, tool output, document or attachment.
         self.last_turn_untrusted = True
-
-    def _active_system_one(self):
-        if self.system_one is not None:
-            return self.system_one
-        if self.governor is not None:
-            return getattr(self.governor, "system_one", None)
-        return None
 
     def _sync_governor_between_turns(self):
         if self.governor is None or self.governor.is_turn_active:
@@ -391,18 +386,17 @@ class Turns:
             guidance = skill_text(chosen)
             if chosen and on_event is not None and hasattr(on_event, "phase_changed"):
                 on_event.phase_changed("Reading skills", ", ".join(skill.name for skill in chosen))
-        active_sys1 = self._active_system_one()
         if run is not None and "call" in run:
             # The model chose this tool before the turn stopped. Continue there instead of asking it again.
             if on_status is not None:
                 on_status("Continuing")
-            return ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
+            return ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
                             confirm=confirm, run=run, guidance=guidance).resume(
                 task_id, text, mode, callback, cancel=cancel, on_budget=record_budget, parent_turn_id=parent_turn_id)
         allowed_tools = set(TOOLS)
         tool_flow = None
         if tool_mode != "off" and not screenshot:
-            tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event, system_one=active_sys1,
+            tool_flow = ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
                                  confirm=confirm, run=run, guidance=guidance)
             if self.state is not None and task_id is not None:
                 try:
@@ -439,9 +433,9 @@ class Turns:
             search_automatic=self.config.search.get("automatic", True),
             tool_mode=tool_mode,
             workspace_active=workspace_active,
-            system_one=active_sys1,
-            on_event=on_event,
-            task_id=task_id,
+            privacy=privacy_check(self.config),
+            knowledge_matches=knowledge_matches,
+            decisions=Decisions.of(self.config, "routing", self.runtime, cancel=cancel),
         )
         self.last_routing = decision
         self.last_budget_plan = None
@@ -466,7 +460,7 @@ class Turns:
             route = decision.web_route or route_web(
                 text, online=False if evidence_query is not None else online, supplied=public_queries,
                 local_input=local_input, automatic=self.config.search.get("automatic", True),
-                system_one=active_sys1, on_event=on_event, task_id=task_id,
+                privacy=privacy_check(self.config),
             )
         if on_route is not None:
             on_route()
@@ -478,9 +472,10 @@ class Turns:
             if on_speech and isinstance(reply, WebTurn) and not reply.canceled:
                 on_speech(reply.spoken_text)
             return reply
-        if route.reason == "private_query":
-            return self.emit_web(WebTurn(text=PUBLIC_CLARIFICATION, spoken_text=PUBLIC_CLARIFICATION,
-                                         route=route.reason, finish_reason="stop"), callback)
+        if route.reason in REFUSALS:
+            refusal = REFUSALS[route.reason]
+            return self.emit_web(WebTurn(text=refusal, spoken_text=refusal, route=route.reason,
+                                         finish_reason="stop"), callback)
         offline = route.reason == "offline"
         if on_status is not None:
             on_status("Thinking")
@@ -494,7 +489,7 @@ class Turns:
         reply = None
         if tool_mode != "off" and effective_evidence_query is None:
             flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
-                                         system_one=active_sys1, confirm=confirm, run=run, guidance=guidance)
+                                         confirm=confirm, run=run, guidance=guidance)
             reply = flow.ask(
                 task_id, text, resolved_mode, tool_mode or "envelope", callback,
                 cancel=cancel, route=decision.tool_route, on_budget=record_budget,
@@ -507,7 +502,6 @@ class Turns:
                 self.state,
                 self.runtime,
                 governor=self.governor,
-                system_one=active_sys1,
                 on_recovery=self.on_recovery,
                 backend_recover=self.backend_recover,
                 capabilities=capability_note(self.config.search.get("provider", "auto"),
@@ -559,16 +553,16 @@ class Turns:
     def answer_web(self, task_id, text, mode, route, on_text, cancel, on_status=None, *, on_event=None,
                    on_budget=None, run=None):
         start = time.monotonic()
-        flow = ToolFlow(self.config, self.state, self.runtime, web=self.web, on_event=on_event,
-                        system_one=self._active_system_one())
+        flow = ToolFlow(self.config, self.state, self.runtime, web=self.web, on_event=on_event)
         task, _, _, _ = self.state.snapshot(task_id, 0)
         try:
             lookup = flow.lookup_web(json.dumps({"queries": route.queries}), task_id=task_id,
                                      reason=route.reason, cancel=cancel)
         except ToolError as exc:
-            if exc.code == "private_query":
-                return self.emit_web(WebTurn(text=PUBLIC_CLARIFICATION, spoken_text=PUBLIC_CLARIFICATION,
-                                             route="private_query", finish_reason="stop"), on_text)
+            if exc.code in REFUSALS:
+                refusal = REFUSALS[exc.code]
+                return self.emit_web(WebTurn(text=refusal, spoken_text=refusal, route=exc.code,
+                                             finish_reason="stop"), on_text)
             raise
         if run is not None:
             allowed = flow.allowed(task["role"])

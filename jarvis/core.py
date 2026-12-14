@@ -42,7 +42,6 @@ from .routing import normalize_interaction_mode
 from .runtime import Runtime, RuntimeRecoveryEvent, cut_off_text
 from .session_state import draft_root, session_state
 from .state import State, _UNSET
-from .system_one import filter_retrieved_evidence
 
 
 def message(role, content):
@@ -116,7 +115,6 @@ class Core:
         runtime: Runtime,
         *,
         governor=None,
-        system_one=None,
         on_recovery=None,
         backend_recover=None,
         max_recovery_attempts: int = 2,
@@ -128,7 +126,6 @@ class Core:
         # Skills loaded for this request. They go in the turn note, so the system message stays the same.
         self.guidance = guidance
         self.governor = governor
-        self.system_one = system_one
         self.on_recovery = on_recovery
         self.backend_recover = backend_recover
         self.max_recovery_attempts = max(0, int(max_recovery_attempts))
@@ -136,13 +133,6 @@ class Core:
         self.last_recovery: RuntimeRecoveryEvent | None = None
         self.recovery_history: list[RuntimeRecoveryEvent] = []
         self.active_model_profile = None
-
-    def _active_system_one(self):
-        if self.system_one is not None:
-            return self.system_one
-        if self.governor is not None:
-            return getattr(self.governor, "system_one", None)
-        return None
 
     def _record_recovery(self, event: RuntimeRecoveryEvent, *, task_id: int | None = None, on_event=None) -> None:
         self.last_recovery = event
@@ -218,15 +208,6 @@ class Core:
             durable = memory.prompt_facts(db, frozen=True)
             evidence = section_evidence(knowledge.search(db, evidence_query)) if knowledge else {}
             evidence_roots = knowledge.evidence_roots(db) if knowledge and on_evidence else None
-        if knowledge and evidence:
-            active_sys1 = self._active_system_one()
-            if active_sys1 is not None:
-                evidence = filter_retrieved_evidence(
-                    evidence_query or text,
-                    evidence,
-                    active_sys1,
-                    task_id=task_id,
-                )
         if knowledge and on_evidence is not None:
             on_evidence(evidence_roots, evidence)
         record = {"goal": task["goal"], "state": {k: v for k, v in task["state"].items() if k != "memory"}}

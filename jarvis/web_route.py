@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 
+from .query_privacy import PRIVATE_FROM
 from .tool_schema import ToolError
 
 
@@ -31,10 +32,17 @@ PRIVATE = re.compile(
     r"(?:my|our)\s+(?:file|document|notes?|address|contact|client|customer|project|account|company|"
     r"health|symptoms|diagnosis|resume|résumé|e-?mails?|inbox|mailbox|school|name|birth|location|phone|IP|data|(?:personal|medical) records?))\b"
     r"|\b[A-Z]:[\\/]|\\\\|(?:^|\s)(?:~/|\.\.?[\\/]|/(?:home|mnt|users|etc|var|tmp|workspace)/)"
+    r"|\b(?:gh[pousr]_\w{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|sk-[\w-]{16,}|xox[abprs]-[\w-]{10,})"
     r"|(?<!\w)[\w.+-]+@[\w.-]+\.[A-Z]{2,}|\b\d{1,3}(?:\.\d{1,3}){3}\b"
     r"|(?<!\w)(?:\+?\d[ .()\-]*){9,}\b|\b[\w.-]+\.(?:pdf|docx?|xlsx?|md|txt|png|jpe?g|sqlite3?)\b"
     r"|https?://[^\s]*[?@#]|\b(?:https?://)?[\w.]+\.(?:local|internal|localhost)(?:\b|/)", re.I,
 )
+
+
+PRIVACY_CHECK_UNAVAILABLE = (
+    "No search was sent. The check that keeps private details out of web searches could not run, because its model "
+    "could not be downloaded or loaded. Check your connection and try again. To turn the check off, see \"Search "
+    "privacy check\" in docs/Reference.md.")
 
 
 @dataclass(frozen=True)
@@ -55,8 +63,19 @@ def public_queries(queries):
     return result
 
 
-def route_web(text, *, online=None, supplied=(), local_input=False, automatic=True,
-              system_one=None, on_event=None, task_id=None, run_id=None):
+def screen_queries(queries, privacy):
+    """Refuse queries that the privacy model judges private or cannot judge."""
+    for query in queries:
+        try:
+            private = privacy.probability(query) >= PRIVATE_FROM
+        except Exception:
+            raise ToolError("privacy_check_unavailable", PRIVACY_CHECK_UNAVAILABLE) from None
+        if private:
+            raise ToolError("private_query",
+                            "The search privacy check stopped this query as potentially private or confidential.")
+
+
+def route_web(text, *, online=None, supplied=(), local_input=False, automatic=True, privacy=None):
     request = text.strip()
     line = request.partition("\n")[0]
     explicit = EXPLICIT.match(line)
@@ -65,12 +84,11 @@ def route_web(text, *, online=None, supplied=(), local_input=False, automatic=Tr
     if online is False or (online is not True and NO_WEB.search(line)):
         return WebRoute("offline" if explicit or current or supplied else "local")
     if supplied:
-        if system_one is not None:
-            from .system_one import screen_private_query
-            for q in supplied:
-                screen = screen_private_query(q, system_one, on_event=on_event, task_id=task_id, run_id=run_id)
-                if screen.blocked:
-                    return WebRoute("private_query")
+        try:
+            if privacy is not None:
+                screen_queries(supplied, privacy)
+        except ToolError as exc:
+            return WebRoute(exc.code)
         return WebRoute("public_terms", tuple(supplied))
     if online is True or explicit or (automatic and current):
         if local_input or "\n" in request or "\r" in request:
@@ -79,13 +97,9 @@ def route_web(text, *, online=None, supplied=(), local_input=False, automatic=Tr
         query = request[explicit.end():] if explicit else request
         try:
             cleaned = tuple(public_queries((query,)))
-        except ToolError:
-            return WebRoute("private_query")
-        if system_one is not None:
-            from .system_one import screen_private_query
-            for q in cleaned:
-                screen = screen_private_query(q, system_one, on_event=on_event, task_id=task_id, run_id=run_id)
-                if screen.blocked:
-                    return WebRoute("private_query")
+            if privacy is not None:
+                screen_queries(cleaned, privacy)
+        except ToolError as exc:
+            return WebRoute(exc.code)
         return WebRoute(reason, cleaned)
     return WebRoute()

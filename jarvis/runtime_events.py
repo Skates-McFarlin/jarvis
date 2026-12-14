@@ -73,10 +73,7 @@ class PermissionRequestedEvent(RuntimeEvent):
     details: str = ""
     idempotency_key: str | None = None
     payload: Any = None
-    risk_level: str | None = None
-    risk_confidence: float | None = None
     gate_notes: tuple[str, ...] = ()
-    requires_confirmation: bool = True
     # The content as an object the user can edit before approving. See artifacts.py.
     artifact: dict[str, Any] | None = None
 
@@ -87,20 +84,6 @@ class SteeringAppliedEvent(RuntimeEvent):
 
     message_ids: tuple[str, ...] = ()
     texts: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class GateAuditEvent(RuntimeEvent):
-    gate: str = ""
-    decision: str = ""
-    verdict: str = ""
-    risk_level: str | None = None
-    confidence: float = 0.0
-    latency_ms: float = 0.0
-    fallback: bool = False
-    blocked: bool = False
-    notes: tuple[str, ...] = ()
-    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -310,10 +293,7 @@ class EventEmitter:
     def permission_requested(self, request_id: str, tool: str, summary: str, details: str = "", *,
                              idempotency_key: str | None = None, payload: Any = None,
                              tool_call_id: str | None = None,
-                             risk_level: str | None = None,
-                             risk_confidence: float | None = None,
                              gate_notes: tuple[str, ...] = (),
-                             requires_confirmation: bool = True,
                              artifact: dict[str, Any] | None = None) -> PermissionRequestedEvent:
         return self.emit(PermissionRequestedEvent(
             turn_id=self.turn_id,
@@ -326,10 +306,7 @@ class EventEmitter:
             details=details,
             idempotency_key=idempotency_key,
             payload=payload,
-            risk_level=risk_level,
-            risk_confidence=risk_confidence,
             gate_notes=tuple(gate_notes),
-            requires_confirmation=bool(requires_confirmation),
             artifact=artifact,
         ))
 
@@ -340,38 +317,6 @@ class EventEmitter:
             sequence=self.next_sequence(),
             message_ids=tuple(message_id for message_id, _ in taken),
             texts=tuple(text for _, text in taken),
-        ))
-
-    def gate_audit(
-        self,
-        *,
-        gate: str,
-        decision: str,
-        verdict: str = "",
-        risk_level: str | None = None,
-        confidence: float = 0.0,
-        latency_ms: float = 0.0,
-        fallback: bool = False,
-        blocked: bool = False,
-        notes: tuple[str, ...] = (),
-        detail: str = "",
-        tool_call_id: str | None = None,
-    ) -> GateAuditEvent:
-        return self.emit(GateAuditEvent(
-            turn_id=self.turn_id,
-            run_id=self.run_id,
-            tool_call_id=tool_call_id,
-            sequence=self.next_sequence(),
-            gate=gate,
-            decision=decision,
-            verdict=verdict,
-            risk_level=risk_level,
-            confidence=float(confidence),
-            latency_ms=float(latency_ms),
-            fallback=bool(fallback),
-            blocked=bool(blocked),
-            notes=tuple(notes),
-            detail=detail,
         ))
 
     def permission_resolved(self, request_id: str, decision: PermissionChoice, reason: str = "", *,
@@ -533,10 +478,7 @@ class PermissionGate:
         tool_call_id: str | None = None,
         idempotency_key: str | None = None,
         payload: Any = None,
-        risk_level: str | None = None,
-        risk_confidence: float | None = None,
         gate_notes: tuple[str, ...] = (),
-        requires_confirmation: bool = True,
         cancel: threading.Event | None = None,
         timeout: float | None = None,
         request_id: str | None = None,
@@ -565,10 +507,7 @@ class PermissionGate:
             idempotency_key=idempotency_key,
             payload=payload,
             tool_call_id=tool_call_id,
-            risk_level=risk_level,
-            risk_confidence=risk_confidence,
             gate_notes=tuple(gate_notes),
-            requires_confirmation=bool(requires_confirmation),
             artifact=artifact,
         )
 

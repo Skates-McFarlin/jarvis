@@ -1,9 +1,7 @@
 """Answer simple spoken requests from Python, without the language model.
 
-A request runs here in one of two ways. Either all of it matches a known phrase, or it names one command in other
-words, contains nothing the command does not explain, and System One agrees that this is what was asked. System One
-only checks the one command the words point to: as a free choice between commands it is unreliable on short phrases.
-Everything else goes to the model as before, so a miss costs time, not a wrong action.
+A request runs here only when all of it matches a known phrase. Everything else goes to the model, so a miss costs
+time, not a wrong action.
 
 Lookups only read. Opening an app or changing a window is refused in plan mode, and needs approval on screen when the
 open microphone picked the request up, because it may not have been the user speaking."""
@@ -23,7 +21,6 @@ from .window_control import WindowControl
 
 
 MAX_WORDS = 12
-CONFIRM = 0.85  # System One probability needed for a request in other words.
 
 LEAD = re.compile(r"^(?:hey|hi|ok|okay|um|uh|so|and|now|just|please|jarvis|(?:can|could|would|will) you(?: please)?|"
                   r"go ahead and|(?:i want|i would like) you to)\s+")
@@ -33,56 +30,53 @@ STOP = re.compile(r"(?:(?:stop|cancel)(?: (?:it|that|talking|speaking|please))*|
 TELL = r"(?:(?:tell|give) me |do you know |what is |what are |check |show me )?"
 COMPUTER = r"(?:(?:my|the|this|your) )?(?:computer|pc|laptop|machine|system)"
 WINDOW = r"(?:it|this|that|(?:this|that|the|my|the current|the active) (?:window|app))"
+SOME_WINDOW = r"(?:this|that|the|my|the current|the active) (?:window|app)"
 
-# name: (whole requests, words that point to it, what System One is asked to confirm)
+# How people ask about a part of the computer without naming a reading: "is my battery low", "am I out of memory".
+HOW = r"(?: (?:still|getting|running|being|really|very|almost|nearly))*"
+LEVEL = (r"(?:low|empty|busy|high|(?:at )?full|used(?: much)?|working(?: very| really)? hard|charging|charged|"
+         r"plugged in|maxed out)")
+
+
+def state_of(part):
+    return (rf"|is (?:my|the|this|your) {part}{HOW} {LEVEL}|how is (?:my|the|your) {part} (?:looking|doing)"
+            rf"|how (?:hard|busy|full|low|high|charged) is (?:my|the|your) {part}(?: working| running)?"
+            rf"|(?:am i|are we|is it|is {COMPUTER}){HOW} (?:low on|out of|short on|using(?: much| a lot of)?) "
+            rf"(?:the |my )?{part}|how much {part} (?:am i|are we|is {COMPUTER}) using")
+
+
+# name: whole requests
 QUESTIONS = {
     "time": (rf"(?:do you know )?what time (?:is it|it is)|{TELL}(?:the )?(?:current )?time(?: is it| it is)?|"
-             r"(?:have you )?got the time",
-             r"\b(?:what|the) time\b", "The user is asking for the current time."),
+             r"(?:have you )?got the time"
+             r"|what time (?:do|have) (?:you|we) (?:have|got)|do you have the time"),
     "date": (rf"{TELL}(?:the |today s )?(?:current )?date(?: is it| it is)?(?: today)?|what is today|"
              r"what (?:day|date) is (?:it|today)(?: today)?|what day of the week is it(?: today)?|"
-             r"what is the day(?: today)?",
-             r"\b(?:(?:what|which|the) day|the date)\b", "The user is asking what day it is today."),
+             r"what is the day(?: today)?"
+             r"|what day do we have(?: today)?|(?:what is )?the day of the week"),
     "battery": (rf"{TELL}(?:the |my |your )?battery(?: level| status| life| percentage| at| left)*|"
                 r"how much (?:battery|charge) (?:is|do i have|have i got|have we got)(?: left)?|"
-                rf"how is (?:the |my )?battery(?: doing)?|is (?:it|{COMPUTER}) (?:charging|plugged in)",
-                r"\b(?:battery|charging|plugged in)\b", "The user is asking about the battery of this computer."),
+                rf"how is (?:the |my )?battery(?: doing)?|is (?:it|{COMPUTER}) (?:charging|plugged in)" + state_of("battery")),
     "memory": (rf"{TELL}(?:the |my )?(?:ram|memory)(?: usage| use)|"
                r"how much (?:free |spare )?(?:ram|memory) (?:is|do i have|have i got|are you|am i|is being)"
-               r"(?: free| left| available| used| using| in use)?",
-               r"\b(?:ram|memory)\b", "The user is asking how much memory is free on this computer."),
+               r"(?: free| left| available| used| using| in use)?" + state_of("(?:ram|memory)")),
     "processor": (rf"{TELL}(?:the |my )?(?:cpu|processor)(?: usage| use| load)|"
-                  r"how (?:busy|loaded) is (?:the |my )?(?:cpu|processor)",
-                  r"\b(?:cpu|processor)\b", "The user is asking how busy the processor is."),
+                  r"how (?:busy|loaded) is (?:the |my )?(?:cpu|processor)" + state_of("(?:cpu|processor)")),
     "graphics": (rf"{TELL}(?:the |my )?(?:gpu|vram|graphics(?: card)?)(?: memory)?(?: usage| use)|"
                  r"how much (?:free )?(?:vram|(?:gpu|graphics) memory) (?:is|do i have)"
-                 r"(?: free| left| available| used| in use)?",
-                 r"\b(?:gpu|vram|graphics)\b", "The user is asking how much graphics memory is used."),
-    "computer": (rf"{TELL}{COMPUTER} (?:status|stats)|how is {COMPUTER} doing|status report", None, ""),
+                 r"(?: free| left| available| used| in use)?" + state_of("(?:gpu|vram|graphics(?: card| memory)?)")),
+    "computer": (rf"{TELL}{COMPUTER} (?:status|stats)|how is {COMPUTER} doing|status report"),
     "model": (r"(?:what|which) (?:(?:ai|language) )?model (?:are you (?:running|using)|is (?:running|loaded))|"
-              r"is (?:the|your) (?:ai |language )?model (?:running|loaded|ready)", None, ""),
-    "desktop": (r"(?:show|go to|take me to)(?: me)? (?:the |my )?desktop|minimi[sz]e (?:everything|all(?: the)? windows)",
-                None, ""),
-    "minimize": (rf"minimi[sz]e(?: {WINDOW})?",
-                 r"\b(?:minimi[sz]e|shrink|hide|out of (?:the|my) way)\b", "The user wants to minimize this window."),
-    "maximize": (rf"maximi[sz]e(?: {WINDOW})?|make {WINDOW} (?:full ?screen|full size)",
-                 r"\b(?:maximi[sz]e|bigger|full ?screen|full size)\b", "The user wants to maximize this window."),
-    "restore": (rf"restore(?: {WINDOW})?", None, ""),
+              r"is (?:the|your) (?:ai |language )?model (?:running|loaded|ready)"),
+    "desktop": (r"(?:show|go to|take me to)(?: me)? (?:the |my )?desktop|minimi[sz]e (?:everything|all(?: the)? windows)"),
+    "minimize": (rf"minimi[sz]e(?: {WINDOW})?"
+                 rf"|(?:hide|shrink) {SOME_WINDOW}|(?:get|move) {SOME_WINDOW} out of (?:the|my) way"),
+    "maximize": (rf"maximi[sz]e(?: {WINDOW})?|make {WINDOW} (?:full ?screen|full size)"
+                 rf"|(?:enlarge|expand) {SOME_WINDOW}|make {SOME_WINDOW} bigger"),
+    "restore": (rf"restore(?: {WINDOW})?"),
 }
-QUESTIONS = {name: (re.compile(whole), cue and re.compile(cue), check)
-             for name, (whole, cue, check) in QUESTIONS.items()}
+QUESTIONS = {name: re.compile(whole) for name, whole in QUESTIONS.items()}
 CHANGES_WINDOWS = {"desktop", "minimize", "maximize", "restore"}
-# Words that add nothing to a request in other words. Any word outside this and the cue leaves it to the model.
-PLAIN = frozenset("are current currently do have i in is it me my now of on please still tell the this today we week "
-                  "what which you your".split())
-# "A" and "any" are left out: "what is a GPU" asks about GPUs, not about this computer.
-COMPUTER_WORDS = PLAIN | frozenset(
-    "am at being check computer doing free full get getting got hard how laptop left level looking low machine make much "
-    "out pc percent running show usage use used using window windows working".split())
-# Questions about a thing, and requests not to do it, contain the same words as the request itself.
-OTHER_MEANING = re.compile(r"^(?:how (?:do|does|can|should|would|to)|why|when|where|who|if|should|explain|"
-                           r"(?:what|which) (?:cpu|processor|gpu|graphics|ram|memory))\b"
-                           r"|\b(?:not|don t|do not|never|without|instead|need)\b")
 OPEN = re.compile(r"(?:open|launch|start|run|fire up|load|open up|start up|pull up) (?:up )?(?P<rest>.+)")
 SWITCH = re.compile(r"(?:switch(?: over)?(?: back)? to|go(?: back)? to|bring up|focus(?: on)?|show me|jump to) "
                     r"(?P<rest>.+)")
@@ -158,18 +152,9 @@ class VoiceCommands:
         self.windows = windows or WindowControl()
         self.now = now
 
-    def _classifier(self):
-        classifier = self.turns._active_system_one()
-        return classifier if classifier is not None and classifier.active and classifier.gates.command_check else None
-
     def prepare(self):
-        """Load System One and the app list in the background. Each takes most of a second."""
-        def load():
-            if (classifier := self._classifier()) is not None:
-                classifier.warm()
-            self.windows.refresh()
-
-        Thread(target=load, name="jarvis-command-prepare", daemon=True).start()
+        """Load the app list in the background. It takes most of a second."""
+        Thread(target=self.windows.refresh, name="jarvis-command-prepare", daemon=True).start()
 
     @staticmethod
     def is_stop(text):
@@ -180,28 +165,14 @@ class VoiceCommands:
         request = plain(text)
         if not request or len(request.split()) > MAX_WORDS:
             return None
-        for name, (whole, _, _) in QUESTIONS.items():
+        for name, whole in QUESTIONS.items():
             if whole.fullmatch(request):
                 return name, None
         for name, pattern in (("open", OPEN), ("switch", SWITCH), ("change", CHANGE)):
             if found := pattern.fullmatch(request):
                 action = name if name != "change" else found["action"].replace("ise", "ize")
                 return action, APP.fullmatch(found["rest"])["name"]
-        return self._confirmed(text, request)
-
-    def _confirmed(self, text, request):
-        if OTHER_MEANING.search(request):
-            return None
-        near = [(name, check) for name, (_, cue, check) in QUESTIONS.items()
-                if cue and cue.search(request) and not set(cue.sub(" ", request).split())
-                - (PLAIN if name in ("time", "date") else COMPUTER_WORDS)]
-        classifier = self._classifier() if len(near) == 1 else None
-        if classifier is None:
-            return None
-        name, check = near[0]
-        answer = classifier.evaluate_noul(f"The user told their computer: {text.strip().rstrip('.?!')}.", check,
-                                          threshold=CONFIRM, gate="voice_command")
-        return (name, None) if answer.verdict and not answer.fallback else None
+        return None
 
     def run(self, task_id, text, *, approve=None):
         """Do what a simple request asks and return the reply, or None when the model should answer.

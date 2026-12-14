@@ -129,9 +129,8 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         self.assertEqual(staged["status"], "pending")
         self.assertEqual(staged["possible_conflicts"], [{"key": "user.name", "value": "Robin"}])
         self.assertEqual(self.memory.pending()[0]["conflicts"], [{"key": "user.name", "value": "Robin"}])
-        # A key the System One check names is shown too; a replaced key is shown as replaced instead.
-        flagged = SimpleNamespace(as_dict=lambda: {}, conflicting_keys=("preference.tone",))
-        self.memory.check_conflicts = lambda *args, **kwargs: flagged
+        # A key the main model names is shown too; a replaced key is shown as replaced instead.
+        self.memory.check_conflicts = lambda *args: ["preference.tone"]
         style = self.memory.propose_fact("preference.style", "Prefers casual replies.", "chat 2")
         self.assertEqual(style["possible_conflicts"], [{"key": "preference.tone", "value": "Prefers a formal tone."}])
         replaced = self.memory.propose_fact("preference.voice", "Prefers casual replies, always.", "chat 3",
@@ -224,7 +223,7 @@ class ExtractionTest(unittest.TestCase):
 
         def turns(untrusted, **memory):
             return SimpleNamespace(config=config(**memory), state=self.state, runtime=runtime,
-                                   last_turn_untrusted=untrusted, _active_system_one=lambda: None)
+                                   last_turn_untrusted=untrusted)
 
         suggester = MemorySuggester()
         suggester.schedule(turns(True), 1, USER, reply).join()
@@ -252,7 +251,7 @@ class ExtractionTest(unittest.TestCase):
         suggester = MemorySuggester()
         suggester.listeners.append(notified.append)
         turns = SimpleNamespace(config=config(), state=self.state, runtime=SlowRuntime(),
-                                last_turn_untrusted=True, _active_system_one=lambda: None)
+                                last_turn_untrusted=True)
         thread = suggester.schedule(turns, 1, USER, Result(text="ok", finish_reason="stop"))
         self.assertTrue(started.wait(5))
         suggester.cancel()

@@ -33,7 +33,6 @@ class ToolApprovalTests(unittest.TestCase):
         config = replace(
             Config.load(ROOT / "jarvis.toml"), state_dir=self.root / "state", project="approval-test",
             config_dir=self.root,
-            system_one={},  # The live risk model would add approval steps these tests do not answer.
             tools={"source_root": str(self.root / "sources"), "draft_root": str(self.root / "drafts"),
                    "roles": {"admin": ["file_read", "draft_create"]}},
         )

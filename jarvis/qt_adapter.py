@@ -18,7 +18,6 @@ from .state import _UNSET
 from .runtime_events import (
     ContextBudgetEvent,
     EvidenceReadyEvent,
-    GateAuditEvent,
     PermissionRequestedEvent,
     PermissionResolvedEvent,
     PhaseChangedEvent,
@@ -54,7 +53,6 @@ class QtRuntimeAdapter(QObject):
     tool_progress = Signal(object)
     permission_requested = Signal(object)
     permission_resolved = Signal(object)
-    gate_audit = Signal(object)
     run_canceled = Signal(object)
     run_error = Signal(object)
     run_completed = Signal(object)
@@ -78,7 +76,6 @@ class QtRuntimeAdapter(QObject):
         app: QCoreApplication | None = None,
         state: Any | None = None,
         governor: Any | None = None,
-        system_one: Any | None = None,
         auto_connect_quit: bool = True,
         flush_interval_ms: float = 25.0,
         max_queue_size: int = 256,
@@ -99,7 +96,6 @@ class QtRuntimeAdapter(QObject):
             self._enqueue_from_worker,
             state=state,
             governor=governor,
-            system_one=system_one,
             flush_interval_ms=flush_interval_ms,
             max_queue_size=max_queue_size,
             max_coalesced_chars=max_coalesced_chars,
@@ -142,8 +138,6 @@ class QtRuntimeAdapter(QObject):
             self.permission_requested.emit(event)
         elif isinstance(event, PermissionResolvedEvent):
             self.permission_resolved.emit(event)
-        elif isinstance(event, GateAuditEvent):
-            self.gate_audit.emit(event)
         elif isinstance(event, RunCanceledEvent):
             self.run_canceled.emit(event)
         elif isinstance(event, RunErrorEvent):
@@ -224,9 +218,6 @@ class QtRuntimeAdapter(QObject):
 
     def set_state(self, state: Any | None) -> None:
         self.controller.set_state(state)
-
-    def set_system_one(self, classifier: Any | None) -> None:
-        self.controller.set_system_one(classifier)
 
     def emit_context_budget(
         self,
