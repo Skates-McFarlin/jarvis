@@ -201,6 +201,18 @@ def test_the_same_drafts_are_not_saved_twice(flow):  # noqa: F811
     assert len(saved(flow)) == 2 and len(flow.asked) == 1
 
 
+def test_a_draft_with_no_answer_is_reported_and_never_repeated(flow):  # noqa: F811
+    shops(flow, 2)
+    flow.mailbox.reply = lambda handler: None  # Fastmail took the draft, then the connection dropped.
+    with pytest.raises(ToolError) as caught:
+        run(flow, MERGE)
+    assert caught.value.code == "outcome_unknown"
+    flow.mailbox.reply = None
+    again = run(flow, MERGE).display_text()
+    assert "Created 1 draft in" in again and "check Fastmail Drafts" in again and "already saved" not in again
+    assert [item["subject"] for item in saved(flow)] == ["Hello Shop 1", "Hello Shop 2"]
+
+
 def test_people_who_opted_out_or_bounced_get_no_draft(flow):  # noqa: F811
     shops(flow, 3)
     Ledger(flow.state).import_json(json.dumps({

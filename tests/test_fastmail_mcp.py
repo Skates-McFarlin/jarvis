@@ -34,6 +34,7 @@ class _MockFastmailState:
         self.calls = []
         self.results = list(results)
         self.body = body
+        self.reply = None  # Answers tools/call itself, given the request handler.
 
     def tool_names(self):
         return [c["body"]["params"]["name"] for c in self.calls if c["body"]["method"] == "tools/call"]
@@ -84,6 +85,9 @@ def _start_mock_mcp(state: _MockFastmailState):
                     },
                 }
             elif method == "tools/call":
+                if state.reply is not None:
+                    state.reply(self)
+                    return
                 if state.tool_error:
                     payload = {
                         "jsonrpc": "2.0",

@@ -31,6 +31,9 @@ BRAVE_ENV = ("BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY")
 SERVICES = ("fastmail", "brave")
 ENTROPY = b"Jarvis credential v1"
 STARTUP_SECONDS = 15.0
+# A reply can be lost after Fastmail has saved the draft, so the caller must not assume that it failed.
+DRAFT_UNKNOWN = ("outcome_unknown", "Jarvis lost track of this draft while saving it. Check Fastmail Drafts before "
+                 "you retry.")
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 # -P keeps the working folder off the import path, so a file there cannot replace a module.
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from jarvis.credential_broker import main; main()"
@@ -164,14 +167,12 @@ class _Process:
     def request(self, action, credential, arguments, deadline, cancel):
         number, answer = next(self._ids), queue.SimpleQueue()
         self._waiting[number] = answer
-        # A reply can be lost after Fastmail has saved the draft, so the caller must not assume that it failed.
-        unknown = ("outcome_unknown", "Jarvis lost track of this draft while saving it. Check Fastmail Drafts "
-                   "before you retry.") if action == "fastmail.draft_email" else None
+        unknown = DRAFT_UNKNOWN if action == "fastmail.draft_email" else None
         try:
             self._send({"id": number, "action": action, "credential": credential, "arguments": arguments})
             while True:
                 if cancel is not None and cancel.is_set():
-                    raise ToolError("canceled", "Request canceled.")
+                    raise ToolError(*unknown or ("canceled", "Request canceled."))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ToolError(*unknown or ("timeout", "The request exceeded its deadline."))

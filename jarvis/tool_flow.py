@@ -886,6 +886,12 @@ class ToolFlow:
             return db.execute("SELECT 1 FROM tool_writes WHERE task_id=? AND intent=?",
                               (task_id, intent)).fetchone() is not None
 
+    def uncertain_write(self, task_id, intent):
+        """True when this write intent started, but Jarvis never learned whether it finished."""
+        with self.state.transaction("BEGIN") as db:
+            return db.execute("SELECT 1 FROM tool_writes WHERE task_id=? AND intent=? AND receipt IS NULL",
+                              (task_id, intent)).fetchone() is not None
+
     @staticmethod
     def describe_write(name, args):
         """The summary and full content shown when a write needs approval."""

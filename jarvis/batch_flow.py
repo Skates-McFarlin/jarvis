@@ -288,6 +288,8 @@ class BatchSteps:
             key for key in map(intent, (*texts, *emails)) if not flow.recorded_write(task_id, provided_intent(key))]))
         new_texts = [draft for draft in texts if intent(draft) in fresh]
         new_emails = list({intent(draft): draft for draft in emails if intent(draft) in fresh}.values())
+        uncertain = sum(flow.uncertain_write(task_id, provided_intent(key))
+                        for key in {intent(draft) for draft in emails} - fresh)
         script = f"\n\nScript:\n{args.script}"
 
         def approve(summary, details, content, artifact=None):
@@ -335,18 +337,19 @@ class BatchSteps:
                                    len(texts) - len(new_texts), cancel))
             done.append(self.write(attempt, "email_draft_create",
                                    [(intent(draft), draft, approved[intent(draft)]) for draft in new_emails
-                                    if intent(draft) in approved], len(emails) - len(new_emails), cancel,
-                                   own=self.own(attempt, emails), left_out=left_out))
+                                    if intent(draft) in approved], len(emails) - len(new_emails) - uncertain, cancel,
+                                   own=self.own(attempt, emails), left_out=left_out, uncertain=uncertain))
         except ToolError as exc:
             raise ToolError(exc.code, " ".join([str(exc), *filter(None, done)])) from None
         return [*filter(None, done), *filter(None, notes)], names[0] if len(names) == 1 else None, left_out
 
-    def write(self, attempt, tool, drafts, repeated, cancel, *, own=frozenset(), left_out=None):
+    def write(self, attempt, tool, drafts, repeated, cancel, *, own=frozenset(), left_out=None, uncertain=0):
         """Write approved drafts. Each is (intent, the draft that identifies it, the draft to save).
 
         own holds the ledger keys of this run's emails. left_out collects why the ledger blocked any of them.
+        uncertain counts emails that an earlier run may or may not have saved.
         """
-        created = uncertain = 0
+        created = 0
         email = tool == "email_draft_create"
         word, place = ("draft", "Fastmail Drafts") if email else ("local draft", "the drafts folder")
         for number, (intent, draft, final) in enumerate(drafts, 1):

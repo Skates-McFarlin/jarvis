@@ -9,6 +9,7 @@ import ssl
 from urllib.parse import urlsplit
 
 from .config import JarvisError
+from .credentials import DRAFT_UNKNOWN
 from .tool_schema import ToolError, strict_json
 
 
@@ -54,7 +55,9 @@ class FastmailTransport:
         self._scheme, self._host, self._port, self._path = valid_url(url)
         self.timeout = float(timeout_seconds)
 
-    def _post(self, payload: dict, token: str, session_id: str | None = None, *, expect_result: bool = True):
+    def _post(self, payload: dict, token: str, session_id: str | None = None, *, expect_result: bool = True,
+              unknown: tuple[str, str] | None = None):
+        """Send one request. unknown is the error to raise when the server may have acted but its answer was lost."""
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {token}",
@@ -70,7 +73,10 @@ class FastmailTransport:
             if self._scheme == "https"
             else http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
         )
+        sent = False
         try:
+            conn.connect()
+            sent = True
             conn.request("POST", self._path, body=body, headers=headers)
             resp = conn.getresponse()
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
@@ -78,29 +84,36 @@ class FastmailTransport:
             content_type = (resp.getheader("Content-Type") or "").lower()
             next_session = resp.getheader("Mcp-Session-Id") or session_id
         except (TimeoutError, socket.timeout):
-            raise ToolError("timeout", "Fastmail MCP request exceeded its deadline.") from None
-        except OSError:
-            raise ToolError("mcp_unavailable", "Could not connect to the Fastmail MCP server.") from None
+            raise ToolError(*sent and unknown or (
+                "timeout", "Fastmail MCP request exceeded its deadline.")) from None
+        except (OSError, http.client.HTTPException):
+            raise ToolError(*sent and unknown or (
+                "mcp_unavailable", "Could not connect to the Fastmail MCP server.")) from None
         finally:
             conn.close()
 
         if status in {401, 403}:
             raise ToolError("fastmail_auth", "Fastmail rejected the MCP API token or its scopes.")
         if not 200 <= status < 300:
-            raise ToolError("mcp_unavailable", f"Fastmail MCP returned HTTP {status}.")
+            # A gateway can report an error for a request that Fastmail completed.
+            raise ToolError(*status >= 500 and unknown or (
+                "mcp_unavailable", f"Fastmail MCP returned HTTP {status}."))
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ToolError("mcp_protocol", "Fastmail MCP returned an oversized response.")
+            raise ToolError(*unknown or ("mcp_protocol", "Fastmail MCP returned an oversized response."))
         if not expect_result:
             return None, next_session
 
         request_id = payload.get("id")
-        frame = self._parse_frame(raw, content_type, request_id)
+        try:
+            frame = self._parse_frame(raw, content_type, request_id)
+        except ToolError as exc:
+            raise ToolError(*unknown or (exc.code, str(exc))) from None
         if "error" in frame:
             err = frame["error"]
             detail = err.get("message") if isinstance(err, dict) and isinstance(err.get("message"), str) else None
             raise ToolError("fastmail_failed", detail or "Fastmail MCP rejected the request.")
         if not isinstance(frame.get("result"), dict):
-            raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected JSON-RPC response.")
+            raise ToolError(*unknown or ("mcp_protocol", "Fastmail MCP returned an unexpected JSON-RPC response."))
         return frame["result"], next_session
 
     def _parse_frame(self, raw: bytes, content_type: str, request_id) -> dict:
@@ -174,6 +187,7 @@ class FastmailTransport:
                 },
                 token,
                 session_id,
+                unknown=DRAFT_UNKNOWN if tool == "draft_email" else None,
             )
         except ToolError as exc:
             if exc.code == "fastmail_failed" and error != exc.code:

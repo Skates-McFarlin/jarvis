@@ -343,6 +343,27 @@ class ListTurnTests(unittest.TestCase):
         self.assertEqual(len([c for c in mock.calls if c["body"]["method"] == "tools/call"
                               and c["body"]["params"]["name"] == "draft_email"]), 2)
 
+    def test_a_draft_with_no_answer_is_never_repeated_and_the_rest_can_be_saved(self):
+        mock = _MockFastmailState()
+        _, _, task, flow = self.make(self.serve(mock))
+        write_table(flow.draft_root, "clinics-emails.csv", ["email", "subject", "body"], [
+            {"email": address, "subject": "Hello", "body": "Text"}
+            for address in ("info@alder.example", "hello@birch.example")])
+        asked = json.dumps({"file": "clinics-emails.csv"})
+        mock.reply = lambda handler: None  # Fastmail took the draft, then the connection dropped.
+        with self.assertRaises(ToolError) as caught:
+            flow.direct(task, "list_email_drafts", asked, None)
+        self.assertEqual(caught.exception.code, "outcome_unknown")
+        self.assertIn("Check Fastmail Drafts", str(caught.exception))
+
+        mock.reply = None
+        again = flow.direct(task, "list_email_drafts", asked, None).display_text()
+        self.assertIn("Created 1 draft in", again)
+        self.assertIn("check Fastmail Drafts for it", again)
+        sent = [call["body"]["params"]["arguments"]["to"][0]["email"] for call in mock.calls
+                if call["body"]["method"] == "tools/call"]
+        self.assertEqual(sent, ["info@alder.example", "hello@birch.example"])
+
     def test_write_emails_needs_product_memory(self):
         stub = _StubRuntime("{}")
         config, state, task, flow = self.make(runtime=stub)

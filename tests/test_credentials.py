@@ -4,6 +4,7 @@ import base64
 import gc
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from jarvis.config import Config, JarvisError
 from jarvis.credential_broker import Broker
 from jarvis.credentials import Credentials, isolate_environment, seal, store_path
 from jarvis.fastmail_mcp import FastmailMcpClient
+from jarvis.fastmail_transport import FastmailTransport
 from jarvis.public_http import HttpReply
 from jarvis.tool_schema import ToolError
 from jarvis.web_search import BraveSearch
@@ -146,6 +148,54 @@ class ClientTests(CredentialCase):
         with self.assertRaises(ToolError) as caught:
             client.create_draft(subject="Hi", body="Text")
         self.assertEqual(caught.exception.code, "outcome_unknown")
+
+    def test_a_draft_is_unknown_only_when_fastmail_may_have_saved_it(self):
+        def answer(status, body=b"", length=None):
+            def reply(handler):
+                handler.send_response(status)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body) if length is None else length))
+                handler.end_headers()
+                handler.wfile.write(body)
+            return reply
+
+        config = self.config(f'token = "{SECRET}"\ntimeout_seconds = 1\n')
+        client = FastmailMcpClient.from_config(config)
+        rejected = b'{"jsonrpc":"2.0","id":2,"error":{"message":"Bad address"}}'
+        cases = [
+            ("stalled", lambda handler: time.sleep(2), "outcome_unknown", "timeout"),
+            ("dropped", lambda handler: None, "outcome_unknown", "mcp_unavailable"),
+            ("cut short", answer(200, b'{"json', 500), "outcome_unknown", "mcp_protocol"),
+            ("gateway error", answer(504), "outcome_unknown", "mcp_unavailable"),
+            ("unreadable", answer(200, b"<html>"), "outcome_unknown", "mcp_protocol"),
+            ("refused", answer(400), "mcp_unavailable", "mcp_unavailable"),
+            ("no access", answer(403), "fastmail_auth", "fastmail_auth"),
+            ("rejected", answer(200, rejected), "fastmail_draft_failed", "fastmail_failed"),
+        ]
+        for name, reply, draft, search in cases:
+            self.mail.reply = reply
+            for code, ask in ((draft, lambda: client.create_draft(subject="Hi", body="Text")), (search, client.search)):
+                with self.subTest(name, code=code), self.assertRaises(ToolError) as caught:
+                    ask()
+                self.assertEqual(caught.exception.code, code)
+
+    def test_a_draft_that_was_never_sent_is_not_unknown(self):
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            transport = FastmailTransport(f"http://127.0.0.1:{unused.getsockname()[1]}/mcp", 1)
+            with self.assertRaises(ToolError) as caught:
+                transport.call(SECRET, None, "draft_email", {})
+        self.assertIn(caught.exception.code, {"mcp_unavailable", "timeout"})
+
+    def test_canceling_a_draft_after_it_was_asked_for_is_unknown(self):
+        process = module._Process.__new__(module._Process)
+        process.closed, process._waiting, process._ids = False, {}, iter(range(1, 9))
+        cancel = threading.Event()
+        process._send = lambda frame: cancel.set()
+        for action, code in (("fastmail.draft_email", "outcome_unknown"), ("fastmail.search_email", "canceled")):
+            with self.subTest(action), self.assertRaises(ToolError) as caught:
+                process.request(action, "", {}, time.monotonic() + 5, cancel)
+            self.assertEqual(caught.exception.code, code)
 
     def test_calls_run_side_by_side(self):
         config = self.config(f'token = "{SECRET}"\n')

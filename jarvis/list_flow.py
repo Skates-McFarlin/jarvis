@@ -408,8 +408,8 @@ class ListSteps:
                 left_out[intent] = exc.reason
                 continue
             except ToolError as exc:
-                if exc.code == "outcome_unknown" and attempt.run.resumed and intent in batch:
-                    # The crash hit while this one was being saved. Leave it alone and finish the others.
+                if exc.code == "outcome_unknown" and (attempt.run.resumed or intent not in batch):
+                    # Jarvis lost track of this one while saving it earlier. Leave it alone and finish the others.
                     uncertain += 1
                     continue
                 raise ToolError(exc.code, f"{exc} {plural(created, 'draft')} created before stopping.") from None
