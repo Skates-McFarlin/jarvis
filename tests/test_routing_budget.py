@@ -19,6 +19,7 @@ from jarvis.context_budget import (
     BUCKET_NAMES,
     ContextBudgetAllocator,
     VISION_IMAGE_TOKENS,
+    estimate_json_tokens,
     estimate_messages_tokens,
     _hard_trim_to_tokens,
     estimate_tokens,
@@ -401,6 +402,19 @@ class DeterministicContextBudgetTests(unittest.TestCase):
             self.assertLessEqual(used + estimate_tokens(note), budget)
             notes.append(note)
         self.assertEqual(len(set(notes)), 1)
+
+    def test_many_short_lines_are_shortened_to_the_budget_not_dropped(self) -> None:
+        # Line breaks and quotes cost more once they are written as JSON.
+        text = "The limit is 90 days.\n" + 'Step done "ok"\n' * 2000
+        for budget in (200, 1000, 3000):
+            with self.subTest(budget=budget):
+                tool, _ = fit_tool_output({"tool": "file_read", "target": "log.txt", "source": text}, budget,
+                                          query="limit")
+                evidence, _ = fit_knowledge_evidence({"D1": {"path": "log.txt", "text": text}}, budget, query="limit")
+                for fitted, kept in ((tool, tool["source"]), (evidence, evidence["D1"]["text"])):
+                    self.assertLessEqual(estimate_json_tokens(fitted), budget)
+                    self.assertGreater(estimate_json_tokens(fitted), budget * 0.8)
+                    self.assertIn("The limit is 90 days.", kept)
 
     def test_overflow_knowledge_tool_attachment_and_ocr_preserve_citations(self) -> None:
         evidence = {

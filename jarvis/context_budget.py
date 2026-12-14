@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 BUCKET_NAMES: tuple[str, ...] = ("system", "history", "knowledge", "tool_outputs", "attachments")
@@ -713,6 +713,21 @@ def fit_history(
     return rows[start:], summary_note, True, tuple(dict.fromkeys(signals))
 
 
+def _fit_text(text: str, budget: int, max_tokens: int, wrap: Callable[[str], Any], *, query: str) -> tuple[Any, int]:
+    """Condense text to about budget tokens and return (wrap(text), its size as JSON).
+
+    Quotes and line breaks take more room once they are written as JSON, so the text is condensed further until
+    the whole entry fits max_tokens. Check the size: an entry with barely any text left may still be too large.
+    """
+    while True:
+        condensed, _ = extract_priority_lines(text, query=query, max_tokens=budget)
+        entry = wrap(condensed)
+        tokens = estimate_json_tokens(entry)
+        if tokens <= max_tokens or budget <= 10:
+            return entry, tokens
+        budget = max(10, min(budget - 1, budget * max_tokens // tokens))
+
+
 def fit_knowledge_evidence(
     evidence: Mapping[str, Mapping[str, Any]],
     max_tokens: int,
@@ -745,11 +760,10 @@ def fit_knowledge_evidence(
             continue
         text_budget = max(12, min(per_item_cap, remaining_budget) - meta_tokens)
         raw_text = str(row.get("text", ""))
-        condensed_text, _ = extract_priority_lines(raw_text, query=query, max_tokens=text_budget)
-        entry = {**meta, "text": condensed_text}
-        entry_tokens = estimate_json_tokens({key: entry})
-        if used + entry_tokens <= max_tokens:
-            fitted[key] = entry
+        entry, entry_tokens = _fit_text(raw_text, text_budget, remaining_budget,
+                                        lambda text: {key: {**meta, "text": text}}, query=query)
+        if entry_tokens <= remaining_budget:
+            fitted.update(entry)
             used += entry_tokens
 
     return fitted, truncated
@@ -773,8 +787,8 @@ def fit_tool_output(
 
     body_budget = max(12, max_tokens - meta_tokens - 4)
     raw_source = str(copied.get("source", ""))
-    condensed, _ = extract_priority_lines(raw_source, query=query, max_tokens=body_budget)
-    return {**meta, "source": condensed}, True
+    fitted, tokens = _fit_text(raw_source, body_budget, max_tokens, lambda text: {**meta, "source": text}, query=query)
+    return (fitted if tokens <= max_tokens else meta), True
 
 
 def fit_attachments(
@@ -806,16 +820,9 @@ def fit_attachments(
         if meta_tokens >= remaining_budget:
             continue
         text_budget = max(10, min(per_item, remaining_budget) - meta_tokens)
-        condensed, _ = extract_priority_lines(raw_text, query=query, max_tokens=text_budget)
-        entry = {**meta, text_key: condensed}
-        entry_tokens = estimate_json_tokens(entry)
-        # Quotes and line breaks take more room once they are written as JSON, so trim until the entry fits.
-        while used + entry_tokens > max_tokens and text_budget > 10:
-            text_budget = max(10, min(text_budget - 1, text_budget * remaining_budget // entry_tokens))
-            condensed, _ = extract_priority_lines(condensed, query=query, max_tokens=text_budget)
-            entry = {**meta, text_key: condensed}
-            entry_tokens = estimate_json_tokens(entry)
-        if used + entry_tokens <= max_tokens:
+        entry, entry_tokens = _fit_text(raw_text, text_budget, remaining_budget,
+                                        lambda text: {**meta, text_key: text}, query=query)
+        if entry_tokens <= remaining_budget:
             fitted.append(entry)
             used += entry_tokens
     return fitted, True
