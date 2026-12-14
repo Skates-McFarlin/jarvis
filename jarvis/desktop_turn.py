@@ -61,8 +61,8 @@ class DesktopTurn:
     def __init__(self, turns, task_id, prompt, *, online=None, evidence_query=None,
                  mode="fast", tool_mode=None, on_event=None, turn_id=None, run_id=None,
                  emitter=None, parent_turn_id=_UNSET, confirm=None, attachments=(),
-                 run=None):
-        self.cancel = Event()
+                 run=None, cancel=None):
+        self.cancel = cancel if cancel is not None else Event()
         self.changed = Lock()
         self.phase = "Preparing"
         self.chunks = []

@@ -672,22 +672,10 @@ class RuntimeController:
 
         resolved_turn_id = resumed.turn_id if resumed is not None else turn_id or uuid4().hex
         resolved_run_id = resumed.run_id if resumed is not None else run_id or uuid4().hex
-        cancel_holder: list[threading.Event] = []
-
-        def send(event: RuntimeEvent) -> None:
-            cancel_event = cancel_holder[0] if cancel_holder else None
-            self._send(event, cancel_event)
-
-        emitter = EventEmitter(
-            send,
-            turn_id=resolved_turn_id,
-            run_id=resolved_run_id,
-            sequences=self._sequences,
-        )
-
-        # Wrap DesktopTurn in a lightweight supervisor so we can track and join its thread cleanly.
-        started = threading.Event()
-        turn_holder: list[DesktopTurn] = []
+        # The handle and the turn share this event, so Stop also works while the run is still being stored.
+        cancel = threading.Event()
+        emitter = self._new_emitter(turn_id=resolved_turn_id, run_id=resolved_run_id, cancel=cancel)
+        handle = RunHandle(resolved_turn_id, resolved_run_id, "turn", cancel)
 
         def begin_turn() -> None:
             if self.journal is None:
@@ -711,7 +699,6 @@ class RuntimeController:
                         task_id, resumed.checkpoint["request"]["after"],
                         with_steering(prompt, RunSteps(self._state, resolved_run_id).steered))) is not None:
                     # The reply was saved just before Jarvis stopped.
-                    started.set()
                     emitter.run_started(kind="turn", task_id=task_id, prompt=prompt)
                     self._finish(resolved_run_id, "completed")
                     emitter.run_completed(status="completed", text=saved)
@@ -730,10 +717,8 @@ class RuntimeController:
                     attachments=attachments,
                     run=(self._steps(handle, emitter, resumed is not None)
                          if resolved_run_id in self._stored else None),
+                    cancel=cancel,
                 )
-                turn_holder.append(turn)
-                cancel_holder.append(turn.cancel)
-                started.set()
                 turn.thread.join()
                 if turn.pending is not None:
                     return
@@ -750,28 +735,16 @@ class RuntimeController:
                 else:
                     self._finish(resolved_run_id, "completed")
             finally:
-                started.set()
                 self._unregister_run(resolved_run_id)
 
+        # Wrap DesktopTurn in a lightweight supervisor so we can track and join its thread cleanly.
         supervisor = threading.Thread(target=work, name="jarvis-worker-turn", daemon=True)
-        # Pre-create a placeholder cancel event; once DesktopTurn starts we bind both.
-        outer_cancel = threading.Event()
-        handle = RunHandle(resolved_turn_id, resolved_run_id, "turn", outer_cancel)
         self._register_run(handle, supervisor)
         # A memory suggestion pass from the last turn must not hold the model while this turn waits. This turn
         # is registered first, so a model switch that waited for the pass does not start in front of it.
         self.memory_suggester.cancel()
+        # Storing the run can wait for the database, so do not wait for it on the caller's thread.
         supervisor.start()
-        started.wait(timeout=1.0)
-        if turn_holder:
-            turn_obj = turn_holder[0]
-            if outer_cancel.is_set():
-                turn_obj.cancel.set()
-            # Swap tracked handle to share DesktopTurn's exact cancel Event.
-            handle = RunHandle(resolved_turn_id, resolved_run_id, "turn", turn_obj.cancel, handle.steering)
-            with self._lock:
-                if resolved_run_id in self._runs:
-                    self._runs[resolved_run_id].handle = handle
         return handle
 
     def submit_workspace_flow(

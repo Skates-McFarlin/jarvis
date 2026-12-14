@@ -305,6 +305,29 @@ class QtRuntimeAdapterTests(unittest.TestCase):
         # Canceled turn must not be saved as a completed history turn.
         self.assertEqual(self.state.history(task_id), [])
 
+    def test_stop_reaches_a_turn_that_waits_for_the_database(self):
+        self.adapter.controller.set_state(self.state)
+        task_id = self.state.create("admin", "Busy database")
+        runtime = _StreamingRuntime(["Too late"])
+        turns = Turns(self.config, self.state, runtime)
+        canceled, completed = [], []
+        self.adapter.run_canceled.connect(canceled.append)
+        self.adapter.run_completed.connect(completed.append)
+
+        with self.state.transaction("BEGIN IMMEDIATE"):  # Another writer, such as a knowledge sync.
+            began = time.monotonic()
+            handle = self.adapter.submit_turn(turns, task_id, "Say hello", online=False, tool_mode="off")
+            waited = time.monotonic() - began
+            self.assertTrue(self.adapter.cancel_turn(handle.turn_id))
+        _process_until(self.app, lambda: canceled or completed)
+        _process_until(self.app, lambda: not self.adapter.active_runs())
+
+        self.assertEqual((len(canceled), len(completed)), (1, 0))
+        self.assertEqual(runtime.worker_threads, [])
+        self.assertEqual(self.state.history(task_id), [])
+        self.assertEqual(self.adapter.controller.journal.run(handle.run_id)["status"], "canceled")
+        self.assertLess(waited, 0.5)  # The window must not freeze while the database is busy.
+
     def test_permission_checks_and_idempotency_preserved(self):
         # Role "marketing" is only allowed file_read, NOT draft_create.
         marketing_task = self.state.create("marketing", "Marketing task")
