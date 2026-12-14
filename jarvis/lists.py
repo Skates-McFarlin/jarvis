@@ -97,18 +97,23 @@ def read_table(root, value):
     return Table(parts[-1], header, rows)
 
 
-def write_table(root, name, header, rows, *, overwrite=False):
-    """Save rows as a CSV in the drafts folder and return the file name used.
-
-    Without overwrite an existing file is never replaced: the name gets -2, -3 and so on instead.
-    """
-    root = Path(root)
-    stem, suffix = PureWindowsPath(list_name(name)).stem, ".csv"
+def table_bytes(header, rows):
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow([cell(field) for field in header])
     writer.writerows([cell(row.get(field, "")) for field in header] for row in rows)
-    data = buffer.getvalue().encode("utf-8-sig")
+    return buffer.getvalue().encode("utf-8-sig")
+
+
+def write_table(root, name, header, rows, *, overwrite=False, claim=None):
+    """Save rows as a CSV in the drafts folder and return the file name used.
+
+    Without overwrite an existing file is never replaced: the name gets -2, -3 and so on instead. claim is called with
+    each unused name just before the file is saved under it.
+    """
+    root = Path(root)
+    stem, suffix = PureWindowsPath(list_name(name)).stem, ".csv"
+    data = table_bytes(header, rows)
     with pinned_directory(root, create=True):
         fd, stage = tempfile.mkstemp(dir=root, prefix=".list-", suffix=suffix)
         try:
@@ -121,6 +126,10 @@ def write_table(root, name, header, rows, *, overwrite=False):
                 return stem + suffix
             for number in range(1, 100):
                 candidate = stem + (f"-{number}" if number > 1 else "") + suffix
+                if claim is not None:
+                    if (root / candidate).exists():
+                        continue
+                    claim(candidate)
                 try:
                     # Windows rename refuses an existing destination, so a file saved meanwhile is never replaced.
                     os.rename(stage, root / candidate)
@@ -130,6 +139,24 @@ def write_table(root, name, header, rows, *, overwrite=False):
             raise ToolError("draft_conflict", f"Too many files named {stem}. Choose another name.")
         finally:
             Path(stage).unlink(missing_ok=True)
+
+
+def write_table_once(run, key, root, name, header, rows):
+    """Save a new CSV as one step of a run and return the file name used. A resumed run does not save it again.
+
+    The run can stop after the file is saved and before the step is stored. The name is therefore stored first, and
+    a resumed run keeps the file under that name if it holds the same rows.
+    """
+    if key in run:
+        return run.get(key)
+    claimed = run.get(f"{key}:name")
+    if claimed is not None:
+        try:
+            if (Path(root) / claimed).read_bytes() == table_bytes(header, rows):
+                return run.put(key, claimed)
+        except OSError:
+            pass  # The run stopped before the file was saved, or the file cannot be checked.
+    return run.put(key, write_table(root, name, header, rows, claim=lambda candidate: run.put(f"{key}:name", candidate)))
 
 
 def valid_email(value):

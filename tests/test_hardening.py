@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from PySide6.QtCore import QCoreApplication, QEventLoop
@@ -24,6 +26,7 @@ from jarvis.persistence import (
     DEFAULT_SQLITE_MIGRATIONS,
     MigrationStep,
     PHASE1_CORE_SCHEMA,
+    backup_sqlite,
     migrate_sqlite,
 )
 from jarvis.prompt_boundary import (
@@ -142,7 +145,7 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertEqual(state.project_metadata()["schema_version"], CURRENT_SQLITE_SCHEMA_VERSION)
         self.assertGreaterEqual(len(state.applied_migrations()), 1)
 
-    def test_failed_migration_rolls_back_and_restores_backup(self):
+    def test_failed_migration_rolls_back(self):
         db_path = self.root / "state" / "jarvis.sqlite3"
         _create_phase1_db(db_path)
         state = State(db_path, "demo")
@@ -170,6 +173,47 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT goal FROM tasks WHERE id=1").fetchone()[0], "Ship v1")
         finally:
             conn.close()
+
+    def test_failed_migration_undoes_earlier_steps_and_keeps_what_others_saved(self):
+        db_path = self.root / "jarvis.sqlite3"
+        migrate_sqlite(db_path, migrations=DEFAULT_SQLITE_MIGRATIONS[:2])
+
+        def add_project(name):
+            with closing(sqlite3.connect(db_path)) as other:
+                other.execute("INSERT INTO projects(name) VALUES (?)", (name,))
+                other.commit()
+
+        def backup_then_write(*args):
+            path = backup_sqlite(*args)
+            add_project("saved after the backup")
+            return path
+
+        def broken_step(db):
+            raise RuntimeError("simulated failure")
+
+        with patch("jarvis.persistence.backup_sqlite", backup_then_write), self.assertRaises(PersistenceError) as ctx:
+            migrate_sqlite(db_path, migrations=[*DEFAULT_SQLITE_MIGRATIONS[:3], MigrationStep(4, "broken", broken_step)])
+        self.assertEqual(ctx.exception.code, "migration_failed")
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT name FROM projects").fetchall(), [("saved after the backup",)])
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='run_steps'").fetchone())
+
+    def test_migration_blocked_by_another_process_leaves_the_database_alone(self):
+        db_path = self.root / "jarvis.sqlite3"
+        migrate_sqlite(db_path, migrations=DEFAULT_SQLITE_MIGRATIONS[:2])
+        with closing(sqlite3.connect(db_path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("INSERT INTO projects(name) VALUES ('in progress')")
+            with self.assertRaises(PersistenceError) as ctx:
+                migrate_sqlite(db_path)
+            self.assertEqual(ctx.exception.code, "migration_failed")
+            self.assertIn("locked", ctx.exception.detail)
+            other.commit()
+        migrate_sqlite(db_path)
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], CURRENT_SQLITE_SCHEMA_VERSION)
+            self.assertEqual(db.execute("SELECT name FROM projects").fetchall(), [("in progress",)])
 
     def test_corrupt_sqlite_database_detected_cleanly(self):
         db_path = self.root / "state" / "corrupt.sqlite3"

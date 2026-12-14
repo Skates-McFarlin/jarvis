@@ -21,7 +21,7 @@ from . import artifacts, batch_worker
 from .cancellation import check_turn
 from .ledger import ContactBlocked, Ledger, OutreachDraft
 from .list_flow import left_out_note, plural
-from .lists import MAX_ROWS, list_name, read_table, write_table
+from .lists import MAX_ROWS, list_name, read_table, write_table_once
 from .runtime import pause_turn_limit
 from .taint import preview
 from .tool_io import utf8_bytes
@@ -330,8 +330,8 @@ class BatchSteps:
         done, names, left_out = [], [], []
         try:
             for number, (item, kept) in enumerate(zip(tables, rows)):
-                names.append(attempt.run.memo(f"saved:{number}", lambda item=item, kept=kept: write_table(
-                    flow.draft_root, item["name"], item["header"], kept)))
+                names.append(write_table_once(attempt.run, f"saved:{number}", flow.draft_root, item["name"],
+                                              item["header"], kept))
                 done.append(f"Saved {plural(len(kept), 'row')} to {names[-1]}.")
             done.append(self.write(attempt, "draft_create", [(intent(draft), draft, draft) for draft in new_texts],
                                    len(texts) - len(new_texts), cancel))

@@ -17,7 +17,7 @@ from unittest.mock import patch
 from jarvis.config import Config
 from jarvis.errors import RecoveryError
 from jarvis.ledger import Ledger
-from jarvis.lists import read_table, write_table
+from jarvis.lists import read_table, write_table, write_table_once
 from jarvis.memory import Memory
 from jarvis.persistence import DEFAULT_SQLITE_MIGRATIONS, migrate_sqlite
 from jarvis.recovery import RunJournal
@@ -26,6 +26,7 @@ from jarvis.runtime_controller import RuntimeController
 from jarvis.runtime_events import PermissionRequestedEvent, PhaseChangedEvent, TokenDeltaEvent
 from jarvis.session_state import draft_root
 from jarvis.state import State
+from jarvis.tool_flow import ToolFlow
 from jarvis.tool_schema import ToolError
 from jarvis.workspace import Workspace, interrupted_write
 from tests.baseline import ROOT, fixture_config
@@ -487,6 +488,59 @@ class RunStoreTests(DurableRunCase):
         with self.state.transaction("BEGIN") as db:
             for table in ("run_steps", "run_events", "workflow_runs"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+
+    def lose_step(self, flow, key):
+        """Make the next run of flow stop after its work, just before the step with this key is stored."""
+        put = flow.run.put
+
+        def fail(name, value):
+            if name == key:
+                raise sqlite3.OperationalError("database is locked")
+            return put(name, value)
+
+        flow.run.put = fail
+
+    def test_list_saved_before_the_crash_is_not_saved_again(self):
+        self.begin("a")
+        flow = ToolFlow(self.config, self.state, None, confirm=lambda request: True, run=RunSteps(self.state, "a"))
+        root = flow.draft_root
+        write_table(root, "clinics.csv", ["email"], [{"email": address} for address in CLINICS])
+        write_table(root, "seen.csv", ["email"], [{"email": CLINICS[0]}])
+        write_table(root, "new.csv", ["email"], [{"email": "earlier@example.com"}])  # The wanted name is taken.
+        compare = json.dumps({"file": "clinics.csv", "other": "seen.csv", "keep": "non_matches", "save_as": "new.csv"})
+        self.lose_step(flow, "saved")
+        with self.assertRaises(sqlite3.OperationalError):
+            flow.direct(self.task, "list_compare", compare, None)
+        self.assertTrue((root / "new-2.csv").exists())
+
+        flow.run = RunSteps(self.state, "a", resumed=True)
+        self.assertEqual(flow.direct(self.task, "list_compare", compare, None).target, "new-2.csv")
+        self.assertFalse((root / "new-3.csv").exists())
+        self.assertEqual(read_table(root, "new.csv").rows, [{"email": "earlier@example.com"}])
+
+    def test_list_edited_after_the_crash_is_kept(self):
+        self.begin("a")
+        root, rows = self.folder / "lists", [{"email": CLINICS[0]}]
+        run = RunSteps(self.state, "a")
+        with patch.object(run, "put", side_effect=lambda key, value: RunSteps.put(run, key, value)
+                          if key != "saved" else self.fail("stopped")), self.assertRaises(AssertionError):
+            write_table_once(run, "saved", root, "new.csv", ["email"], rows)
+        write_table(root, "new.csv", ["email"], [{"email": "edited@example.com"}], overwrite=True)
+        run = RunSteps(self.state, "a", resumed=True)
+        self.assertEqual(write_table_once(run, "saved", root, "new.csv", ["email"], rows), "new-2.csv")
+        self.assertEqual(read_table(root, "new.csv").rows, [{"email": "edited@example.com"}])
+
+    def test_script_csv_saved_before_the_crash_is_not_saved_again(self):
+        self.begin("a")
+        flow = ToolFlow(self.config, self.state, None, confirm=lambda request: True, run=RunSteps(self.state, "a"))
+        script = json.dumps({"summary": "Save rows.", "script": 'save_csv("out.csv", [{"email": "a@example.com"}])'})
+        self.lose_step(flow, "saved:0")
+        with self.assertRaises(sqlite3.OperationalError):
+            flow.direct(self.task, "batch_run", script, None)
+        self.assertTrue((flow.draft_root / "out.csv").exists())
+        flow.run = RunSteps(self.state, "a", resumed=True)
+        self.assertIn("out.csv", flow.direct(self.task, "batch_run", script, None).display_text())
+        self.assertFalse((flow.draft_root / "out-2.csv").exists())
 
     def test_two_processes_can_migrate_the_same_database(self):
         path = self.folder / "old.sqlite3"

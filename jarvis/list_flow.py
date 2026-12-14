@@ -16,7 +16,7 @@ from .cancellation import check_turn
 from .config import JarvisError
 from .ledger import ContactBlocked, Ledger, OutreachDraft, domain_key, email_key
 from .lists import (compare, email_column, emails_file, list_name, name_column, read_table, site_domain, slug, valid_email,
-                    write_table)
+                    write_table, write_table_once)
 from .runtime import batch_limit, batch_limit_reached
 from .steering import needs_new_turn
 from .stop_hooks import OUTREACH_TOOLS, WRITTEN, draft_intent, list_key, row_draft
@@ -103,8 +103,7 @@ class ListSteps:
         if overwrite:
             saved = write_table(self.root, name, header, rows, overwrite=True)
         else:
-            # A resumed run that already saved its file must not save a second copy under another name.
-            saved = attempt.run.memo("saved", lambda: write_table(self.root, name, header, rows))
+            saved = write_table_once(attempt.run, "saved", self.root, name, header, rows)
         note = artifacts.change_note(artifact, changes)
         return saved, f"Saved {plural(len(rows), 'row')} to {saved}. {note}" if note else ""
 

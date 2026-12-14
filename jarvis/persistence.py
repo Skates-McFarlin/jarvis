@@ -1,4 +1,4 @@
-"""Atomic file writes and versioned schema migrations with backup/rollback.
+"""Atomic file writes and versioned schema migrations with a backup and rollback.
 
 Strict import boundary: this module must never import PySide6 or any GUI toolkit.
 """
@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Sequence
@@ -299,15 +298,6 @@ DEFAULT_SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
 )
 
 
-def _remove_wal_sidecars(db_path: Path) -> None:
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(f"{db_path}{suffix}")
-        try:
-            sidecar.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def backup_sqlite(db_path: Path, from_version: int) -> Path:
     """Create a consistent SQLite backup copy (including WAL frames) before migrating."""
     db_path = Path(db_path)
@@ -335,24 +325,6 @@ def backup_sqlite(db_path: Path, from_version: int) -> Path:
     return backup_path
 
 
-def restore_sqlite_backup(db_path: Path, backup_path: Path) -> None:
-    """Atomically restore db_path from backup_path and clean up stale WAL sidecars."""
-    db_path = Path(db_path)
-    backup_path = Path(backup_path)
-    tmp_path = db_path.parent / f".{db_path.name}.restore.{_utc_stamp()}.tmp"
-    try:
-        shutil.copy2(backup_path, tmp_path)
-        with tmp_path.open("r+b") as handle:
-            os.fsync(handle.fileno())
-        _remove_wal_sidecars(db_path)
-        os.replace(tmp_path, db_path)
-        _remove_wal_sidecars(db_path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-
 def _check_sqlite_integrity(db: sqlite3.Connection) -> None:
     try:
         row = db.execute("PRAGMA quick_check").fetchone()
@@ -378,7 +350,11 @@ def migrate_sqlite(
     migrations: Sequence[MigrationStep] = DEFAULT_SQLITE_MIGRATIONS,
     target_version: int | None = None,
 ) -> MigrationReport:
-    """Run versioned SQLite migrations in place with backup and automatic rollback on failure."""
+    """Run versioned SQLite migrations in place, all of them or none.
+
+    The backup is for the user. It is never copied back here, because another process may have saved to the database
+    since it was made.
+    """
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(migrations, key=lambda step: step.version)
@@ -445,39 +421,26 @@ def migrate_sqlite(
     try:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        # The window and a scheduled job can open the database together. The other one may have migrated it by now.
+        version = int(db.execute("PRAGMA user_version").fetchone()[0])
         for step in pending:
-            db.execute("BEGIN IMMEDIATE")
-            if int(db.execute("PRAGMA user_version").fetchone()[0]) >= step.version:
-                # The window and a scheduled job can open the database together. The other one migrated it.
-                db.execute("ROLLBACK")
+            if version >= step.version:
                 continue
-            try:
-                step.apply(db)
-                has_table = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-                ).fetchone()
-                if has_table is not None:
-                    db.execute(
-                        "INSERT OR REPLACE INTO schema_migrations(version, name) VALUES (?, ?)",
-                        (step.version, step.name),
-                    )
-                db.execute(f"PRAGMA user_version = {int(step.version)}")
-                db.execute("COMMIT")
-                applied.append(step.name)
-            except BaseException:
-                try:
-                    if db.in_transaction:
-                        db.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+            step.apply(db)
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            if has_table is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO schema_migrations(version, name) VALUES (?, ?)",
+                    (step.version, step.name),
+                )
+            db.execute(f"PRAGMA user_version = {int(step.version)}")
+            applied.append(step.name)
+        db.execute("COMMIT")
     except BaseException as exc:
-        try:
-            db.close()
-        except Exception:
-            pass
-        if backup_path is not None and backup_path.exists():
-            restore_sqlite_backup(db_path, backup_path)
+        # Closing the connection below rolls back the open transaction.
         if isinstance(exc, PersistenceError):
             raise
         raise PersistenceError(
