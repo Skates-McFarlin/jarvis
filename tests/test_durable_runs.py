@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from jarvis.config import Config
 from jarvis.errors import RecoveryError
+from jarvis.ledger import Ledger
 from jarvis.lists import read_table, write_table
 from jarvis.memory import Memory
 from jarvis.persistence import DEFAULT_SQLITE_MIGRATIONS, migrate_sqlite
@@ -229,6 +230,35 @@ class MailTriageTests(DurableRunCase):
         self.assertIn("Nothing was sent", out)
         names = set(self.mail.tool_names())
         self.assertEqual(names, {"search_email", "read_email", "draft_email"})
+
+    def test_triage_leaves_out_senders_who_opted_out(self):
+        self.mail = Mailbox(("M1", "Alice", "alice@example.com", "Boiler visit", "Can you come on Tuesday?"),
+                            ("M2", "Bob", "bob@example.org", "Gate code", "What is the gate code?"),
+                            ("M3", "Cy", "cy@example.net", "Parking", "Where do I park?"))
+        self.use_mail(self.mail)
+        self.open()
+
+        def opt_out(email):
+            domain = email.partition("@")[2]
+            Ledger(self.state).import_json(json.dumps({
+                "organizations": [{"domain": domain, "name": domain, "source": "synthetic"}],
+                "contacts": [{"email": email, "domain": domain, "name": "Person", "role": "Contact",
+                              "source": "synthetic"}],
+                "events": [{"event_key": domain.replace(".", "-"), "email": email, "day": "2026-10-01",
+                            "kind": "do_not_contact", "note": "", "source": "synthetic"}]}))
+
+        opt_out("alice@example.com")
+        self.reply = lambda messages: '{"category":"reply","summary":"Asks a question.","reply":"Thanks."}'
+        code, out, err = self.jarvis("exec", "--job", "mail-triage", "--json")
+        self.assertEqual(code, 3, out + err)
+        asked = next(event for event in map(json.loads, out.splitlines()) if event["event"] == "PermissionRequested")
+        self.assertEqual(asked["summary"], "Save 2 reply drafts to Fastmail Drafts")
+        # Another sender opts out while the drafts wait. The rest are still saved.
+        opt_out("bob@example.org")
+        code, out, err = self.jarvis("runs", "approve", self.only_run()["run"])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.mail.drafts, ["cy@example.net"])
+        self.assertIn("2 emails were left out because of the outreach ledger: 2 opted out.", out)
 
 
 class WorkspaceRunTests(DurableRunCase):

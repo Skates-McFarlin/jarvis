@@ -17,6 +17,8 @@ from pydantic import StringConstraints, ValidationError
 
 from . import artifacts
 from .cancellation import check_turn
+from .ledger import ContactBlocked, Ledger
+from .list_flow import left_out_note
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .request_dump import request_scope
 from .taint import preview
@@ -88,15 +90,28 @@ class MailTriage:
                 self.run.put(key, self.sort(email["id"]))
             sorted_mail.append((email, self.run.get(key)))
         drafts = [(email, draft) for email, result in sorted_mail if (draft := self.draft(email, result)) is not None]
+        stopped = self.run.memo("stopped", lambda: self.stopped(drafts))
+        drafts = [(email, draft) for email, draft in drafts if email["id"] not in stopped]
         report = self.report(sorted_mail, len(drafts), len(earlier), more)
         self.run.memo("report", lambda: self.state.save_reference_turn(
             self.task, "Sort my unread mail", report, [], taint=("email",)))
         if not drafts:
-            return report
-        message = self.save_drafts(attempt, drafts)
+            return f"{report}\n\n{left_out_note(stopped.values())}" if stopped else report
+        message = self.save_drafts(attempt, drafts, list(stopped.values()))
         self.run.memo("saved", lambda: self.state.save_reference_turn(
             self.task, "Save the reply drafts", message, [], taint=("email",)))
         return f"{report}\n\n{message}"
+
+    def stopped(self, drafts):
+        """Emails whose sender the outreach ledger lists as opted out or bounced, and why."""
+        ledger, reasons = Ledger(self.state), {}
+        with self.state.transaction("BEGIN") as db:
+            for email, draft in drafts:
+                try:
+                    ledger.check_draft(db, draft, draft)
+                except ContactBlocked as exc:
+                    reasons[email["id"]] = exc.reason
+        return reasons
 
     def phase(self, text):
         if self.on_event is not None:
@@ -163,7 +178,8 @@ class MailTriage:
             lines.append(f"\n{count(drafts, 'reply draft')} written. Nothing is saved to Fastmail until you approve.")
         return "\n".join(lines)
 
-    def save_drafts(self, attempt, drafts):
+    def save_drafts(self, attempt, drafts, left_out):
+        """Ask once, then save the drafts. left_out holds why the ledger blocked others."""
         full = "\n\n---\n\n".join(f"To: {', '.join(draft.to)}\nSubject: {draft.subject}\n\n{draft.body}"
                                   for _, draft in drafts)
         written = [draft for _, draft in drafts]
@@ -180,6 +196,8 @@ class MailTriage:
                 self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None,
                                 draft_intent(email["id"]), cancel=self.cancel, content=final)
                 saved += 1
+            except ContactBlocked as exc:
+                left_out.append(exc.reason)
             except ToolError as exc:
                 if exc.code != "outcome_unknown":
                     raise
@@ -187,4 +205,6 @@ class MailTriage:
         message = f"Saved {count(saved, 'reply draft')} to Fastmail Drafts."
         if uncertain:
             message += f" Jarvis stopped while saving {uncertain} more, so check Fastmail Drafts before you retry."
+        if left_out:
+            message += " " + left_out_note(left_out)
         return message + " Nothing was sent."

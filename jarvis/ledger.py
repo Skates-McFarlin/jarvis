@@ -1,15 +1,18 @@
 """Relational, project-scoped contact identities and historical outreach events."""
 
+import hashlib
+import json
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator
 
 from .config import JarvisError
-from .lists import FREEMAIL
-from .tool_schema import Strict, strict_json
+from .lists import EMAIL, FREEMAIL
+from .tool_schema import Strict, ToolError, strict_json
 
 
 SCHEMA = """
@@ -63,6 +66,31 @@ def email_key(value):
             or ".." in local):
         raise ValueError("Use an email address with an ASCII local part and DNS domain.")
     return f"{local}@{domain_key(domain)}"
+
+
+class ContactBlocked(ToolError):
+    """The ledger does not allow an email. reason is how to say why."""
+
+    def __init__(self, reason):
+        super().__init__("contact_blocked", f"The email was not saved because of the outreach ledger: {reason}.")
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class OutreachDraft:
+    """Marks an email draft as outreach, so it follows the outreach rules and is recorded under key.
+
+    own holds the keys of earlier drafts that belong to the same piece of work and do not block this one.
+    """
+
+    key: str
+    source: str
+    own: frozenset = frozenset()
+
+
+def outreach_key(task_id, kind, subject):
+    """Identifies one piece of outreach in a chat, such as a list, whose drafts do not block each other."""
+    return f"{task_id}-{kind}-" + hashlib.sha256(json.dumps(subject).encode("utf-8")).hexdigest()[:40]
 
 
 class Organization(Strict):
@@ -148,15 +176,50 @@ class Ledger:
                 counts[label] = {"inserted": inserted, "duplicates": duplicates}
         return counts
 
-    def record_draft(self, draft_key, addresses, source):
+    def record_draft(self, db, draft_key, addresses, source):
         """Remember who a saved draft is for. It is kept apart from events, because nothing was sent."""
         rows = []
         for address in addresses:
             email = email_key(address)
             rows.append((self.state.project, email, email.partition("@")[2], draft_key, date.today().isoformat(), source))
-        with self.state.transaction("BEGIN IMMEDIATE") as db:
-            db.executemany("INSERT OR IGNORE INTO outreach_drafts(project,email,domain,draft_key,day,source) "
-                           "VALUES(?,?,?,?,?,?)", rows)
+        db.executemany("INSERT OR IGNORE INTO outreach_drafts(project,email,domain,draft_key,day,source) "
+                       "VALUES(?,?,?,?,?,?)", rows)
+
+    def check_draft(self, db, original, final, outreach=None):
+        """Raise ContactBlocked when the ledger does not allow this email draft. Every draft passes through here.
+
+        Outreach follows all the rules. Any other email is refused only when a recipient opted out or bounced, because
+        earlier contact is no reason to stop everyday mail. original is the draft before the user's changes.
+        """
+        def people(draft):
+            return [address.strip().lower() for address in (*draft.to, *draft.cc, *draft.bcc)]
+
+        if outreach is None:
+            reason = next(filter(None, (self._stopped(db, address) for address in people(final))), None)
+        else:
+            # A changed recipient is new to this work, so a draft the same work already saved for them counts.
+            added = set(people(final)) - set(people(original))
+            reason = self.refusal(db, people(final), outreach.own) or (
+                BLOCKED["already_contacted"] if any(self._drafts(db, email_key(address), ()) for address in added) else None)
+        if reason:
+            raise ContactBlocked(reason)
+
+    def _stopped(self, db, address):
+        """Why this person must not get any email, or None."""
+        try:
+            email = email_key(address)
+        except ValueError:
+            # The ledger holds only plain addresses, so look for one inside a form such as <name@example.com>.
+            found = EMAIL.search(address)
+            if found is None:
+                return None
+            email = found.group()
+        kinds = [row["kind"] for row in db.execute(
+            "SELECT kind FROM outreach_events WHERE project=? AND email=? ORDER BY day DESC,id DESC",
+            (self.state.project, email))]
+        if "do_not_contact" in kinds:
+            return BLOCKED["opted_out"]
+        return BLOCKED["invalid_address"] if kinds[:1] == ["bounced"] else None
 
     def _organization_history(self, db, domain, email, ignore):
         """The event or draft that counts most for anyone else at this domain, or None."""

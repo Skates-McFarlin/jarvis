@@ -27,6 +27,7 @@ from .context_budget import (
     fit_tool_output,
 )
 from .fastmail_mcp import FastmailMcpClient, save_exclusions
+from .ledger import Ledger
 from .mcp_read import McpResource
 from .prompt_boundary import (assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_text,
                               untrusted_message)
@@ -345,14 +346,14 @@ class ToolFlow:
             self.log(attempt, "outcome", (name,), result.status)
         return result
 
-    def direct(self, task_id, name, raw, intent_id, *, confirm=None, cancel=None, taint=()):
+    def direct(self, task_id, name, raw, intent_id, *, confirm=None, cancel=None, taint=(), outreach=None):
         """Run one tool with the caller's arguments. taint names the untrusted sources they derive from."""
         attempt = self.attempt(task_id, "explicit", confirm)
         attempt.taint.mark(*taint)
         self.log(attempt, "route", (name,), "explicit")
         self.log(attempt, "proposal", (name,), "received")
         try:
-            receipt = self.execute(attempt, (name,), name, raw, intent_id=intent_id, cancel=cancel)
+            receipt = self.execute(attempt, (name,), name, raw, intent_id=intent_id, cancel=cancel, outreach=outreach)
         except ToolError as exc:
             self.log(attempt, "outcome", (name,), exc.code)
             raise
@@ -710,7 +711,8 @@ class ToolFlow:
         self.log(attempt, "answer", (receipt.tool,), "canceled" if reply.canceled else "answered")
         return reply
 
-    def execute(self, attempt, shortlist, name, raw, *, text=None, target=None, intent_id=None, cancel=None):
+    def execute(self, attempt, shortlist, name, raw, *, text=None, target=None, intent_id=None, cancel=None,
+                outreach=None):
         check_turn(cancel)
         if self.only is not None and name in self.permitted(attempt.task["role"]) - self.only:
             raise plan_mode_error()
@@ -741,7 +743,8 @@ class ToolFlow:
                     else args.text
                 )
                 data = utf8_bytes(body)
-                status, write_target = self.write(attempt, name, args, data, text, intent_id, cancel=cancel)
+                status, write_target = self.write(attempt, name, args, data, text, intent_id, cancel=cancel,
+                                                  outreach=outreach)
                 return Receipt(status, name, write_target if write_target is not None else location)
             with self.state.transaction("BEGIN") as db:
                 self.guard(db, attempt, writes=False)
@@ -895,8 +898,12 @@ class ToolFlow:
             return f"Create the local draft {args.name}", args.content
         return "Replace the clipboard text", args.text
 
-    def write(self, attempt, name, args, data, text, intent_id, *, cancel=None, content=None):
-        """Run one write once. content is an approved replacement for args, which still identify the write."""
+    def write(self, attempt, name, args, data, text, intent_id, *, cancel=None, content=None, outreach=None):
+        """Run one write once. content is an approved replacement for args, which still identify the write.
+
+        Every email draft is checked against the outreach ledger here. outreach is an OutreachDraft when the email is
+        outreach rather than everyday mail.
+        """
         root = (
             self.draft_root if name == "draft_create"
             else self.fastmail.url if name == "email_draft_create" and self.fastmail is not None
@@ -906,7 +913,11 @@ class ToolFlow:
         intent = (provided_intent(intent_id) if intent_id is not None else
                   digest("prompt:" + text if text is not None else "direct:" + fingerprint))
         key = (attempt.task["id"], intent)
+        ledger = Ledger(self.state) if name == "email_draft_create" else None
         if not self.recorded_write(*key):
+            if ledger is not None:
+                with self.state.transaction("BEGIN") as db:
+                    ledger.check_draft(db, args, content or args, outreach)
             changes = self.confirm_write(
                 attempt, name, *self.describe_write(name, args), cancel,
                 artifact=artifacts.emails([args]) if name == "email_draft_create" else None)
@@ -932,6 +943,9 @@ class ToolFlow:
                 # The recorded write that let this one skip approval was withdrawn in the meantime.
                 raise ToolError("confirmation_required", "This action needs your approval. Retry the request.")
             else:
+                if ledger is not None:
+                    # Approval can change a recipient, and the ledger can change while it waits.
+                    ledger.check_draft(db, args, final, outreach)
                 db.execute("INSERT INTO tool_writes(task_id, intent, fingerprint) VALUES (?, ?, ?)", (*key, fingerprint))
         write_target = None
         try:
@@ -952,6 +966,9 @@ class ToolFlow:
                 status = "created"
                 with self.state.transaction("BEGIN IMMEDIATE") as db:
                     db.execute("UPDATE tool_writes SET receipt=? WHERE task_id=? AND intent=?", (status, *key))
+                    if outreach is not None:
+                        # Copies are often the user's own address, so only the recipients count as contacted.
+                        ledger.record_draft(db, outreach.key, final.to, outreach.source)
             else:
                 with self.state.transaction("BEGIN IMMEDIATE") as db:
                     self.guard(db, attempt, writes=True)

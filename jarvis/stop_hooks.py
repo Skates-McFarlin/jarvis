@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from pydantic import ValidationError
 
 from .config import JarvisError
-from .ledger import Ledger
+from .ledger import Ledger, outreach_key
 from .lists import email_column, emails_file, read_table, valid_email
 from .memory import Memory
 from .tool_schema import EmailDraftCreate, ToolError
@@ -179,6 +179,11 @@ def draft_intent(table, draft):
                           .encode("utf-8")).hexdigest()
 
 
+def list_key(task_id, name):
+    """Identifies the drafts saved from one file of emails in the outreach ledger, so they do not block each other."""
+    return outreach_key(task_id, "list", name.casefold())
+
+
 def outreach_source(root, name):
     """The list that name belongs to: name itself, or for a file of written emails the list they were written for."""
     table = read_table(root, name)
@@ -219,6 +224,7 @@ def verify_outreach(root, state, task_id, source, *, waived=(), saved=False):
             written[address] = row
     column_name = email_column(source)
     problems, blocked_rows, ledger = [], [], Ledger(state)
+    own = {list_key(task_id, emails.name)} if emails is not None else set()
     with state.transaction("BEGIN") as db:
         try:
             rules = draft_rules(Memory(state).prompt_records(db))
@@ -235,7 +241,7 @@ def verify_outreach(root, state, task_id, source, *, waived=(), saved=False):
                 return "more than one draft"
             status = row[column["status"]] if "status" in column else ""
             if status.startswith("skipped"):
-                if not ledger.refusal(db, [address]):
+                if not ledger.refusal(db, [address], own):
                     return "skipped, but the ledger allows it"
                 blocked_rows.append(address)
                 return None
@@ -248,7 +254,7 @@ def verify_outreach(root, state, task_id, source, *, waived=(), saved=False):
             if issue := draft_problem(draft.subject, draft.body, rules):
                 return issue
             if saved and provided_intent(draft_intent(emails, draft)) not in receipts:
-                if ledger.refusal(db, [address]):
+                if ledger.refusal(db, [address], own):
                     blocked_rows.append(address)
                     return None
                 return "the draft is not in Fastmail yet"

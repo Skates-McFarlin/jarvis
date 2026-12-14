@@ -220,7 +220,7 @@ def contact(box, email, kind):
     Ledger(box.state).import_json(json.dumps({
         "organizations": [{"domain": domain, "name": domain, "source": "synthetic"}],
         "contacts": [{"email": email, "domain": domain, "name": "Owner", "role": "Owner", "source": "synthetic"}],
-        "events": [{"event_key": f"event-{kind}", "email": email, "day": "2026-10-01", "kind": kind, "note": "",
+        "events": [{"event_key": f"event-{kind}-{domain.partition('.')[0]}", "email": email, "day": "2026-10-01", "kind": kind, "note": "",
                     "source": "synthetic"}]}))
 
 

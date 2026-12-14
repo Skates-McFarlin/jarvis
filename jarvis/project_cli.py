@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .core import section_evidence
 from .knowledge import Knowledge
-from .ledger import Ledger
+from .ledger import Ledger, OutreachDraft, outreach_key
 from .memory import Memory
 from .outreach import Outreach
 from .runtime import make_runtime
@@ -73,7 +73,9 @@ def run(args, config, state, backend, output, *, confirm=None):
         return
     if args.action == "draft":
         runtime = make_runtime(config, backend)
-        result = Outreach(config, state).draft(runtime, args.id, args.email, args.query, args.mode)
+        # A new version for the same person in the same objective is allowed.
+        key = outreach_key(args.id, "draft", args.email.strip().lower())
+        result = Outreach(config, state).draft(runtime, args.id, args.email, args.query, args.mode, own=frozenset({key}))
         if args.save_draft:
             payload = json.dumps({
                 "to": [result["to"]],
@@ -83,7 +85,8 @@ def run(args, config, state, backend, output, *, confirm=None):
             })
             receipt = ToolFlow(config, state).direct(
                 args.id, "email_draft_create", payload, args.intent_id, confirm=confirm,
-                taint=() if args.query is None else ("document",))
+                taint=() if args.query is None else ("document",),
+                outreach=OutreachDraft(key, "outreach draft", frozenset({key})))
             result["fastmail_draft"] = receipt.as_dict()
         if args.copy:
             print(f"Subject: {result['subject']}\n\n{result['body']}")

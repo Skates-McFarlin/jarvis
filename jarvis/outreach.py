@@ -81,10 +81,10 @@ class Outreach:
         self.config, self.state = config, state
         self.ledger, self.memory = Ledger(state), Memory(state)
 
-    def _snapshot(self, task_id, email, knowledge, query):
+    def _snapshot(self, task_id, email, knowledge, query, own=frozenset()):
         with self.state.transaction("BEGIN") as db:
             task, _, _, generation = self.state.request_snapshot(db, task_id, 0)
-            lookup = self.ledger.lookup(db, email)
+            lookup = self.ledger.lookup(db, email, own)
             disposition = lookup["disposition"]
             if disposition not in {"intro", "reply"}:
                 raise JarvisError(f"Draft blocked by ledger: {disposition}. Run outreach lookup for its source.")
@@ -108,11 +108,14 @@ class Outreach:
                    "max_body_words": rules.max_words, "allow_links": rules.allow_links, "evidence": evidence}
         return context, rules, generation, task["revision"]
 
-    def draft(self, runtime, task_id, email, query=None, mode="fast", directions=()):
-        """directions are the user's own words about how to write, such as "make them shorter"."""
+    def draft(self, runtime, task_id, email, query=None, mode="fast", directions=(), own=frozenset()):
+        """directions are the user's own words about how to write, such as "make them shorter".
+
+        own holds the ledger keys of earlier drafts that do not block this one, such as those of the same list.
+        """
         knowledge = Knowledge(self.state) if query is not None else None
         self.memory.run()
-        snapshot = self._snapshot(task_id, email, knowledge, query)
+        snapshot = self._snapshot(task_id, email, knowledge, query, own)
         context, rules, generation, _ = snapshot
         bounded = sanitize_untrusted_payload(context)
         bounded["untrusted_boundary"] = {"source": "document", "trust": "untrusted"}
@@ -142,7 +145,7 @@ class Outreach:
             raise JarvisError("The draft has missing, repeated or unknown evidence citations. Retry the request.")
         if draft_problem(draft.subject, draft.body, rules):
             raise JarvisError("The draft failed the product name, formatting, length or link checks. Retry the request.")
-        if self._snapshot(task_id, email, knowledge, query) != snapshot:
+        if self._snapshot(task_id, email, knowledge, query, own) != snapshot:
             raise JarvisError("Draft evidence changed during generation. Retry for a fresh draft.")
         return {"to": context["evidence"]["C1"]["email"], "subject": draft.subject, "body": draft.body,
                 "evidence": {key: context["evidence"][key] for key in draft.citations},

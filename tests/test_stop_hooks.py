@@ -3,9 +3,12 @@
 from dataclasses import replace
 import json
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from jarvis import project_cli
 from jarvis.config import Config, JarvisError
 from jarvis.ledger import Ledger
 from jarvis.lists import write_table
@@ -13,11 +16,13 @@ from jarvis.memory import Memory
 from jarvis.state import State
 from jarvis.stop_hooks import CodeChecks, check_outreach, code_checks, recheck, validate_config, waive
 from jarvis.taint import Approval
+from jarvis.tool_schema import ToolError
 from jarvis.workspace import Workspace, recheck_code
 from tests.baseline import ROOT
 from tests.test_artifacts import flow  # noqa: F401 (fixture)
-from tests.test_batch_scripts import contact, recipients
+from tests.test_batch_scripts import contact, merge_to, recipients, run as run_script
 from tests.test_durable_runs import DurableRunCase
+from tests.test_fastmail_mcp import _StubRuntime
 from tests.test_workspace import ACTIONS, BASE, EXPECTED, GOAL, make_project, plan
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows workspace file scope")
@@ -155,6 +160,95 @@ def test_an_opt_out_recorded_while_the_list_waits_for_approval_counts(outreach):
     outreach.flow.confirm = lambda request: contact(outreach, "a@alder.example", "do_not_contact") or True
     text = save_drafts(outreach)
     assert recipients(outreach) == ["b@birch.example"] and "1 opted out" in text and "Not complete" not in text
+
+
+def test_saved_list_drafts_count_as_contact_outside_their_list(outreach):
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example"))
+    save_drafts(outreach)
+    # New wording for a row of the same list is the user's own change, so it is offered.
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example", "Examplia has another exercise."))
+    assert "Created 1 draft " in save_drafts(outreach)
+    assert "1 already contacted" in run_script(outreach, merge_to("a@alder.example")).display_text()
+    outreach.task = outreach.state.create("admin", "Another chat")
+    assert "2 already contacted" in save_drafts(outreach)
+    assert recipients(outreach) == ["a@alder.example", "b@birch.example", "b@birch.example"]
+
+
+def test_a_recipient_edited_to_someone_the_list_already_reached_is_blocked(outreach):
+    save_emails(outreach, email("a@alder.example"), email("b@birch.example"))
+    save_drafts(outreach, limit=1)
+    outreach.answers.append(Approval({"edits": {"0": {"to": "a@alder.example"}}}))
+    assert "1 already contacted" in save_drafts(outreach)
+    assert recipients(outreach) == ["a@alder.example"]
+
+
+def test_a_list_with_colleagues_can_be_saved_in_parts(outreach):
+    write_table(outreach.root, "clinics.csv", ["email"], [{"email": "a@alder.example"}, {"email": "b@alder.example"}],
+                overwrite=True)
+    outreach.flow.runtime = _StubRuntime(json.dumps({
+        "subject": "A short exercise", "body": "Examplia has a short exercise.", "citations": ["C1", "C2", "M1"]}))
+    for _ in range(2):
+        outreach.flow.direct(outreach.task, "list_write_emails", '{"file":"clinics.csv","limit":1}', None)
+        text = save_drafts(outreach)
+    assert recipients(outreach) == ["a@alder.example", "b@alder.example"] and "Not complete" not in text
+
+
+# -- Single drafts ---------------------------------------------------------------
+
+
+def save_one(outreach, to, **options):
+    return outreach.flow.direct(outreach.task, "email_draft_create",
+                                json.dumps({"to": [to], "subject": "Hello", "body": "A note."}), None, **options)
+
+
+@pytest.mark.parametrize("kind", ["do_not_contact", "bounced"])
+@pytest.mark.parametrize("to", ["ceo@cedar.example", "CEO@Cedar.example", "<ceo@cedar.example>"])
+def test_a_single_draft_never_goes_to_someone_who_opted_out_or_bounced(outreach, kind, to):
+    contact(outreach, "ceo@cedar.example", kind)
+    with pytest.raises(ToolError) as caught:
+        save_one(outreach, to, taint=("email",))
+    assert caught.value.code == "contact_blocked" and outreach.asked == [] and recipients(outreach) == []
+
+
+@pytest.mark.parametrize("field", ["to", "cc", "bcc"])
+def test_a_single_draft_is_checked_again_after_an_edit(outreach, field):
+    contact(outreach, "ceo@cedar.example", "do_not_contact")
+    outreach.answers.append(Approval({"edits": {"0": {field: "ceo@cedar.example"}}}))
+    with pytest.raises(ToolError, match="opted out"):
+        save_one(outreach, "a@alder.example", taint=("email",))
+    assert recipients(outreach) == []
+    save_one(outreach, "a@alder.example", taint=("email",))
+    assert recipients(outreach) == ["a@alder.example"]
+
+
+def test_a_single_draft_can_go_to_people_already_in_touch(outreach):
+    contact(outreach, "ceo@cedar.example", "contacted")
+    contact(outreach, "x@dogwood.example", "do_not_contact")
+    for to in ("ceo@cedar.example", "info@cedar.example", "info@dogwood.example", "jos\u00e9@dogwood.example"):
+        save_one(outreach, to)
+    assert len(recipients(outreach)) == 4
+    # Everyday mail is not outreach, so it does not stop a later merge.
+    save_one(outreach, "a@alder.example")
+    run_script(outreach, merge_to("a@alder.example"))
+    assert recipients(outreach)[-2:] == ["a@alder.example"] * 2
+
+
+def test_outreach_drafts_from_the_command_line_follow_the_outreach_rules(outreach):
+    contact(outreach, "ceo@cedar.example", "contacted")
+    draft = {"to": "a@alder.example", "subject": "Hello", "body": "Examplia has a note."}
+    args = SimpleNamespace(command="outreach", action="draft", id=outreach.task, email="a@alder.example", mode="fast",
+                           query="visits", save_draft=True, copy=False, intent_id=None)
+
+    def save():
+        with patch.object(project_cli, "make_runtime"), patch.object(project_cli.Outreach, "draft", return_value=draft):
+            project_cli.run(args, outreach.config, outreach.state, None, lambda _: None, confirm=outreach.flow.confirm)
+
+    outreach.answers.append(Approval({"edits": {"0": {"to": "info@cedar.example"}}}))
+    with pytest.raises(ToolError, match="organization already contacted"):
+        save()
+    save()
+    assert recipients(outreach) == ["a@alder.example"]
+    assert "1 already contacted" in run_script(outreach, merge_to("a@alder.example")).display_text()
 
 
 def test_deleting_a_chat_removes_its_checks(outreach):

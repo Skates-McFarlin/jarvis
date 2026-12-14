@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from . import artifacts, batch_worker
 from .cancellation import check_turn
-from .ledger import Ledger
+from .ledger import ContactBlocked, Ledger, OutreachDraft
 from .list_flow import left_out_note, plural
 from .lists import MAX_ROWS, list_name, read_table, write_table
 from .runtime import pause_turn_limit
@@ -255,6 +255,10 @@ class BatchSteps:
         rows = [{str(key): "" if value is None else str(value) for key, value in row.items()} for row in rows]
         return {"kind": "csv", "name": name, "header": header, "rows": rows}
 
+    @staticmethod
+    def own(attempt, run):
+        return frozenset(ledger_key(attempt.task["id"], draft) for draft in run)
+
     def blocked(self, attempt, drafts, run):
         """For each email, why the outreach ledger does not allow it, or None.
 
@@ -262,7 +266,7 @@ class BatchSteps:
         run can write to several people at an organization, and a resumed run can finish.
         """
         ledger = Ledger(self.flow.state)
-        own = {ledger_key(attempt.task["id"], draft) for draft in run}
+        own = self.own(attempt, run)
         with self.flow.state.transaction("BEGIN") as db:
             return [ledger.refusal(db, (*draft.to, *draft.cc, *draft.bcc), own) for draft in drafts]
 
@@ -318,13 +322,10 @@ class BatchSteps:
                 approved = {intent(new_emails[index]): draft
                             for index, draft in artifacts.revise_drafts(new_emails, changes).items()}
                 notes.append(artifacts.change_note(artifact, changes))
-        # Approval can change a recipient, and the ledger can change while it waits.
-        reasons = dict(zip(approved, self.blocked(attempt, approved.values(), emails)))
-        approved = {key: draft for key, draft in approved.items() if reasons[key] is None}
 
         with flow.state.transaction("BEGIN IMMEDIATE") as db:
             flow.guard(db, attempt, writes=True)
-        done, names = [], []
+        done, names, left_out = [], [], []
         try:
             for number, (item, kept) in enumerate(zip(tables, rows)):
                 names.append(attempt.run.memo(f"saved:{number}", lambda item=item, kept=kept: write_table(
@@ -334,14 +335,17 @@ class BatchSteps:
                                    len(texts) - len(new_texts), cancel))
             done.append(self.write(attempt, "email_draft_create",
                                    [(intent(draft), draft, approved[intent(draft)]) for draft in new_emails
-                                    if intent(draft) in approved], len(emails) - len(new_emails), cancel))
+                                    if intent(draft) in approved], len(emails) - len(new_emails), cancel,
+                                   own=self.own(attempt, emails), left_out=left_out))
         except ToolError as exc:
             raise ToolError(exc.code, " ".join([str(exc), *filter(None, done)])) from None
-        return [*filter(None, done), *filter(None, notes)], names[0] if len(names) == 1 else None, [
-            *filter(None, reasons.values())]
+        return [*filter(None, done), *filter(None, notes)], names[0] if len(names) == 1 else None, left_out
 
-    def write(self, attempt, tool, drafts, repeated, cancel):
-        """Write approved drafts. Each is (intent, the draft that identifies it, the draft to save)."""
+    def write(self, attempt, tool, drafts, repeated, cancel, *, own=frozenset(), left_out=None):
+        """Write approved drafts. Each is (intent, the draft that identifies it, the draft to save).
+
+        own holds the ledger keys of this run's emails. left_out collects why the ledger blocked any of them.
+        """
         created = uncertain = 0
         email = tool == "email_draft_create"
         word, place = ("draft", "Fastmail Drafts") if email else ("local draft", "the drafts folder")
@@ -350,16 +354,17 @@ class BatchSteps:
             self.flow.progress(attempt, "batch_run", f"Saving draft {number} of {len(drafts)}")
             try:
                 self.flow.write(attempt, tool, draft, utf8_bytes(final.body if email else final.content), None, intent,
-                                cancel=cancel, content=final)
+                                cancel=cancel, content=final, outreach=OutreachDraft(
+                                    ledger_key(attempt.task["id"], draft), "batch_run draft", own) if email else None)
+            except ContactBlocked as exc:
+                left_out.append(exc.reason)
+                continue
             except ToolError as exc:
                 if exc.code == "outcome_unknown" and attempt.run.resumed:
                     uncertain += 1
                     continue
                 raise ToolError(exc.code, f"{exc} {plural(created, word)} created before stopping.") from None
             created += 1
-            if email:
-                # Copies are often the user's own address, so only the recipients count as contacted.
-                Ledger(self.flow.state).record_draft(ledger_key(attempt.task["id"], draft), final.to, "batch_run draft")
         parts = [f"Created {plural(created, word)} in {place}." + (" Nothing was sent." if email else "")
                  ] if drafts else []
         if repeated:

@@ -14,12 +14,12 @@ from pydantic import ValidationError
 from . import artifacts, stop_hooks
 from .cancellation import check_turn
 from .config import JarvisError
-from .ledger import Ledger, domain_key, email_key
+from .ledger import ContactBlocked, Ledger, OutreachDraft, domain_key, email_key
 from .lists import (compare, email_column, emails_file, list_name, name_column, read_table, site_domain, slug, valid_email,
                     write_table)
 from .runtime import pause_turn_limit
 from .steering import needs_new_turn
-from .stop_hooks import OUTREACH_TOOLS, WRITTEN, draft_intent, row_draft
+from .stop_hooks import OUTREACH_TOOLS, WRITTEN, draft_intent, list_key, row_draft
 from .taint import preview
 from .tool_io import utf8_bytes
 from .tool_schema import ToolError
@@ -241,6 +241,7 @@ class ListSteps:
         with self.flow.state.transaction("BEGIN IMMEDIATE") as db:
             self.flow.guard(db, attempt, writes=True)
         outreach, ledger = Outreach(self.flow.config, self.flow.state), Ledger(self.flow.state)
+        own = frozenset({list_key(attempt.task["id"], output)})
         written = skipped = failed = 0
         new_rows, stop, steered_from = [], None, 0
         allowed = self.flow.allowed(attempt.task["role"])
@@ -264,7 +265,7 @@ class ListSteps:
             try:
                 # Each email has the turn's time limit to itself, so a long batch is not cut off part-way.
                 with pause_turn_limit():
-                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, directions=[
+                    draft = outreach.draft(self.flow.runtime, attempt.task["id"], address, own=own, directions=[
                         *([attempt.guidance] if attempt.guidance else []), *run.steered[-3:]])
             except KeyboardInterrupt:
                 stop = ToolError("canceled", "Canceled while writing emails.")
@@ -326,11 +327,11 @@ class ListSteps:
             db.execute("INSERT OR IGNORE INTO contacts(project,email,domain,name,role,source) VALUES(?,?,?,?,?,?)",
                        (project, address, domain, person, role, source[:120]))
 
-    def refused(self, drafts):
+    def refused(self, drafts, own):
         """The drafts, by intent, that the outreach ledger does not allow, and why."""
         ledger = Ledger(self.flow.state)
         with self.flow.state.transaction("BEGIN") as db:
-            reasons = {intent: ledger.refusal(db, (*draft.to, *draft.cc, *draft.bcc)) for intent, draft in drafts.items()}
+            reasons = {intent: ledger.refusal(db, draft.to, own) for intent, draft in drafts.items()}
         return {intent: reason for intent, reason in reasons.items() if reason}
 
     # Step 4: Fastmail drafts
@@ -361,9 +362,11 @@ class ListSteps:
         def saved(intent):
             return self.flow.recorded_write(attempt.task["id"], provided_intent(intent))
 
+        key = list_key(attempt.task["id"], table.name)
+        outreach = OutreachDraft(key, f"list {table.name}"[:120], frozenset({key}))
         # The ledger may have changed since the emails were written.
         left_out = dict(attempt.run.memo("left_out", lambda: self.refused(
-            {intent: draft for draft, intent in filter(None, drafts) if not saved(intent)})))
+            {intent: draft for draft, intent in filter(None, drafts) if not saved(intent)}, outreach.own)))
         # One approval covers the batch, so list exactly the drafts this run will create. A resumed run keeps its
         # batch, including the drafts it already saved, so the approval still covers the same content.
         batch = attempt.run.memo("batch", lambda: [
@@ -384,9 +387,7 @@ class ListSteps:
                             for index, draft in artifacts.revise_drafts(fresh, changes).items()}
                 stop_hooks.waive(self.root, self.flow.state, attempt.task["id"], table.name,
                                  [draft.to[0] for draft, intent in waiting if intent not in approved])
-            # Approval can change a recipient, and the ledger can change while it waits.
-            left_out.update(self.refused({intent: draft for intent, draft in approved.items() if not saved(intent)}))
-            batch = [intent for intent in batch if intent in approved and intent not in left_out]
+                batch = [intent for intent in batch if intent in approved]
         for item in drafts:
             if created >= args.limit:
                 break
@@ -402,7 +403,10 @@ class ListSteps:
                                    f"Saving draft {batch.index(intent) + 1} of {len(batch)}")
             try:
                 result, _ = self.flow.write(attempt, "email_draft_create", draft, utf8_bytes(draft.body), None, intent,
-                                            cancel=cancel, content=approved.get(intent))
+                                            cancel=cancel, content=approved.get(intent), outreach=outreach)
+            except ContactBlocked as exc:
+                left_out[intent] = exc.reason
+                continue
             except ToolError as exc:
                 if exc.code == "outcome_unknown" and attempt.run.resumed and intent in batch:
                     # The crash hit while this one was being saved. Leave it alone and finish the others.

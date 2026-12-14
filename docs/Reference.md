@@ -105,7 +105,7 @@ When you ask whether Jarvis can do something ("Is it possible to…", "Are you a
 | `mcp_read` | One explicitly selected alias for a configured MCP text resource. |
 | `email_search` | Up to 10 Fastmail emails that match a `query`, with a short preview of each. An empty query lists the inbox. |
 | `email_read` | The text of the newest Fastmail email that matches a `query`. Attachments are named but not opened. |
-| `email_draft_create` | One new email in the Fastmail Drafts folder. Jarvis never sends it. |
+| `email_draft_create` | One new email in the Fastmail Drafts folder. Jarvis never sends it. Refused when a recipient [opted out or bounced](#who-can-get-a-draft). |
 | `list_gather` | A new CSV list in the drafts folder, from a public web search or from Fastmail mail. See [List steps](#list-steps). |
 | `list_compare` | A new CSV with the rows of one list that do or do not match another, by email, domain or name. |
 | `list_write_emails` | One outreach email per row of a list, saved to `<list>-emails.csv`. |
@@ -260,7 +260,7 @@ An approval covers exactly the content shown. If the content is different when t
 
 ### Mail triage
 
-`--job mail-triage` reads up to `--limit` unread inbox emails (20 by default, 50 at most), or the mail that `--query` matches. The local model puts each one under "Needs a reply", "Worth reading" or "Can wait" with a one-line summary, and writes a short reply where a person is waiting for an answer. The report is saved in a chat named Mail triage. All reply drafts then wait for one approval, and are saved to Fastmail Drafts only after it. Nothing is sent. Anything only you can decide is left in [square brackets] in the draft. No reply is written to no-reply addresses, and an email that already has a triage draft is left out next time.
+`--job mail-triage` reads up to `--limit` unread inbox emails (20 by default, 50 at most), or the mail that `--query` matches. The local model puts each one under "Needs a reply", "Worth reading" or "Can wait" with a one-line summary, and writes a short reply where a person is waiting for an answer. The report is saved in a chat named Mail triage. All reply drafts then wait for one approval, and are saved to Fastmail Drafts only after it. Nothing is sent. Anything only you can decide is left in [square brackets] in the draft. No reply is saved for a sender who [opted out or bounced](#who-can-get-a-draft), or for no-reply addresses, and an email that already has a triage draft is left out next time.
 
 To run it on weekday mornings once the PC has been idle for 10 minutes, register a Windows scheduled task from the Jarvis folder:
 
@@ -307,7 +307,21 @@ Plain "Find donut shops in Leeds" is still a web search question. To build a lis
 
 **Write emails** needs the local model and `product.name` in project memory, and uses the same drafting rules as `outreach draft` (word limit, links setting, required citations). Each listed address is added to the outreach ledger, with the list file and source page as its source, so the ledger's checks apply: a contact who opted out, bounced or was already contacted is saved with a `skipped:` status and no email. Jarvis writes up to 10 emails per message (25 at most) and adds them to the same `-emails.csv` file, so asking again continues with the rows that have none. An email the model does not finish is left for the next request.
 
-**Save Fastmail drafts** creates one draft per row with status `written`, up to 25 per message. Each draft is recorded by file, address, subject and body, so asking again never creates a duplicate. Emails are checked against the outreach ledger before you approve them, and again afterwards with any recipients you changed, by the same rules as [batch scripts](#batch-scripts). Blocked emails are left out and the result says why. If you changed a recipient to a blocked address, the row is offered again the next time.
+**Save Fastmail drafts** creates one draft per row with status `written`, up to 25 per message. Each draft is recorded by file, address, subject and body, so asking again never creates a duplicate. Emails that the [outreach rules](#who-can-get-a-draft) block are left out and the result says why. If you changed a recipient to a blocked address, the row is offered again the next time.
+
+### Who can get a draft
+
+Jarvis checks every email draft against the outreach ledger before it asks you to approve, and again as it saves, with any To, Cc or Bcc address you changed.
+
+| Draft | Not saved when |
+| --- | --- |
+| Outreach: batch scripts, **Save Fastmail drafts** and `outreach draft --save-draft` | A recipient opted out, bounced or was already contacted, or someone else at the same domain has outreach history |
+| Everyday mail: a single draft from a chat or plan, and mail triage replies | A recipient opted out or bounced |
+
+- Someone who replied can still get an outreach draft. Personal mailbox domains such as `gmail.com` do not count as an organization.
+- An outreach draft is recorded in the ledger for its To addresses when it is saved, so later outreach treats them as already contacted even if you never send it. Everyday mail is not recorded.
+- Drafts from one batch script, from one list in the same chat, or for one person in the same objective do not block each other. You can still reword a row or save a list in parts.
+- An address the ledger cannot check, such as one with non-English letters, gets no outreach draft.
 
 ## Batch scripts
 
@@ -334,7 +348,7 @@ A script can call these functions, within the same folders and role permissions 
 
 Scripts cannot search the web, use the clipboard or call the model, so wording comes from your template.
 
-**Saving.** What a script saves is only collected while it runs. You then review it in the Artifacts pane, where you can change or leave out emails and CSV rows. If a script fails, nothing has been saved, and the model gets up to two tries to correct it. A script in an approved plan is not changed, so the plan stops there instead. Emails are checked against the outreach ledger when the script ends, and again after you approve them, with any recipients you changed. An email is left out when any To, Cc or Bcc address opted out, bounced or was already contacted, or when someone else at the same domain has outreach history. Someone who replied can still get a draft. Personal mailbox domains such as `gmail.com` do not count as an organization. An address the ledger cannot check, such as one with non-English letters, is left out too. The result says how many emails were left out and why. Each saved email draft is recorded in the ledger for its To addresses, so a later script or **Write emails** treats them as already contacted even if you never send the draft. Emails within one script do not block each other. Identical drafts are saved once per chat. A resumed run does not run the script again.
+**Saving.** What a script saves is only collected while it runs. You then review it in the Artifacts pane, where you can change or leave out emails and CSV rows. If a script fails, nothing has been saved, and the model gets up to two tries to correct it. A script in an approved plan is not changed, so the plan stops there instead. Emails that the [outreach rules](#who-can-get-a-draft) block are left out, and the result says how many and why. Identical drafts are saved once per chat. A resumed run does not run the script again.
 
 **Limits.** A script can make 1,000 tool calls and save 100 emails, 100 text drafts and 10 CSV files. It stops after 5 minutes, 20 seconds of processor time or 256 MB of memory.
 
@@ -660,7 +674,7 @@ A suggestion must quote the user's own words. Names, numbers, addresses and link
 
 Review suggestions in the **Memory** panel. **Approve** saves the fact as an explicit revision, **Edit** lets you change it first, and **Dismiss** discards it. An approved fact stays out of prompts until the next session, which starts when Jarvis restarts or reloads the model, so the cached start of the prompt stays the same. Durable memory has its own labeled block in the system prompt, apart from session state and document evidence. The block holds each fact's key and value, without its source or revision. Set `suggestions = false` under `[memory]` in `jarvis.toml` to turn suggestions off.
 
-`outreach import` accepts JSON with `organizations`, `contacts` and `events` arrays. Use the synthetic JSON under `fixtures/outreach` for field examples. Contacts dedupe by normalized email and organizations by normalized domain. Supply a stable `event_key` for each historical event. Identical event replays are idempotent and an incompatible reuse aborts the batch. Status follows the latest dated event and same-day ties follow insertion order. An opt-out remains in force. A new contact at an organization with prior outreach is flagged before a draft is generated. Personal mailbox domains such as `gmail.com` are not treated as one organization. For a known contact, `outreach lookup` lists drafts saved by [batch scripts](#batch-scripts) under `drafts`, apart from the events in `history`.
+`outreach import` accepts JSON with `organizations`, `contacts` and `events` arrays. Use the synthetic JSON under `fixtures/outreach` for field examples. Contacts dedupe by normalized email and organizations by normalized domain. Supply a stable `event_key` for each historical event. Identical event replays are idempotent and an incompatible reuse aborts the batch. Status follows the latest dated event and same-day ties follow insertion order. An opt-out remains in force. A new contact at an organization with prior outreach is flagged before a draft is generated. Personal mailbox domains such as `gmail.com` are not treated as one organization. For a known contact, `outreach lookup` lists saved [outreach drafts](#who-can-get-a-draft) under `drafts`, apart from the events in `history`.
 
 ```powershell
 py -3.11 -X utf8 -m jarvis memory set product.name Examplia --source "Founder confirmed current name"
@@ -670,6 +684,6 @@ py -3.11 -X utf8 -m jarvis outreach lookup mira@alderbridge.example
 py -3.11 -X utf8 -m jarvis outreach draft 1 mira@alderbridge.example --query "Examplia head model facial expression ten-minute activity exercise outline"
 ```
 
-Use the actual objective ID in place of `1`. The draft command requires a local model server and an eligible ledger entry. It rebuilds its prompt from current sources with tools disabled. Output includes a subject, body and citation map. Add `--copy` to print just the subject and body. `outreach.max_words` and `outreach.allow_links` are enforced on generated copy. The default is 140 body words with links disabled. Other explicit preferences are supplied to the model as instructions with provenance. Drafts are printed locally and are not recorded in the ledger.
+Use the actual objective ID in place of `1`. The draft command requires a local model server and an eligible ledger entry. It rebuilds its prompt from current sources with tools disabled. Output includes a subject, body and citation map. Add `--copy` to print just the subject and body. `outreach.max_words` and `outreach.allow_links` are enforced on generated copy. The default is 140 body words with links disabled. Other explicit preferences are supplied to the model as instructions with provenance. Drafts are printed locally. Add `--save-draft` to save one to Fastmail, which also records it in the ledger.
 
 Run the full synthetic lifecycle without model weights with `py -3.11 -X utf8 -m tests.outreach_workflow --out .jarvis/outreach-workflow.json`.
