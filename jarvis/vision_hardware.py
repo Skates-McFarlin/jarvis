@@ -19,6 +19,7 @@ from .hardware import (NO_WINDOW, command_output, free_port, gpu_snapshot, peak_
 from .runtime import Llama
 from .screen_capture import Frame, Rect
 from .screen_review import ScreenReview, check_screen
+from .server_key import ServerKey, new_key, server_env
 from .tool_schema import ToolError
 
 
@@ -66,6 +67,7 @@ def connected_vision(config, deadline, cancel):
         stamp = json.loads(credential_path(config).read_text(encoding="utf-8"))
         endpoint = replace(config.endpoints["llama"], model=stamp["alias"])
         runtime = Llama(endpoint, min(1.5, deadline - time.monotonic()), config.context)
+        runtime.api_key = ServerKey(config.state_dir, runtime.port).read
         props = runtime.get("/props")
         check_screen(deadline, cancel)
         runtime.timeout = min(1.5, deadline - time.monotonic())
@@ -97,20 +99,24 @@ def profile_server(config, inputs, placement, output, *, port=None):
                "--host", local.host, "--port", str(local.port), "--ctx-size", str(config.context),
                "--parallel", "1", "--n-gpu-layers", str(config.hardware["gpu_layers"]), "--device", "CUDA0",
                "--jinja", "--no-context-shift", "--cache-type-k", "f16", "--cache-type-v", "f16",
-               "--flash-attn", "auto", "--reasoning-format", "deepseek", "--no-webui"]
+               "--flash-attn", "auto", "--reasoning-format", "deepseek", "--no-slots", "--no-webui"]
     if is_vision:
         command.extend(("--mmproj", str(projector), "--image-max-tokens", "1024"))
         if placement == "unified-cpu":
             command.append("--no-mmproj-offload")
     else:
         command.append("--no-mmproj")
-    process = subprocess.Popen(command, cwd=server.parent, env=env, stdout=output, stderr=subprocess.STDOUT,
+    key = new_key()
+    shared_key = ServerKey(config.state_dir, local.port)
+    local.api_key = lambda: key
+    process = subprocess.Popen(command, cwd=server.parent, env=server_env(key, env), stdout=output, stderr=subprocess.STDOUT,
                                creationflags=NO_WINDOW)
     stamp = credential_path(config)
     partial = stamp.with_name(f"{stamp.stem}-{alias}.tmp")
     published = False
     try:
         wait_for_model(local, process)
+        shared_key.publish(key)
         if is_vision:
             stamp.parent.mkdir(parents=True, exist_ok=True)
             partial.write_text(json.dumps({"alias": alias, "model": str(model),
@@ -121,6 +127,7 @@ def profile_server(config, inputs, placement, output, *, port=None):
         yield local, config, process
     finally:
         partial.unlink(missing_ok=True)
+        shared_key.clear(key)
         if published and stamp.exists():
             # Only clean up the receipt for this instance.
             try:

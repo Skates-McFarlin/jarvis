@@ -35,6 +35,8 @@ class Endpoint:
     url: str
     model: str
     keep_alive: str = "10m"
+    # Use a llama server that reports no model alias. Prompts go to whatever program answers on the port.
+    allow_unidentified_server: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,8 @@ class Config:
             raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
         if not isinstance(config.memory.get("suggestions", True), bool):
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
+        if not isinstance(config.endpoints["llama"].allow_unidentified_server, bool):
+            raise JarvisError("Set [llama] allow_unidentified_server to true or false in TOML.")
         if any(not isinstance(value, bool) for value in config.decisions.values()):
             raise JarvisError("Set each [decisions] entry to true or false in TOML.")
         if not isinstance(config.overlay.get("hotkey", ""), str):

@@ -24,8 +24,12 @@ Start a resident server in its own PowerShell terminal. This example uses Q4_K_M
 ```powershell
 $jarvisServer = Join-Path $env:LOCALAPPDATA 'JarvisRuntime\b12977\llama-server.exe'
 $jarvisModel = Join-Path $env:USERPROFILE 'JarvisModels\Qwen3.5-9B-Q4_K_M.gguf'
-& $jarvisServer --model $jarvisModel --alias jarvis --host 127.0.0.1 --port 8080 --ctx-size 4096 --parallel 1 --n-gpu-layers 99 --device CUDA0 --jinja --no-mmproj --no-context-shift --cache-type-k f16 --cache-type-v f16 --flash-attn auto --reasoning-format deepseek --slots
+& $jarvisServer --model $jarvisModel --alias jarvis --host 127.0.0.1 --port 8080 --ctx-size 4096 --parallel 1 --n-gpu-layers 99 --device CUDA0 --jinja --no-mmproj --no-context-shift --cache-type-k f16 --cache-type-v f16 --flash-attn auto --reasoning-format deepseek --no-webui
 ```
+
+A server you start this way has no key, so web pages and other programs on your computer can use it while it runs. Servers that Jarvis starts, including `vision-serve`, require a new random key for each launch. The key is saved encrypted for your Windows account in the state directory, so the window and `jarvis exec` can share a server when they use the same state directory.
+
+Before each prompt, Jarvis checks that the program on the port reports a model alias, as llama.cpp does. If it does not, nothing is sent. To use a compatible server that reports none, set `allow_unidentified_server = true` under `[llama]`. Jarvis then sends prompts to whatever program answers on that port. This check catches an unrelated program by accident, not one that pretends to be a model server.
 
 Then open another PowerShell terminal in this folder. Replace `1` with the task ID returned by `task start`.
 

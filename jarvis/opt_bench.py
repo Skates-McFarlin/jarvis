@@ -53,6 +53,7 @@ from .resource_governor import (
     WorkloadState,
 )
 from .runtime import make_runtime
+from .server_key import new_key, server_env
 from .state import State
 from .suite import benchmark_mode, execute_case, load_fixture
 from .turns import Turns
@@ -213,6 +214,8 @@ def _run_live_case(
         endpoints=config.endpoints | {"llama": endpoint},
     )
     runtime = make_runtime(local_cfg, "llama")
+    key = new_key()
+    runtime.api_key = lambda: key
     profile = RuntimeProfile(
         id=case.id,
         label=case.label,
@@ -266,7 +269,8 @@ def _run_live_case(
         with tempfile.TemporaryFile() as log:
             started = time.perf_counter()
             process = subprocess.Popen(
-                cmd, cwd=server.parent, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW
+                cmd, cwd=server.parent, env=server_env(key, env), stdout=log, stderr=subprocess.STDOUT,
+                creationflags=NO_WINDOW,
             )
             wait_for_model(runtime, process)
             startup_ms = round((time.perf_counter() - started) * 1000.0, 2)

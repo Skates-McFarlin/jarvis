@@ -8,16 +8,19 @@ from __future__ import annotations
 import http.client
 import threading
 import time
-from urllib.parse import urlsplit
 
 from .config import Config, JarvisError
 from .model_registry import default_model_dir, discover_llama_server
 from .model_switcher import SubprocessLlamaLifecycle
+from .runtime import loopback_address, unidentified_server
+from .server_key import ServerKey
 
 # How long to wait for a server that another Jarvis process is still loading.
 LOADING_WAIT_S = 120.0
 # How long a headless run may take to stop the server it started.
 STOPPING_WAIT_S = 20.0
+# How long a healthy server may take to accept the shared key: its launcher shares the key just after it loads.
+KEY_WAIT_S = 3.0
 _reclaiming = threading.Lock()
 
 
@@ -45,17 +48,22 @@ def build_llama_lifecycle(config: Config) -> SubprocessLlamaLifecycle | None:
     server_path = discover_llama_server()
     if server_path is None:
         return None
-    endpoint = config.endpoints.get("llama")
-    parsed = urlsplit(endpoint.url if endpoint is not None else "http://127.0.0.1:8080")
-    host = parsed.hostname or "127.0.0.1"
-    port = int(parsed.port or 8080)
+    host, port = loopback_address(config.endpoints["llama"].url)
     return SubprocessLlamaLifecycle(
         server_path,
+        server_key=ServerKey(config.state_dir, port),
         host=host,
         port=port,
         model_dir=default_model_dir(),
         health_check=lambda: probe_llama_health(host, port),
     )
+
+
+def wait_for_alias(lifecycle: SubprocessLlamaLifecycle) -> str | None:
+    deadline = time.monotonic() + KEY_WAIT_S
+    while (alias := lifecycle.served_model_alias()) is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return alias
 
 
 def autoload_active_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> None:
@@ -72,7 +80,7 @@ def autoload_active_model(lifecycle: SubprocessLlamaLifecycle, registry, switche
         time.sleep(0.5)  # jarvis exec is loading the model.
     if (
         probe_llama_health(lifecycle.host, lifecycle.port)
-        and lifecycle.served_model_alias() == active_id
+        and wait_for_alias(lifecycle) == active_id
     ):
         switcher.refresh_server_context()
         return
@@ -102,7 +110,8 @@ def reclaim_model(lifecycle: SubprocessLlamaLifecycle, registry, switcher) -> No
         _reclaiming.release()
 
 
-def ensure_model(lifecycle: SubprocessLlamaLifecycle | None, registry, switcher) -> None:
+def ensure_model(lifecycle: SubprocessLlamaLifecycle | None, registry, switcher, *,
+                 allow_unidentified: bool = False) -> None:
     """Make the active model available to a run without a window, or explain why it is not.
 
     A server that the window started is shared. One started here ends with this process.
@@ -113,7 +122,11 @@ def ensure_model(lifecycle: SubprocessLlamaLifecycle | None, registry, switcher)
     deadline = time.monotonic() + LOADING_WAIT_S
     while lifecycle._server_answers():
         if probe_llama_health(lifecycle.host, lifecycle.port):
-            alias = lifecycle.served_model_alias()
+            alias = lifecycle.served_model_alias() if allow_unidentified else wait_for_alias(lifecycle)
+            if alias is None and not allow_unidentified:
+                if not lifecycle._server_answers():
+                    continue  # It stopped while it was being checked.
+                raise JarvisError(unidentified_server(lifecycle.host, lifecycle.port))
             # A server with any other name was set up by hand for this endpoint, so it is the one to use.
             if alias != active_id and alias in {profile.id for profile in registry.list_profiles()}:
                 raise JarvisError(f"The server on {lifecycle.host}:{lifecycle.port} is serving {alias}, not "

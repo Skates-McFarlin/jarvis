@@ -141,7 +141,8 @@ def run_headless(config, state, start, *, as_json=False, model=True):
             context = ShellContext.create(config, state=state, adapter=HeadlessAdapter(controller),
                                           lifecycle=lifecycle)
             if model:
-                ensure_model(lifecycle, context.model_registry, context.model_switcher)
+                ensure_model(lifecycle, context.model_registry, context.model_switcher,
+                             allow_unidentified=config.endpoints["llama"].allow_unidentified_server)
             handle = start(controller, context)
             while any(run.run_id == handle.run_id for run in controller.active_runs()):
                 time.sleep(0.05)

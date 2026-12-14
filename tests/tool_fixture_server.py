@@ -13,6 +13,11 @@ def tool_server():
         def log_message(self, *_):
             pass
 
+        def do_GET(self):  # /props, which Jarvis reads before it sends a prompt.
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"model_alias": "fixture"}')
+
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append((self.path, data))

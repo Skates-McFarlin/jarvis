@@ -31,6 +31,7 @@ from .model_registry import (
     estimate_memory_fit,
     resolve_model_paths,
 )
+from .server_key import ServerKey, new_key, server_env
 from .win_job import KillOnCloseJob
 
 
@@ -98,6 +99,7 @@ class SubprocessLlamaLifecycle:
         self,
         server_path: Path,
         *,
+        server_key: ServerKey,
         host: str = "127.0.0.1",
         port: int = 8080,
         model_dir: Path | None = None,
@@ -106,6 +108,8 @@ class SubprocessLlamaLifecycle:
         shutdown_timeout_s: float = 8.0,
     ) -> None:
         self.server_path = Path(server_path)
+        self._server_key = server_key
+        self._launch_key: str | None = None  # The key of the server this process started.
         self.host = host
         self.port = int(port)
         self.model_dir = Path(model_dir) if model_dir is not None else None
@@ -122,14 +126,15 @@ class SubprocessLlamaLifecycle:
         conn: http.client.HTTPConnection | None = None
         try:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
-            conn.request("GET", "/props")
+            key = self._launch_key or self._server_key.read()
+            conn.request("GET", "/props", headers={"Authorization": f"Bearer {key}"} if key else {})
             resp = conn.getresponse()
             body = resp.read()
             if resp.status != 200:
                 return None
             props = json.loads(body.decode("utf-8"))
             return props if isinstance(props, dict) else None
-        except (OSError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):
             return None
         finally:
             if conn is not None:
@@ -173,6 +178,9 @@ class SubprocessLlamaLifecycle:
     def unload_current(self, profile: ModelProfile | None) -> None:
         proc = self._process
         self._process = None
+        key, self._launch_key = self._launch_key, None
+        if key is not None:
+            self._server_key.clear(key)
         if proc is None:
             return
         if proc.poll() is None:
@@ -219,8 +227,10 @@ class SubprocessLlamaLifecycle:
                 f"start {profile.name}. Close the other server (or the Jarvis copy that started it) "
                 "and try again."
             )
+        key = new_key()
         proc = subprocess.Popen(
             cmd,
+            env=server_env(key),
             cwd=self.server_path.parent if self.server_path.parent.is_dir() else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -230,6 +240,7 @@ class SubprocessLlamaLifecycle:
             self._job = _KillOnCloseJob()
         self.job_assigned = self._job.assign(proc)
         self._process = proc
+        self._launch_key = key
         recent_output: deque[str] = deque(maxlen=120)
         self._recent_output = recent_output
 
@@ -258,15 +269,23 @@ class SubprocessLlamaLifecycle:
             deadline = time.monotonic() + self.startup_timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    self._launch_key = None
                     drain_thread.join(timeout=0.5)
                     out = "\n".join(recent_output)[-1000:]
                     raise JarvisError(f"llama-server exited during model load (code {proc.returncode}): {out}")
                 if self.health_check():
                     self._verify_serving(profile)
-                    return
+                    break
                 time.sleep(0.2)
+            else:
+                self.unload_current(profile)
+                raise JarvisError(f"llama-server timed out loading {profile.name}.")
+        # Shared only once this server holds the port, so a launch that lost a race cannot replace the winner's key.
+        try:
+            self._server_key.publish(key)
+        except JarvisError:
             self.unload_current(profile)
-            raise JarvisError(f"llama-server timed out loading {profile.name}.")
+            raise
 
     def _verify_serving(self, profile: ModelProfile) -> None:
         """Check that the server answering on the port is the one serving profile, not another."""

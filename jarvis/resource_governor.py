@@ -166,7 +166,8 @@ class RuntimeProfile:
             "--cache-type-v", self.kv_cache_v,
             "--flash-attn", effective_fa,
             "--reasoning-format", "deepseek",
-            "--slots",
+            "--no-slots",  # On by default. It reports on prompts being processed.
+            "--no-webui",
         ]
         if self.gpu_layers > 0 and self.backend == "cuda":
             cmd.extend(("--device", "CUDA0"))

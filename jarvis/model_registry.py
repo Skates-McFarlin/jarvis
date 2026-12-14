@@ -312,7 +312,8 @@ class ModelProfile:
             "--cache-type-k", tuning.kv_cache_k,
             "--cache-type-v", tuning.kv_cache_v,
             "--flash-attn", tuning.flash_attn,
-            "--slots",
+            "--no-slots",  # On by default. It reports on prompts being processed.
+            "--no-webui",
         ]
 
         if not tuning.use_mmap:

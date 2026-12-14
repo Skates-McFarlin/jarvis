@@ -17,6 +17,7 @@ from .config import Config, Endpoint, JarvisError, Mode
 from .context_budget import estimate_json_tokens, estimate_messages_tokens
 from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
 from .request_dump import RequestDumper, build_record, dump_dir, dump_enabled
+from .server_key import ServerKey
 
 
 @dataclass(frozen=True)
@@ -187,19 +188,35 @@ def pause_turn_limit():
             _TURN_DEADLINE.set((turn[0] + time.perf_counter() - started, turn[1]))
 
 
+def loopback_address(url: str) -> tuple[str, int]:
+    """Return the host and port of a plain HTTP loopback URL, with localhost as 127.0.0.1. Refuse any other URL.
+
+    Windows may resolve localhost to ::1 first, so the server and its clients must use the same address.
+    """
+    try:
+        parsed = urlsplit(url)
+        host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
+        port = parsed.port or 80
+        local = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = False
+    if (not local or parsed.scheme != "http" or parsed.username is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise JarvisError("Set a plain HTTP loopback endpoint in TOML, for example http://127.0.0.1:8080.")
+    return host, port
+
+
+def unidentified_server(host: str, port: int) -> str:
+    return (f"The program on {host}:{port} did not identify itself as a model server Jarvis can use, so nothing "
+            "was sent to it. Close it, or change the port under [llama] in jarvis.toml.")
+
+
 class Runtime:
     def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
-        parsed = urlsplit(endpoint.url)
-        try:
-            local = parsed.hostname == "localhost" or ipaddress.ip_address(parsed.hostname).is_loopback
-        except ValueError:
-            local = False
-        if (parsed.scheme != "http" or not local or parsed.username is not None
-                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-            raise JarvisError("Set a plain HTTP loopback endpoint in TOML, for example http://127.0.0.1:8080.")
+        self.host, self.port = loopback_address(endpoint.url)
         self.endpoint = endpoint
-        self.host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
-        self.port = parsed.port or 80
+        # Asked before each request, because every launch of the server has a new key.
+        self.api_key = lambda: None
         self.timeout = timeout
         self.context = context
         self.on_recover = on_recover
@@ -225,10 +242,17 @@ class Runtime:
         room = int(self.context) - used - max(64, int(self.context) // 16)
         return max(mode.max_tokens, min(ceiling, room))
 
+    def auth_headers(self):
+        key = self.api_key()
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def confirm_server(self):
+        """Raise if the program on the port is not a model server. Called before a prompt is sent to it."""
+
     def get(self, path):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
         try:
-            connection.request("GET", path)
+            connection.request("GET", path, headers=self.auth_headers())
             with connection.getresponse() as response:
                 return read_json_response(response)
         except (OSError, http.client.HTTPException, ValueError, JarvisError) as exc:
@@ -342,11 +366,15 @@ class Runtime:
 
         def fetch():
             try:
+                self.confirm_server()
+                if stop.is_set():
+                    return
                 connection.connect()
                 if stop.is_set():
                     return
                 connection.sock.settimeout(self.timeout)
-                connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                connection.request("POST", path, json.dumps(body),
+                                   {"Content-Type": "application/json", **self.auth_headers()})
                 with connection.getresponse() as response:
                     if response.status != 200:
                         read_json_response(response)
@@ -458,6 +486,24 @@ class Runtime:
 
 
 class Llama(Runtime):
+    def confirm_server(self):
+        if self.endpoint.allow_unidentified_server:
+            return
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
+        try:
+            connection.request("GET", "/props", headers=self.auth_headers())
+            with connection.getresponse() as response:
+                if response.status == 503:
+                    read_json_response(response)  # Still loading: report that.
+                try:
+                    props = read_json_response(response)
+                except (ValueError, JarvisError):
+                    props = None
+        finally:
+            connection.close()
+        if not isinstance(props, dict) or not isinstance(props.get("model_alias"), str) or not props["model_alias"]:
+            raise JarvisError(unidentified_server(self.host, self.port))
+
     def health(self):
         return self.get("/health")
 
@@ -585,6 +631,8 @@ class Ollama(Runtime):
 def make_runtime(config: Config, backend: str):
     adapter = {"llama": Llama, "ollama": Ollama}[backend]
     runtime = adapter(config.endpoints[backend], config.timeout_seconds, config.context)
+    if backend == "llama":
+        runtime.api_key = ServerKey(config.state_dir, runtime.port).read
     if dump_enabled(config):
         runtime.request_dump = RequestDumper(dump_dir(config))
     return runtime

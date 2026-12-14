@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config import JarvisError
 from .runtime import make_runtime
+from .server_key import new_key, server_env
 from .suite import bench, not_run, write_skips
 
 
@@ -188,6 +189,8 @@ def run_profile(config, fixture, fixture_hash, sink, labels, server, model, vers
     endpoint = replace(config.endpoints["llama"], url=f"http://127.0.0.1:{port}", model="jarvis")
     local = replace(config, endpoints=config.endpoints | {"llama": endpoint})
     runtime = make_runtime(local, "llama")
+    key = new_key()
+    runtime.api_key = lambda: key
     folder = config.state_dir / "logs"
     folder.mkdir(parents=True, exist_ok=True)
     stamp = sink.run_id.replace(":", "_")
@@ -196,7 +199,7 @@ def run_profile(config, fixture, fixture_hash, sink, labels, server, model, vers
                "--host", "127.0.0.1", "--port", str(port), "--ctx-size", str(config.context),
                "--parallel", "1", "--n-gpu-layers", str(config.hardware["gpu_layers"]), "--device", "CUDA0",
                "--jinja", "--no-mmproj", "--no-context-shift", "--cache-type-k", "f16", "--cache-type-v", "f16",
-               "--flash-attn", "auto", "--reasoning-format", "deepseek", "--slots"]
+               "--flash-attn", "auto", "--reasoning-format", "deepseek", "--slots", "--no-webui"]
     baseline = gpu_snapshot()
     peaks = {}
     sample_count = 0
@@ -222,7 +225,7 @@ def run_profile(config, fixture, fixture_hash, sink, labels, server, model, vers
         with log.open("wb") as output:
             monitor.start()
             started = time.perf_counter()
-            process = subprocess.Popen(command, cwd=server.parent, env=env, stdout=output, stderr=subprocess.STDOUT,
+            process = subprocess.Popen(command, cwd=server.parent, env=server_env(key, env), stdout=output, stderr=subprocess.STDOUT,
                                        creationflags=NO_WINDOW)
             wait_for_model(runtime, process)
             startup_ms = round((time.perf_counter() - started) * 1000, 2)
