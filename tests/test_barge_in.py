@@ -12,6 +12,7 @@ from jarvis.barge_in import CLEAN, CONFIRM, INTERRUPT, PAUSE, RESUME, SETTLE, Ba
 from jarvis.config import Config, JarvisError
 from jarvis.runtime import make_runtime
 from jarvis.state import State
+from jarvis.tts_stream import CODE_BLOCK_SPOKEN_CUE
 from jarvis.turns import Turns
 from jarvis.voice import FRAME, Voice, VoiceTurn, repeats
 from jarvis.voice_commands import VoiceCommands
@@ -73,6 +74,39 @@ def test_a_voice_mistaken_for_echo_does_not_raise_the_bar_for_good():
     hear(detector, 0.02, 40)
     detector.reset()
     assert detector.echo < high / 2
+
+
+def test_a_device_change_during_a_pause_still_ends_it():
+    detector = BargeIn(LoudnessVad())
+    detector.reset()
+    assert hear(detector, 0.03, 2)[-1] == PAUSE
+    detector.forget()
+    assert hear(detector, 0.0, SETTLE + CONFIRM)[-1] == RESUME
+    assert detector.echo == 0.0  # Nothing heard through the old device counts.
+
+
+def test_a_device_change_waits_for_the_frame_being_judged(monkeypatch):
+    detector = BargeIn(LoudnessVad())
+    detector.reset()
+    judging, go_on = threading.Event(), threading.Event()
+
+    def slow_rms(_frame):
+        judging.set()
+        assert go_on.wait(5)
+        return 0.03
+
+    monkeypatch.setattr("jarvis.barge_in.rms", slow_rms)
+    hearing = threading.Thread(target=hear, args=(detector, 0.03))
+    changing = threading.Thread(target=detector.forget)
+    hearing.start()
+    assert judging.wait(5)
+    changing.start()
+    changing.join(0.1)
+    waited = changing.is_alive()
+    go_on.set()
+    hearing.join(5)
+    changing.join(5)
+    assert waited and detector.ratios == []
 
 
 def test_silero_stream_matches_the_packaged_model():
@@ -230,7 +264,7 @@ def test_talking_over_an_answer_stops_it_and_asks_the_new_request(loop):
     assert loop.speaker.aborted == [first.id]
     assert second.source == "barge_in" and ANSWER in second.text
     assert len(loop.server.requests) == 2 and "tools" not in loop.server.requests[-1][1]
-    assert loop.mic.closed.is_set() and not loop.voice.mic_open
+    until(lambda: loop.mic.closed.is_set() and not loop.voice.mic_open)  # It also listened over the second answer.
 
 
 def test_stop_ends_the_answer_without_asking_the_model(loop):
@@ -263,12 +297,48 @@ def test_its_own_words_are_not_a_request(loop):
     assert not repeats("", "anything") and not repeats("pen the", "Open the door")
 
 
-def test_an_echoed_command_is_not_run(loop):
-    loop.speaker.hold = False
-    turn = VoiceTurn(loop.task, True, source="barge_in", over="You could say open calculator next.")
+@pytest.mark.parametrize("heard", ["open calculator", "Yes, certainly."])
+def test_a_short_echo_is_not_a_request(loop, heard):
+    turn = VoiceTurn(loop.task, True, source="barge_in", over="Yes, certainly. You could say open calculator next.")
     loop.voice.active = turn
-    loop.voice._respond_body(turn, ["open calculator"])  # find_app fails the test if it is reached.
-    assert turn.transcript == "open calculator" and len(loop.server.requests) == 1
+    loop.voice._respond_body(turn, [heard])  # find_app fails the test if it is reached.
+    assert (turn.phase, turn.transcript, turn.text) == ("Ready", "", "")
+    assert loop.detector.mistakes == 1 and loop.server.requests == []
+
+
+def test_stop_is_obeyed_when_the_answer_says_it_too(loop):
+    turn = VoiceTurn(loop.task, True, source="barge_in", over="Say stop to end the answer.")
+    loop.voice.active = turn
+    loop.voice._respond_body(turn, ["Stop."])
+    assert turn.detail == "Stopped." and loop.detector.mistakes == 0
+
+
+def test_the_code_block_cue_is_known_as_its_own_words(loop, monkeypatch):
+    def ask(_task, _text, *, on_text, on_speech, **_):
+        answer = "```python\nprint(1)\n```\n"
+        on_text(answer)
+        on_speech(answer)
+        return SimpleNamespace(text=answer, first_token_ms=None, canceled=False)
+
+    asked = []
+    monkeypatch.setattr(loop.voice.turns, "ask", lambda *args, **kw: asked.append(args[1]) or ask(*args, **kw))
+    first = talk_over(loop, CODE_BLOCK_SPOKEN_CUE, CODE_BLOCK_SPOKEN_CUE)
+    until(lambda: loop.voice.active is not first)
+    second = loop.voice.active
+    assert second.finished.wait(5)
+    assert asked == [PROMPT] and loop.detector.mistakes == 1 and second.text == ""
+
+
+def test_only_what_was_just_played_can_echo(loop):
+    loop.speaker.hold = False
+    turn = VoiceTurn(loop.task, True)
+    loop.voice.active = turn
+    for clause in ("No.", "One.", "Two.", "Three."):
+        turn.audio.put((clause, "audio", 24_000))
+        done = threading.Event()
+        done.set()
+        loop.voice._play(turn, done, threading.Event())
+    assert turn.said == ("One.", "Two.", "Three.")
 
 
 def test_the_answer_goes_on_when_listening_fails(loop):

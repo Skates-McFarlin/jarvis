@@ -573,7 +573,7 @@ Set `ptt_vad = true` to filter recordings with Silero.
 
 Start talking while Jarvis speaks and it stops, then treats what you say as the next request. Say "stop" or "never mind" to end the answer and ask nothing. The microphone is open while an answer plays, and closes when it ends. Set `barge_in = false` to keep it closed. Detection uses the Silero model that comes with faster-whisper, so it needs no extra download.
 
-A request that interrupts an answer follows the same limits as "Hey Jarvis": it searches nothing, runs no tools and asks before it opens an app or changes a window, because the microphone may have heard the speakers rather than you. Text that repeats what Jarvis was saying is ignored.
+A request that interrupts an answer follows the same limits as "Hey Jarvis": it searches nothing, runs no tools and asks before it opens an app or changes a window, because the microphone may have heard the speakers rather than you. Words that repeat what Jarvis was just saying are ignored, however few. To answer a question in its own words, wait for it to finish or use push to talk.
 
 A headset works best. Jarvis has no echo cancellation. On open speakers it compares the microphone with its own volume, and pauses for about a second the first time it hears itself. With loud speakers, speak up or use the **✕**, since a short "stop" may go unheard. An answer played with **say the last one again** is stopped with the buttons only.
 
@@ -598,7 +598,7 @@ Turn on **Listen for "Hey Jarvis"** in the voice settings to start a request by 
 .\.venv\Scripts\python.exe -c "from openwakeword.utils import download_models; download_models()"
 ~~~
 
-Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen for the phrase during an answer or for about a second after it. To speak during an answer, just [talk over it](#talk-over-an-answer). Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
+Say "Hey Jarvis", pause briefly, then ask. Jarvis does not listen for the phrase during an answer, or a replay of one, or for about a second after it. To speak during an answer, just [talk over it](#talk-over-an-answer). Raise `wake_threshold` if it starts by mistake, or lower it if it misses you. The pretrained [openWakeWord models have a separate licence](https://github.com/dscripka/openWakeWord#license) from the code.
 
 ### Antigravity handoff
 

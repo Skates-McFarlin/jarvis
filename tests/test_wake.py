@@ -126,6 +126,44 @@ class WakeTests(unittest.TestCase):
         voice.set_wake()
         self.assertTrue(mic.closed.wait(1))
 
+    def test_a_replayed_answer_cannot_wake_jarvis(self):
+        mic, output = WakeMic(), FixtureSpeaker(hold=True)
+        voice, task, server = self.controller(FixtureSpeech(), output, mic)
+        voice._last_spoken_text = "Say Hey Jarvis to start."
+        voice.set_wake(task)
+        self.assertTrue(mic.opened.wait(3))
+        self.assertTrue(voice.replay_last())
+        self.assertTrue(output.playing.wait(3))
+        self.assertTrue(mic.closed.wait(1))
+        sessions = mic.sessions
+        self.assertFalse(mic.opened.wait(0.25))
+        output.stopped.set()
+        self.assertFalse(mic.opened.wait(0.25))  # The end of the sound may still be in the room.
+        self.assertTrue(mic.opened.wait(2))
+        self.assertEqual((mic.sessions, voice.active, server.requests), (sessions + 1, None, []))
+
+    def test_a_second_replay_ends_the_first(self):
+        canceled = []
+
+        class Output(FixtureSpeaker):
+            def play(self, turn_id, audio, rate, cancel, first_audio):
+                self.played.append((turn_id, audio))
+                canceled.append(cancel)
+                self.playing.set()
+                cancel.wait(3)
+
+        output = Output()
+        voice, _task, _server = self.controller(FixtureSpeech(), output, WakeMic())
+        voice._last_spoken_text = "Blue copper."
+        self.assertTrue(voice.replay_last())
+        self.assertTrue(output.playing.wait(3))
+        output.playing.clear()
+        self.assertTrue(voice.replay_last())
+        self.assertTrue(output.playing.wait(3))
+        self.assertEqual([cancel.is_set() for cancel in canceled], [True, False])
+        voice.stop()
+        self.assertTrue(canceled[1].is_set())
+
     def test_wake_uses_local_answer_without_tool_or_screen(self):
         mic, speaker = WakeMic(), FixtureSpeaker()
         voice, task, server = self.controller(FixtureSpeech(), speaker, mic)

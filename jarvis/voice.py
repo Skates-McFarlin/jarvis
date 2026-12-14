@@ -32,7 +32,7 @@ WAKE_DETECTED = "wake_detected"  # Reason on the state event sent as soon as "He
 HANDS_FREE = {"wake", "barge_in"}
 AWAITING_APPROVAL = "Awaiting approval"  # Phase while such a command waits.
 APPROVE_IN_WINDOW = "Approve it in the Jarvis window"
-OWN_WORDS = 4  # A spoken answer repeated back for this many words is an echo of it.
+RECENT = 3  # Clauses that may still echo. An interruption records only the last second or so of playback.
 
 
 def map_voice_phase(phase: str, *, available: bool = True, suspended: bool = False) -> str:
@@ -97,7 +97,8 @@ class VoiceTurn:
     detail: str = ""
     phase: str = "Opening microphone"
     online: bool | None = None
-    over: str = ""  # The answer this turn interrupted.
+    said: tuple = ()  # The last clauses played, in the words that were spoken.
+    over: str = ""  # What was being said when this turn interrupted it.
     context: Callable[[], tuple] | None = None  # Supplies text captured for this turn, once it is transcribed.
 
     def mark(self, name, instant=None):
@@ -139,6 +140,8 @@ class Voice:
         self._last_spoken_text = ""
         self._last_task_id = None
         self._replay_cancel = Event()
+        self._replays = 0  # Replays still playing.
+        self._replay_ended = float("-inf")
         self._listeners = []
         Thread(target=self._capture_loop, daemon=True, name="jarvis-microphone").start()
         Thread(target=self._turn_loop, daemon=True, name="jarvis-voice").start()
@@ -322,8 +325,10 @@ class Voice:
                 return False
             if self.active is not None and self.active.phase not in TERMINAL:
                 return False
+            self._replay_cancel.set()
             cancel = Event()
             self._replay_cancel = cancel
+            self._replays += 1
             replay_id = f"replay-{uuid4().hex[:8]}"
             task_id = self._last_task_id
 
@@ -376,6 +381,10 @@ class Voice:
                     "reason": "replay_error",
                 })
                 return
+            finally:
+                with self.lock:
+                    self._replays -= 1
+                    self._replay_ended = time.perf_counter()
             self._emit_state(reason="replay_end")
 
         Thread(target=_run_replay, name="jarvis-voice-replay", daemon=True).start()
@@ -637,7 +646,7 @@ class Voice:
         if self.stop(reason="barge_in", only=turn) is None:
             return None
         source = "wake" if turn.source == "wake" else "barge_in"
-        follow = VoiceTurn(turn.task_id, offline=True, source=source, phase="Recording", over=turn.text)
+        follow = VoiceTurn(turn.task_id, offline=True, source=source, phase="Recording", over=" ".join(turn.said))
         follow.mark("start")
         follow.mark("mic_open")
         with self.lock:
@@ -667,9 +676,10 @@ class Voice:
         from .wake import ECHO_HOLDOFF
 
         with self.lock:
-            finished = self.active.marks.get("finished") if self.active else None
-            return (not self.closed.is_set() and self.wake_task == task_id and
-                    (self.active is None or (finished is not None and time.perf_counter() - finished >= ECHO_HOLDOFF)))
+            finished = self.active.marks.get("finished") if self.active else float("-inf")
+            return (not self.closed.is_set() and self.wake_task == task_id and not self._replays and
+                    finished is not None and
+                    time.perf_counter() - max(finished, self._replay_ended) >= ECHO_HOLDOFF)
 
     def _listen(self, task_id):
         from .wake import Endpoint
@@ -690,7 +700,8 @@ class Voice:
                 else:
                     return
                 with self.lock:
-                    if self.capture_requested.is_set() or self.wake_task != task_id or self.closed.is_set():
+                    if (self.capture_requested.is_set() or self.wake_task != task_id or self._replays
+                            or self.closed.is_set()):
                         return
                     turn = VoiceTurn(task_id, offline=True, source="wake", phase="Recording")
                     turn.mark("start")
@@ -798,15 +809,14 @@ class Voice:
             text = WAKE_PREFIX.sub("", text).strip()
         if turn.cancel.is_set():
             return
-        echoed = repeats(text, turn.over)
-        if turn.over and (not text or (echoed and len(text.split()) >= OWN_WORDS)):
+        if text and self.commands is not None and self.commands.is_stop(text):
+            self._update(turn, phase="Ready", detail="Stopped.")
+            return
+        if turn.over and (not text or repeats(text, turn.over)):
             self.barge_in.mistaken()
             text = ""
         if not text:
-            self._update(turn, phase="Ready", detail="I didn’t catch any speech.")
-            return
-        if self.commands is not None and self.commands.is_stop(text):
-            self._update(turn, phase="Ready", detail="Stopped.")
+            self._update(turn, phase="Ready", transcript="", detail="I didn’t catch any speech.")
             return
         self._notify({
             "kind": "transcript",
@@ -816,8 +826,7 @@ class Voice:
             "is_final": True,
         })
         self._update(turn, phase="Thinking", transcript=text)
-        # Jarvis reading out "open the calculator" must not open it.
-        quick = None if self.commands is None or echoed else self.commands.run(
+        quick = None if self.commands is None else self.commands.run(
             turn.task_id, text, approve=(lambda action: self._approved(turn, action)) if hands_free else None)
         if turn.cancel.is_set():
             return
@@ -930,7 +939,7 @@ class Voice:
                 turn.mark("tts_end")
                 if turn.cancel.is_set():
                     return
-                self._enqueue(turn, turn.audio, (audio, rate), failed)
+                self._enqueue(turn, turn.audio, (clause, audio, rate), failed)
         except Exception as exc:
             self._speech_error(turn, failed, exc, "Speech synthesis")
         finally:
@@ -940,7 +949,7 @@ class Voice:
         try:
             while not turn.cancel.is_set() and not failed.is_set():
                 try:
-                    audio, rate = turn.audio.get(timeout=_POLL_INTERVAL)
+                    clause, audio, rate = turn.audio.get(timeout=_POLL_INTERVAL)
                 except Empty:
                     if audio_done.is_set() and turn.audio.empty():
                         return
@@ -948,7 +957,7 @@ class Voice:
                 if not turn.cancel.is_set():
                     if self.muted:
                         continue
-                    self._update(turn, phase="Speaking")
+                    self._update(turn, phase="Speaking", said=(*turn.said, clause)[-RECENT:])
                     self.output.play(turn.id, audio, rate, turn.cancel, lambda stamp: turn.mark("first_audio", stamp))
         except Exception as exc:
             self._speech_error(turn, failed, exc, "Playback")
