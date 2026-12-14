@@ -62,14 +62,23 @@ def launch_inputs(config, server=None, model_dir=None, *, vision=True):
 
 
 def connected_vision(config, deadline, cancel):
+    """Connect to the vision server Jarvis started: the window's loaded model, or the pair vision-serve verified."""
     check_screen(deadline, cancel)
     try:
-        stamp = json.loads(credential_path(config).read_text(encoding="utf-8"))
-        endpoint = replace(config.endpoints["llama"], model=stamp["alias"])
+        endpoint = config.endpoints["llama"]
         runtime = Llama(endpoint, min(1.5, deadline - time.monotonic()), config.context)
-        runtime.api_key = ServerKey(config.state_dir, runtime.port).read
+        key = ServerKey(config.state_dir, runtime.port).read()
+        runtime.api_key = lambda: key
         props = runtime.get("/props")
         check_screen(deadline, cancel)
+        # The window shares a key for the server it started, and that server's only alias is the active model's id.
+        if key is not None and props.get("model_alias") == endpoint.model:
+            if props.get("modalities", {}).get("vision") is not True:
+                raise ToolError("vision_unavailable", "The model is loaded without image support. In its settings, set "
+                                "Vision mmproj to cpu or gpu and reload it.")
+            return runtime
+        stamp = json.loads(credential_path(config).read_text(encoding="utf-8"))
+        runtime.endpoint = replace(endpoint, model=stamp["alias"])
         runtime.timeout = min(1.5, deadline - time.monotonic())
         models = runtime.get("/v1/models").get("data", [])
         if (not any(item.get("id") == stamp["alias"] or stamp["alias"] in item.get("aliases", []) for item in models)
@@ -79,7 +88,8 @@ def connected_vision(config, deadline, cancel):
             raise ValueError
         return runtime
     except (JarvisError, OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise ToolError("vision_unavailable", "Start the verified local server with jarvis vision-serve for visual analysis.") from None
+        raise ToolError("vision_unavailable", "No verified local server for visual analysis is running. Load a model with "
+                        "image support in the Jarvis window, or run jarvis vision-serve.") from None
 
 
 @contextmanager

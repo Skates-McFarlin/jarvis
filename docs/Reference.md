@@ -519,7 +519,9 @@ py -3.11 -m jarvis screenshot-events
 
 Use a window handle returned by `screenshot-targets`. The `ask` form captures the foreground window, which may be the terminal itself. `--ocr-only` uses a Windows OCR language from your profile. Picture answers use `O` references for OCR lines and `R1`–`R9` for visual regions. The local event log records the outcome, time, capture mode, and whether the controls (`uia`), OCR, vision, or both OCR and vision contributed. Only `--audit` writes the image and answer to `.jarvis/screen-audits`.
 
-For layout analysis, provision the verified Unsloth IQ4_XS text GGUF and F16 projector, then start the shared local llama.cpp server. The CPU projector is the default starting profile. The pair requires about 6.1 GB of model downloads in addition to the runtime.
+When the window has a vision model loaded with its projector on `cpu` or `gpu`, screenshots taken in the window use that model and need no further setup.
+
+For layout analysis from the command line, close the window, provision the verified Unsloth IQ4_XS text GGUF and F16 projector, then start the shared local llama.cpp server. The CPU projector is the default starting profile. The pair requires about 6.1 GB of model downloads in addition to the runtime.
 
 ```powershell
 py -3.11 -m pip install -r requirements.txt

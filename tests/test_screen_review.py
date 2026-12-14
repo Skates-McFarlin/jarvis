@@ -17,10 +17,13 @@ from unittest.mock import patch
 from PIL import Image
 
 from jarvis.config import Config, JarvisError
+from jarvis.hardware_probe import simulate_hardware
+from jarvis.model_registry import MODEL_ID_QWEN_9B, build_default_model_profiles
 from jarvis.runtime import Llama, Result
 from jarvis.screen_capture import Capture, DesktopCapture, Frame, Rect, capture_bounds, physical_pixels
 from jarvis.screen_ocr import windows_ocr
 from jarvis.screen_review import ScreenReview, VisionModel, capture_before, png_bytes
+from jarvis.server_key import ServerKey
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
@@ -248,6 +251,72 @@ class ScreenshotTests(unittest.TestCase):
         with patch.object(Llama, "get", side_effect=[props, {"data": [{"id": "local-proof"}]}]):
             with self.assertRaises(ToolError):
                 connected_vision(self.config, time.monotonic() + 3, None)
+
+    def desktop_server(self, *, vision=True, alias=None, key="launch-key"):
+        """A server as the window starts it: the profile id is its alias, and /props and prompts need the launch key."""
+        review = {"observations": [{"region": "R9", "detail": "The panel is red."}], "fixes": [], "uncertainty": []}
+        prompts = []
+
+        class Server(BaseHTTPRequestHandler):
+            def reply(self, body, kind="application/json"):
+                allowed = self.headers.get("Authorization") == f"Bearer {key}"
+                self.send_response(200 if allowed else 401)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                self.wfile.write(body if allowed else b"{}")
+
+            def do_GET(self):
+                self.reply(json.dumps({"model_alias": alias or MODEL_ID_QWEN_9B, "modalities": {"vision": vision},
+                                       "data": [{"id": alias or MODEL_ID_QWEN_9B}]}).encode())
+
+            def do_POST(self):
+                prompts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                event = {"choices": [{"index": 0, "delta": {"content": json.dumps(review)}, "finish_reason": "stop"}]}
+                self.reply(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode(), "text/event-stream")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        profile = next(item for item in build_default_model_profiles(simulate_hardware(vram_total_mib=8192))
+                       if item.id == MODEL_ID_QWEN_9B)
+        profile = replace(profile, tuning=replace(profile.tuning, mmproj_placement="cpu"))
+        endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = profile.apply_to_config(replace(self.config, endpoints=self.config.endpoints | {"llama": endpoint}))
+        return config, profile, ServerKey(config.state_dir, server.server_port), prompts
+
+    def test_screenshot_uses_the_vision_model_the_window_loaded(self):
+        config, profile, shared, prompts = self.desktop_server()
+        shared.publish("launch-key")
+        # Left behind by a vision-serve that was killed. It must not hide the running server.
+        credential_path(config).write_text(json.dumps({"alias": "gone", "model": "gone.gguf",
+                                                       "projector_sha256": "gone"}), encoding="utf-8")
+        turns = Turns(config, self.state, None, screen=ScreenReview(
+            config, self.state, capture=FixtureCapture(self, "layout"), ocr=lambda *args: []))
+        turns.active_model_profile = profile
+        answer = turns.ask(self.state.create("admin", "Inspect"), "/screenshot check the layout colors", online=False)
+        self.assertEqual((answer.vision_status, answer.source), ("reviewed", "vision"), answer.text)
+        self.assertIn("The panel is red.", answer.text)
+        self.assertEqual(prompts[0]["messages"][1]["content"][0]["type"], "image_url")
+
+    def test_screenshot_is_not_sent_to_a_server_that_is_not_the_windows_vision_model(self):
+        cases = {
+            "no shared key": ({}, None, "verified local server"),
+            "another launch's key": ({}, "old-key", "verified local server"),
+            "another model": ({"alias": "other"}, "launch-key", "verified local server"),
+            "no projector": ({"vision": False}, "launch-key", "without image support"),
+        }
+        for name, (options, key, message) in cases.items():
+            with self.subTest(name):
+                config, _, shared, _ = self.desktop_server(**options)
+                if key is not None:
+                    shared.publish(key)
+                with self.assertRaisesRegex(ToolError, message) as caught:
+                    connected_vision(config, time.monotonic() + 3, None)
+                self.assertEqual(caught.exception.code, "vision_unavailable")
 
     @unittest.skipUnless(sys.platform == "win32", "Win32 inspection requires Windows.")
     def test_windows_physical_dpi_context(self):
