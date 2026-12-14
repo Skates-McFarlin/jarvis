@@ -46,6 +46,9 @@ from .tool_schema import TOOLS, ToolError
 from .workspace import Workspace
 
 
+# Runs that may be using the model server, so a model switch waits for them. The switch runs as a model_switch
+# run, which must not be listed: it would wait for itself. Voice and memory suggestions hold the governor themselves.
+MODEL_RUN_KINDS = frozenset({"turn", "screen_review", "workspace", "mail_triage", "tool"})
 VOICE_APPROVAL_SECONDS = 60  # A request nobody answers must not hold the microphone for longer.
 
 
@@ -583,14 +586,14 @@ class RuntimeController:
             if self._shutting_down:
                 raise JarvisError("RuntimeController is shutting down; new work cannot be submitted.")
             self._runs[handle.run_id] = _TrackedRun(handle, thread)
-        if self.governor is not None and handle.kind in {"turn", "screen_review"}:
+        if self.governor is not None and handle.kind in MODEL_RUN_KINDS:
             self.governor.begin_turn(handle.run_id)
 
     def _unregister_run(self, run_id: str) -> None:
         with self._lock:
             tracked = self._runs.pop(run_id, None)
         self._stored.pop(run_id, None)
-        if self.governor is not None and tracked is not None and tracked.handle.kind in {"turn", "screen_review"}:
+        if self.governor is not None and tracked is not None and tracked.handle.kind in MODEL_RUN_KINDS:
             self.governor.end_turn(run_id)
 
     def _launch(
@@ -666,8 +669,6 @@ class RuntimeController:
             if self._shutting_down:
                 raise JarvisError("RuntimeController is shutting down; new work cannot be submitted.")
 
-        # A memory suggestion pass from the last turn must not hold the model while this turn waits.
-        self.memory_suggester.cancel()
         resolved_turn_id = resumed.turn_id if resumed is not None else turn_id or uuid4().hex
         resolved_run_id = resumed.run_id if resumed is not None else run_id or uuid4().hex
         cancel_holder: list[threading.Event] = []
@@ -756,6 +757,9 @@ class RuntimeController:
         outer_cancel = threading.Event()
         handle = RunHandle(resolved_turn_id, resolved_run_id, "turn", outer_cancel)
         self._register_run(handle, supervisor)
+        # A memory suggestion pass from the last turn must not hold the model while this turn waits. This turn
+        # is registered first, so a model switch that waited for the pass does not start in front of it.
+        self.memory_suggester.cancel()
         supervisor.start()
         started.wait(timeout=1.0)
         if turn_holder:

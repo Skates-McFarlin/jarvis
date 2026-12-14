@@ -207,11 +207,27 @@ class VoiceCommands:
 
     def _save(self, task_id, text, reply):
         """Keep the exchange in the conversation, like any other spoken turn."""
-        try:
-            task, _, _, generation = self.turns.state.snapshot(task_id, 0)
-            self.turns.state.save_turn(task, generation, text, reply)
-        except JarvisError:
-            pass  # The conversation changed meanwhile. The reply is still true.
+        lock = self.turns.chat_lock(task_id)
+
+        def save():
+            try:
+                task, _, _, generation = self.turns.state.snapshot(task_id, 0)
+                self.turns.state.save_turn(task, generation, text, reply)
+            except JarvisError:
+                pass  # The conversation changed meanwhile. The reply is still true.
+
+        def save_after():
+            with lock:
+                save()
+
+        if lock.acquire(blocking=False):
+            try:
+                save()
+            finally:
+                lock.release()
+        else:
+            # Saving now would make the running turn lose its reply, and waiting would delay this one.
+            Thread(target=save_after, name="jarvis-command-save", daemon=True).start()
 
     def _do(self, command, app, allow):
         """allow raises Refused unless the action it is given may run. Everything that changes something calls it."""

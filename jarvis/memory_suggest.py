@@ -179,11 +179,18 @@ class MemorySuggester:
             if self._cancel is not None:
                 self._cancel.set()
             self._cancel = cancel
-        thread = threading.Thread(
-            target=self._run,
-            args=(turns.config, turns.state, turns.runtime, task_id, user_text, assistant_text, cancel),
-            name="jarvis-memory-suggest", daemon=True,
-        )
+        # Held from before the finished turn lets go, so a waiting model switch cannot stop the server mid-pass.
+        governor = getattr(turns, "governor", None)
+        hold = governor.begin_turn() if governor is not None else None
+
+        def run():
+            try:
+                self._run(turns.config, turns.state, turns.runtime, task_id, user_text, assistant_text, cancel)
+            finally:
+                if governor is not None:
+                    governor.end_turn(hold)
+
+        thread = threading.Thread(target=run, name="jarvis-memory-suggest", daemon=True)
         thread.start()
         return thread
 

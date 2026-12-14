@@ -4,8 +4,9 @@ import json
 import re
 import time
 import unicodedata
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from threading import RLock
 from typing import Literal
 
 from pydantic import Field, ValidationError
@@ -292,6 +293,7 @@ class Turns:
         self.config, self.state, self.runtime, self.web = config, state, runtime, web
         self.screen = screen
         self.governor = governor
+        self._chat_locks = {}
         self.on_recovery = on_recovery
         self.backend_recover = backend_recover
         self.last_routing: RoutingDecision | None = None
@@ -301,6 +303,25 @@ class Turns:
         # True unless the last turn was plain chat that read no web page, tool output, document or attachment,
         # and continued no turn that did.
         self.last_turn_untrusted = True
+
+    def chat_lock(self, task_id):
+        """Held by whatever is adding a turn to a chat. A turn is not saved if its chat changed while it ran."""
+        return self._chat_locks.setdefault(task_id, RLock())
+
+    @contextmanager
+    def _chat_turn(self, task_id, cancel, on_status):
+        """Wait for the typed or spoken turn that is running in this chat, then keep others out."""
+        lock = self.chat_lock(task_id)
+        if not lock.acquire(blocking=False):
+            if on_status is not None:
+                on_status("Waiting for the other reply in this chat")
+            while not lock.acquire(timeout=0.05):
+                check_turn(cancel)
+        try:
+            check_turn(cancel)
+            yield
+        finally:
+            lock.release()
 
     def _sync_governor_between_turns(self):
         if self.governor is None or self.governor.is_turn_active:
@@ -332,7 +353,6 @@ class Turns:
             attachments=(), workspace_active=False, on_routing=None, on_budget=None, tts_pipeline=None, confirm=None,
             run=None):
         check_turn(cancel)
-        self._sync_governor_between_turns()
         effective_speech = on_speech
         if tts_pipeline is not None:
             if effective_speech is None:
@@ -343,17 +363,19 @@ class Turns:
                     orig_speech(chunk)
                     tts_pipeline.feed(chunk)
                 effective_speech = _combined_speech
-        # timeout_seconds bounds the whole turn, so a proposal, an answer and a retry share it.
-        with turn_time_limit(self.config.timeout_seconds), (
-                self.governor.turn_scope() if self.governor is not None else nullcontext()):
-            return self._ask_body(
-                task_id, text, mode, on_text, tool_mode=tool_mode, evidence_query=evidence_query,
-                online=online, public_queries=public_queries, local_input=local_input, cancel=cancel,
-                on_speech=effective_speech, on_route=on_route, on_status=on_status, on_evidence=on_evidence,
-                on_event=on_event, parent_turn_id=parent_turn_id, attachments=attachments,
-                workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget, confirm=confirm,
-                run=run,
-            )
+        with self._chat_turn(task_id, cancel, on_status):
+            self._sync_governor_between_turns()
+            # timeout_seconds bounds the whole turn, so a proposal, an answer and a retry share it.
+            with turn_time_limit(self.config.timeout_seconds), (
+                    self.governor.turn_scope() if self.governor is not None else nullcontext()):
+                return self._ask_body(
+                    task_id, text, mode, on_text, tool_mode=tool_mode, evidence_query=evidence_query,
+                    online=online, public_queries=public_queries, local_input=local_input, cancel=cancel,
+                    on_speech=effective_speech, on_route=on_route, on_status=on_status, on_evidence=on_evidence,
+                    on_event=on_event, parent_turn_id=parent_turn_id, attachments=attachments,
+                    workspace_active=workspace_active, on_routing=on_routing, on_budget=on_budget, confirm=confirm,
+                    run=run,
+                )
 
     def _ask_body(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
                   online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
