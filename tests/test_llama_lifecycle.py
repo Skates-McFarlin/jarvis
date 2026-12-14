@@ -86,6 +86,9 @@ class LifecycleServerIdentityTests(unittest.TestCase):
         patcher = mock.patch.object(model_switcher, "resolve_model_paths", return_value=(self.gguf, None))
         patcher.start()
         self.addCleanup(patcher.stop)
+        assign = mock.patch.object(model_switcher._KillOnCloseJob, "assign", return_value=True)
+        self.assign = assign.start()
+        self.addCleanup(assign.stop)
         self.addCleanup(self._tmp.cleanup)
 
     def _lifecycle(self, port: int) -> SubprocessLlamaLifecycle:
@@ -131,6 +134,19 @@ class LifecycleServerIdentityTests(unittest.TestCase):
         with mock.patch.object(lifecycle, "_wait_until_port_free", return_value=True), \
                 mock.patch.object(model_switcher.subprocess, "Popen", side_effect=_FakeProc):
             lifecycle.load_model(self.profile, hardware=self.hw)
+
+    def test_load_fails_and_stops_the_server_when_it_cannot_join_the_job(self):
+        lifecycle = self._lifecycle(port=1)
+        self.assign.return_value = False
+        proc = _FakeProc()
+        with mock.patch.object(lifecycle, "_wait_until_port_free", return_value=True), \
+                mock.patch.object(model_switcher.subprocess, "Popen", return_value=proc):
+            with self.assertRaisesRegex(JarvisError, "could not tie llama-server"):
+                lifecycle.load_model(self.profile, hardware=self.hw)
+        self.assertTrue(proc.terminated)
+        self.assertIsNone(lifecycle._process)
+        self.assertIsNone(lifecycle._job)
+        self.assertIsNone(lifecycle._server_key.read())
 
     def test_each_launch_shares_a_new_key_that_is_not_on_the_command_line(self):
         launched = {}

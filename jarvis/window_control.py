@@ -12,6 +12,7 @@ from threading import Lock
 
 from .quick_context import SHELL_WINDOWS, active_window
 from .screen_capture import DesktopCapture
+from .win_job import KillOnCloseJob
 
 
 SHOW = {"minimize": 6, "maximize": 3, "restore": 9}  # ShowWindow commands
@@ -38,10 +39,19 @@ def short(name):
 
 def start_apps():
     """Installed apps as {name: id}. Takes most of a second."""
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", LIST_APPS],
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return {row["Name"]: row["AppID"] for row in json.loads(result.stdout)
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", LIST_APPS],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+        job = KillOnCloseJob()
+        job.assign(process)
+        try:
+            output, _ = process.communicate(timeout=10)
+        finally:
+            process.kill()
+            job.close()
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args)
+    return {row["Name"]: row["AppID"] for row in json.loads(output)
             if not NOT_APPS.search(row["Name"]) and not NOT_APP_IDS.search(row["AppID"])}
 
 

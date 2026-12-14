@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -183,6 +185,32 @@ class WorkspaceTests(unittest.TestCase):
                 capture_process([sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"], cancel)
         self.assertIsNotNone(spawned[0].poll())
         self.assertEqual(stopped.exception.process_result.exit_code, spawned[0].poll())
+
+    @unittest.skipUnless(sys.platform == "win32", "Job Objects are Windows-only")
+    def test_subprocess_stop_ends_processes_the_child_started(self):
+        # The grandchild inherits the output pipe, as a test runner behind npm.cmd or pytest.exe does.
+        script = ("import subprocess, sys; print('started', flush=True); "
+                  "subprocess.run([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(20)'])")
+        argv = [sys.executable, "-I", "-S", "-c", script]
+        for escaped in (False, True):
+            for code in ("timeout", "canceled"):
+                with self.subTest(code=code, escaped=escaped):
+                    cancel = threading.Event()
+                    options = {"timeout": 2} if code == "timeout" else {"cancel": cancel}
+                    timer = threading.Timer(2, cancel.set)
+                    timer.start()
+                    self.addCleanup(timer.cancel)
+                    started = time.monotonic()
+                    job = (patch("jarvis.workspace_process.KillOnCloseJob.assign", return_value=False) if escaped
+                           else nullcontext())
+                    with job, self.assertRaises(ToolError) as stopped:
+                        capture_process(argv, **options)
+                    self.assertLess(time.monotonic() - started, 8)
+                    self.assertEqual(stopped.exception.code, code)
+                    self.assertEqual(stopped.exception.process_result.output.split(), [b"started"])
+                    self.assertNotEqual(stopped.exception.process_result.exit_code, 0)
+                    readers = [row for row in threading.enumerate() if "(collect)" in row.name]
+                    self.assertEqual(bool(readers), escaped)
 
     def test_scope_link_escape_and_uninspected_replacement(self):
         agent = self.agent()

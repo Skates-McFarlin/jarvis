@@ -120,7 +120,6 @@ class SubprocessLlamaLifecycle:
         self._recent_output: deque[str] = deque(maxlen=120)
         self.last_command: list[str] = []
         self._job: _KillOnCloseJob | None = None
-        self.job_assigned = False
 
     def _read_props(self) -> dict[str, Any] | None:
         conn: http.client.HTTPConnection | None = None
@@ -238,7 +237,20 @@ class SubprocessLlamaLifecycle:
         )
         if self._job is None:
             self._job = _KillOnCloseJob()
-        self.job_assigned = self._job.assign(proc)
+        if not self._job.assign(proc):
+            # The next load makes a new job.
+            self._job.close()
+            self._job = None
+            # Windows also refuses a process that has already exited. The health check below reports that one.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                raise JarvisError(
+                    f"Windows could not tie llama-server to Jarvis, so {profile.name} was not loaded. "
+                    "The server could have kept running after Jarvis closed. Try again."
+                )
         self._process = proc
         self._launch_key = key
         recent_output: deque[str] = deque(maxlen=120)

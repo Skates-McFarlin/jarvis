@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .public_http import check_cancel
 from .tool_schema import ToolError
+from .win_job import KillOnCloseJob
 
 
 def windows_ocr(png, deadline, cancel=None):
@@ -26,6 +27,8 @@ def windows_ocr(png, deadline, cancel=None):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
         ) as process:
+            job = KillOnCloseJob()
+            job.assign(process)
             data = png
             try:
                 while True:
@@ -39,8 +42,11 @@ def windows_ocr(png, deadline, cancel=None):
                     except subprocess.TimeoutExpired:
                         data = None  # communicate resumes the original write on Windows.
             finally:
-                if process.poll() is None:
+                running = process.poll() is None
+                if running:
                     process.kill()
+                job.close()
+                if running:
                     process.communicate()
             if process.returncode:
                 raise ToolError("ocr_unavailable", "Windows OCR could not read the image. Check the installed OCR language.")
