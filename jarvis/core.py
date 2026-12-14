@@ -39,7 +39,7 @@ from .prompt_boundary import (
     untrusted_message,
 )
 from .routing import normalize_interaction_mode
-from .runtime import Runtime, RuntimeRecoveryEvent, cut_off_text
+from .runtime import Runtime, RuntimeRecoveryEvent, cut_off_text, needs_shorter_prompt
 from .session_state import draft_root, session_state
 from .state import State, _UNSET
 
@@ -512,17 +512,7 @@ class Core:
         if self.config.context <= 1024:
             return False
         next_ctx = max(1024, self.config.context // 2)
-        next_prompt_bytes = max(4096, int(round(next_ctx * 2.65)))
-        next_modes = {
-            name: replace(m, max_tokens=min(m.max_tokens, max(128, next_ctx // 4)))
-            for name, m in self.config.modes.items()
-        }
-        self.config = replace(
-            self.config,
-            context=next_ctx,
-            max_prompt_bytes=next_prompt_bytes,
-            modes=next_modes,
-        )
+        self.config = self.config.with_context(next_ctx)
         if hasattr(self.runtime, "context"):
             self.runtime.context = next_ctx
         return True
@@ -636,19 +626,14 @@ class Core:
                 preserved_msg = exc.user_message if isinstance(exc, RuntimeFailureError) else None
 
                 if (self.governor is not None and self.governor.server_context is not None
-                        and self.backend_recover is not None):
-                    # The model switcher runs the server, so it reloads the model. The governor's presets
-                    # describe other models and are not used. A runtime with its own recovery has already
-                    # tried to restart a crashed server.
-                    tried = failure_code == "backend_crash" and getattr(self.runtime, "on_recover", None) is not None
-                    if not tried and attempt < self.max_recovery_attempts and streamed_chunks == 0:
-                        try:
-                            can_retry = bool(self.backend_recover(None, failure_code))
-                        except Exception:
-                            can_retry = False
-                        if can_retry:
-                            self.config = self.governor.config_for(self.config)
-                            action = "backend_restart"
+                        and getattr(self.runtime, "on_recover", None) is not None):
+                    # The model switcher runs the server, and the runtime has already asked it to recover.
+                    # What is left to do here is a shorter prompt, if the model now has less context. The
+                    # governor's presets describe other models and are not used.
+                    if needs_shorter_prompt(exc) and attempt < self.max_recovery_attempts and streamed_chunks == 0:
+                        self.config = self.governor.config_for(self.config)
+                        action = "context_reduced"
+                        can_retry = True
                     if not can_retry and failure_code != "backend_crash":
                         preserved_msg = ("The model ran out of memory or lost the graphics card, and this request "
                                          "could not be tried again with lighter settings. Choose a smaller model or "

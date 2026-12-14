@@ -1,8 +1,10 @@
 """Answer a question about a window from its UI Automation tree, using the loaded text model."""
 
 import re
+import time
 from dataclasses import replace
 
+from .config import JarvisError
 from .context_budget import (
     ContextBudgetAllocator,
     estimate_message_tokens,
@@ -11,7 +13,7 @@ from .context_budget import (
 )
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, wrap_untrusted
 from .routing import normalize_interaction_mode
-from .runtime import turn_time_limit
+from .runtime import fit_config, needs_shorter_prompt, turn_time_limit
 from .tool_schema import ToolError
 
 
@@ -94,6 +96,7 @@ class TextModel:
 
     def generate(self, tree, question, seconds, cancel, *, mode="fast"):
         """Return (result, controls by ID, whether the tree was shortened to fit)."""
+        self.config = fit_config(self.config, self.runtime)
         _, forced, _ = normalize_interaction_mode(mode)
         name = forced if forced in self.config.modes else "fast"
         output_tokens = min(self.config.modes[name].max_tokens, self.config.context // 4)
@@ -122,5 +125,12 @@ class TextModel:
             total_input_tokens=estimate_messages_tokens(messages),
         )
         settings = replace(self.config.modes[name], max_tokens=output_tokens, temperature=0.0, seed=42)
-        with turn_time_limit(seconds):
-            return self.runtime.generate(messages, name, settings, cancel=cancel), controls, cut
+        started = time.monotonic()
+        try:
+            with turn_time_limit(seconds):
+                return self.runtime.generate(messages, name, settings, cancel=cancel), controls, cut
+        except JarvisError as exc:
+            left = seconds - (time.monotonic() - started)
+            if needs_shorter_prompt(exc) and left > 0:
+                return self.generate(tree, question, left, cancel, mode=mode)
+            raise

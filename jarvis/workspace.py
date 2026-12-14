@@ -19,6 +19,7 @@ from uuid import uuid4
 from . import artifacts, stop_hooks
 from .cancellation import check_turn
 from .config import JarvisError
+from .runtime import fit_config, needs_shorter_prompt
 from .core import message
 from .guidance import folder_rules
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
@@ -372,8 +373,7 @@ class Workspace:
 
     def propose(self, on_progress=lambda _: None, *, failure_context=None):
         history = self.history
-        max_steps, history_bytes, max_tokens, timeout_s = self._budgets()
-        mode = replace(self.config.modes["fast"], temperature=0.0, max_tokens=max_tokens)
+        max_steps, _, _, timeout_s = self._budgets()
         deadline = InspectionDeadline(self.cancel, timeout_s)
         details = f"No reviewable proposal was produced within {max_steps} inspection steps."
         prefix = f"Fixing workspace (round {self.fix_round})" if failure_context else "Inspecting workspace"
@@ -386,14 +386,22 @@ class Workspace:
                     self.budget_from = len(history)
                     deadline = InspectionDeadline(self.cancel, timeout_s)
                     self._save()
+                self.config = fit_config(self.config, self.runtime)
+                _, history_bytes, max_tokens, _ = self._budgets()
+                mode = replace(self.config.modes["fast"], temperature=0.0, max_tokens=max_tokens)
                 context = self.context(history, failure_context=failure_context, max_bytes=history_bytes)
                 on_progress(f"{prefix} · step {len(history) + 1 - self.budget_from} of {max_steps}")
                 messages = [message("system", ensure_untrusted_policy(INSTRUCTIONS)), message("user", context)]
                 assert_messages_isolated(messages)
-                result = self.runtime.generate(
-                    messages, "fast", mode,
-                    envelope=RESPONSE, cancel=deadline,
-                )
+                try:
+                    result = self.runtime.generate(
+                        messages, "fast", mode,
+                        envelope=RESPONSE, cancel=deadline,
+                    )
+                except JarvisError as exc:
+                    if needs_shorter_prompt(exc):
+                        continue
+                    raise
                 self.inference.append({"elapsed_ms": result.elapsed_ms, "first_token_ms": result.first_token_ms,
                                        "usage": result.usage})
                 check_turn(self.cancel)

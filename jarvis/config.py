@@ -1,6 +1,6 @@
 import sys
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 
@@ -64,6 +64,13 @@ class Config:
     overlay: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=dict)
     skills: dict = field(default_factory=dict)
+
+    def with_context(self, context: int) -> "Config":
+        """The same settings for a context window of this many tokens, with prompts and replies that fit it."""
+        return replace(
+            self, context=context, max_prompt_bytes=max(4096, int(round(context * 2.65))),
+            modes={name: replace(mode, max_tokens=min(mode.max_tokens, max(128, context // 4)))
+                   for name, mode in self.modes.items()})
 
     @cached_property
     def credentials(self):

@@ -186,7 +186,11 @@ class AppState(QObject):
                 active = registry.active_profile
                 self._active_model_id = str(active.id)
                 self._model_name = str(active.name)
-                self._context_max_tokens = int(getattr(active.tuning, "context_length", 8192) or 8192)
+                running = getattr(switcher, "running_profile", None)
+                if running is None or running.id != active.id:
+                    running = active
+                self._context_max_tokens = int(getattr(running.tuning, "context_length", 8192) or 8192)
+                self._quantization = str(active.quant)
                 self._active_model_tuning = self._build_tuning_dict(registry, active)
                 self._pending_model_id = str(switcher.pending_model_id or "") if switcher is not None else ""
                 ready_models: list[dict[str, Any]] = []
@@ -252,8 +256,8 @@ class AppState(QObject):
         if gov is not None:
             profile = getattr(gov, "active_profile", None)
             if profile is not None:
-                self._quantization = str(getattr(profile, "quant", "") or "")
                 if registry is None:
+                    self._quantization = str(getattr(profile, "quant", "") or "")
                     self._context_max_tokens = int(getattr(profile, "context_size", 4096) or 4096)
             hw = getattr(gov, "hardware", None)
             if hw is not None:

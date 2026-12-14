@@ -1146,7 +1146,16 @@ class WorkspaceVM(QObject):
                     caps = active.effective_capabilities()
                     rows.append({"label": "Active Model", "value": str(active.name)})
                     rows.append({"label": "Architecture", "value": "MoE" if active.is_moe else "Dense"})
-                    rows.append({"label": "Context Window", "value": f"{int(active.tuning.context_length)} tok"})
+                    running = getattr(getattr(self._context, "model_switcher", None), "running_profile", None)
+                    tuning = (running if running is not None and running.id == active.id else active).tuning
+                    context_value = f"{int(tuning.context_length)} tok"
+                    if tuning.context_length < active.tuning.context_length:
+                        context_value += f" (lowered from {int(active.tuning.context_length)})"
+                    rows.append({"label": "Context Window", "value": context_value})
+                    kv_k, kv_v = tuning.kv_cache_k, tuning.kv_cache_v
+                    rows.append({"label": "KV Cache", "value": kv_k if kv_k == kv_v else f"{kv_k}/{kv_v}"})
+                    if active.quant:
+                        rows.append({"label": "Quantization", "value": active.quant})
                     cap_tags: list[str] = []
                     if caps.vision:
                         cap_tags.append("Vision")
@@ -1167,13 +1176,12 @@ class WorkspaceVM(QObject):
             gov = self._context.governor
             if gov is not None:
                 profile = getattr(gov, "active_profile", None)
-                if profile is not None:
+                if profile is not None and registry is None:
                     rows.append({"label": "Profile", "value": str(getattr(profile, "label", profile.id))})
                     quant_val = str(getattr(profile, "quant", "") or "")
                     if quant_val:
                         rows.append({"label": "Quantization", "value": quant_val})
-                    if registry is None:
-                        rows.append({"label": "Context Window", "value": f"{getattr(profile, 'context_size', 4096)} tok"})
+                    rows.append({"label": "Context Window", "value": f"{getattr(profile, 'context_size', 4096)} tok"})
                 hw = getattr(gov, "hardware", None)
                 if hw is not None:
                     gpu_name = str(getattr(hw, "gpu_name", "") or "CPU only")

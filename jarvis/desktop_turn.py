@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import perf_counter
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -137,6 +138,11 @@ class DesktopTurn:
                 return
             gov = getattr(turns, "governor", None)
             profile = getattr(gov, "active_profile", None) if gov is not None else None
+            model = getattr(turns, "active_model_profile", None)
+            if model is not None:  # The governor's preset does not describe the model the switcher loaded.
+                profile = SimpleNamespace(id=model.id, kv_cache_k=model.tuning.kv_cache_k,
+                                          kv_cache_v=model.tuning.kv_cache_v,
+                                          effective_flash_attn=model.tuning.flash_attn)
             hw = getattr(getattr(turns, "config", None), "hardware", {}) or {}
             kv_k = getattr(profile, "kv_cache_k", None) or str(hw.get("kv_cache_k", "f16"))
             kv_v = getattr(profile, "kv_cache_v", None) or str(hw.get("kv_cache_v", "f16"))

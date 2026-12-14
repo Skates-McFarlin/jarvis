@@ -125,6 +125,12 @@ class Result:
         return not self.canceled and self.finish_reason in {"stop", "eos"} and bool(self.text.strip())
 
     @property
+    def empty(self):
+        """The model ended its turn without writing, thinking or calling anything."""
+        return (not self.canceled and self.finish_reason in {"stop", "eos"} and not self.text.strip()
+                and not self.reasoning_chunks and not self.tool_calls)
+
+    @property
     def cut_off(self):
         """The reply stopped at the output token limit after the user saw some of it."""
         return not self.canceled and self.finish_reason == "length" and bool(self.text.strip())
@@ -268,6 +274,19 @@ def unidentified_server(host: str, port: int) -> str:
             "was sent to it. Close it, or change the port under [llama] in jarvis.toml.")
 
 
+def fit_config(config: Config, runtime) -> Config:
+    """config, lowered to the context the model server runs now. Recovery may have reloaded it with less."""
+    context = getattr(runtime, "context", None)
+    if not isinstance(context, int) or context >= config.context:
+        return config
+    return config.with_context(context)
+
+
+def needs_shorter_prompt(exc) -> bool:
+    """The model was reloaded with a context this request does not fit. Build it again with fit_config."""
+    return isinstance(exc, RuntimeFailureError) and exc.recovered
+
+
 class Runtime:
     def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
         self.host, self.port = loopback_address(endpoint.url)
@@ -321,8 +340,13 @@ class Runtime:
 
     def generate(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
                  *, tools=None, envelope=None, cancel=None, private_image=False):
-        attempt = 0
-        shown = False
+        """Return one reply. A failed server is recovered, and an empty reply is asked for again, at most once each.
+
+        Recovery may reload the model with a smaller context. If the request no longer fits, the error says so
+        (see needs_shorter_prompt) and the caller builds it again.
+        """
+        attempt, context = 0, self.context
+        shown = retried_empty = False
 
         def show(chunk):
             nonlocal shown
@@ -331,7 +355,7 @@ class Runtime:
 
         while True:
             try:
-                return self._generate_once(
+                result = self._generate_once(
                     messages,
                     mode_name,
                     mode,
@@ -342,6 +366,13 @@ class Runtime:
                     cancel=cancel,
                     private_image=private_image,
                 )
+                # Some models now and then end their turn before writing anything. Another sample has an answer.
+                # With no randomness it would be empty again.
+                if (not retried_empty and result.empty and mode.temperature > 0 and mode.seed is None
+                        and not (cancel is not None and cancel.is_set())):
+                    retried_empty = True
+                    continue
+                return result
             except RuntimeFailureError as err:
                 if (
                     self.on_recover is None
@@ -369,6 +400,12 @@ class Runtime:
                 )
                 if not recovered:
                     raise
+                if self.context < context:
+                    needed = (estimate_messages_tokens(merge_consecutive_user(messages)) + mode.max_tokens
+                              + (estimate_json_tokens(tools) if tools else 0))
+                    if needed > self.context:
+                        err.recovered = True
+                        raise
 
     def choose(self, prompt, letters, *, cancel=None):
         """Probability of each of *letters* as the whole reply to *prompt*, or None if the backend cannot say."""

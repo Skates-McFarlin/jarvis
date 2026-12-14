@@ -258,6 +258,13 @@ class ModelProfile:
             raise JarvisError(f"Unsupported model architecture: {self.architecture!r}.")
 
     @property
+    def quant(self) -> str:
+        """The weight quantization its file name gives, such as Q4_K_M, or an empty string."""
+        name = Path(self.gguf_path or self.download_gguf_file or "").stem
+        found = re.search(r"(?i)(?:^|[-._])((?:I?Q\d\w*|BF16|F16|F32))$", name)
+        return found.group(1).upper() if found else ""
+
+    @property
     def is_moe(self) -> bool:
         return self.architecture == "moe"
 

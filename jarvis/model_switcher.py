@@ -445,6 +445,11 @@ class ModelSwitcher:
     def active_model_id(self) -> str:
         return self.registry.active_model_id
 
+    @property
+    def running_profile(self) -> ModelProfile:
+        """The active model with the settings its server runs. Recovery may have lowered them for now."""
+        return self._running_profile
+
     # These two read without the lock: a switch holds it for the whole model load, and the window
     # reads them while it runs. Reading one attribute is atomic, so the snapshot is safe.
     @property
@@ -818,6 +823,13 @@ class ModelSwitcher:
                 ), profile.id)
                 return False
             self._sync_services_locked(profile, server_context=self._read_loaded_context())
+            running = self._running_profile.tuning
+            self._emit_error(StructuredError(
+                code=failure_code,
+                user_message=f"The model server failed and {profile.name} was loaded again with a "
+                             f"{running.context_length}-token context and {running.gpu_layers} GPU layers.",
+                recoverable=True, category="runtime",
+            ), profile.id)
             return True
 
     def _read_loaded_context(self) -> int | None:

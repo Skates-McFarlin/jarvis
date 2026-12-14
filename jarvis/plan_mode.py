@@ -22,7 +22,7 @@ from .lists import emails_file
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .request_dump import request_scope
 from .run_store import LocalSteps, ScopedSteps
-from .runtime import batch_limit, pause_turn_limit
+from .runtime import batch_limit, fit_config, needs_shorter_prompt, pause_turn_limit
 from .session_state import session_state
 from .taint import Approval, ConfirmRequest, preview
 from .tool_flow import Receipt, provided_intent
@@ -100,9 +100,8 @@ class PlanRun:
     def research(self):
         """Read what the request needs, then return the plan as JSON values, or "answer"."""
         self.status("Planning")
-        history, config = self.run.get("research", []), self.flow.config
+        history = self.run.get("research", [])
         budget = len(history) + MAX_READS
-        mode = replace(config.modes["fast"], temperature=0, max_tokens=min(3072, config.context // 3))
         system = ensure_untrusted_policy(
             INSTRUCTIONS + "\n\nRead tools:\n" + envelope_catalog(self.reads) + "\n\nStep tools, only for use in a plan:\n"
             + envelope_catalog(self.steps))
@@ -113,13 +112,20 @@ class PlanRun:
         while len(history) < budget:
             check_turn(self.cancel)
             self.run.take_steering()
+            config = self.flow.config = fit_config(self.flow.config, self.flow.runtime)
+            mode = replace(config.modes["fast"], temperature=0, max_tokens=min(3072, config.context // 3))
             messages = [message("system", system),
                         message("user", self.context(history, budget - len(history), len(system.encode("utf-8"))))]
             self.run.put("plan_taint", sorted(self.attempt.taint.sources))
             assert_messages_isolated(messages)
-            with request_scope("plan"):
-                reply = self.flow.runtime.generate(messages, "fast", mode, envelope=schema,
-                                                   **({"cancel": self.cancel} if self.cancel is not None else {}))
+            try:
+                with request_scope("plan"):
+                    reply = self.flow.runtime.generate(messages, "fast", mode, envelope=schema,
+                                                       **({"cancel": self.cancel} if self.cancel is not None else {}))
+            except JarvisError as exc:
+                if needs_shorter_prompt(exc):
+                    continue
+                raise
             if reply.canceled:
                 raise ToolError("canceled", "Planning canceled. Nothing was changed.")
             name, arguments = "invalid", {}

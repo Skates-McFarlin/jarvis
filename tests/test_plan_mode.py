@@ -249,7 +249,8 @@ def served(planning, steps, delay, *, run, turn=180):
         return EMAIL
 
     with fixture_server(respond) as server:
-        model = runtime.Llama(Endpoint(f"http://127.0.0.1:{server.server_port}", "fixture"), 30, 4096)
+        model = runtime.Llama(Endpoint(f"http://127.0.0.1:{server.server_port}", "fixture"), 30,
+                              planning.config.context)
         config = replace(planning.config, timeout_seconds=turn)
         try:
             return Turns(config, planning.state, model).ask(

@@ -34,7 +34,7 @@ from .prompt_boundary import (assert_messages_isolated, ensure_untrusted_policy,
 from .request_dump import request_scope
 from .run_store import LocalSteps
 from .routing import MAIL_TOOLS, lexical_route, normalize_interaction_mode
-from .runtime import Llama, pause_turn_limit
+from .runtime import Llama, fit_config, needs_shorter_prompt, pause_turn_limit
 from .session_state import CSV_COUNT_BYTES, ADDRESS, draft_files, draft_root, session_state, short_target
 from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
@@ -469,6 +469,7 @@ class ToolFlow:
             raise ToolError(*problems[route.decision])
         if route.target is not None:
             self.scope(route.names[0], route.target)
+        self.config = fit_config(self.config, self.runtime)
         if len(utf8_bytes(text)) > self.config.max_prompt_bytes:
             raise ToolError("size_limit", "Tool request exceeds the local prompt budget.")
         if attempt.channel == "native" and not isinstance(self.runtime, Llama):
@@ -533,6 +534,8 @@ class ToolFlow:
             with request_scope("tool_proposal"):
                 reply = self.runtime.generate(messages, "fast", mode, **options)
         except JarvisError as exc:
+            if needs_shorter_prompt(exc):
+                return self.propose_and_execute(attempt, text, route, cancel=cancel, failed=failed)
             self.log(attempt, "proposal", (), "stream_failed")
             code = "model_timeout" if "deadline" in str(exc) else "model_stream"
             raise ToolError(code, f"Model tool proposal failed ({code}). No action ran.") from None
@@ -597,6 +600,7 @@ class ToolFlow:
         resolved_mode = forced or "fast"
         if resolved_mode not in self.config.modes:
             resolved_mode = "fast"
+        self.config = fit_config(self.config, self.runtime)
         mode_cfg = self.config.modes[resolved_mode]
 
         # Use a fresh message list. No source bytes enter system instructions, task state, or turn history.
@@ -705,7 +709,10 @@ class ToolFlow:
             path = "web_answer" if receipt.tool == "web_search" else "tool_answer"
             with request_scope(path, plan):
                 reply = self.runtime.generate(messages, resolved_mode, mode_cfg, on_text, **options)
-        except JarvisError:
+        except JarvisError as exc:
+            if needs_shorter_prompt(exc):
+                return self.answer(attempt, text, mode, receipt, call_id, raw, on_text, cancel=cancel,
+                                   on_budget=on_budget)
             raise ToolError("answer_failed", "Source was read, but the model could not answer from it. "
                             "Use an explicit read for the source text.") from None
         if not reply.usable and not reply.canceled:

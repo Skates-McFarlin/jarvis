@@ -1,16 +1,26 @@
 """A failed request reloads the model the switcher runs, and the governor leaves that model's settings alone."""
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from jarvis.app_context import ShellContext
+from jarvis.context_budget import estimate_messages_tokens
+from jarvis.desktop_turn import DesktopTurn
 from jarvis.errors import RuntimeFailureError, make_runtime_failure_error
 from jarvis.model_registry import MODEL_ID_MINICPM_15B_MOE
 from jarvis.resource_governor import ResourceGovernor
 from jarvis.runtime import Llama, Result
+from jarvis.plan_mode import PlanRun
+from jarvis.qml_bridge.workspace_vm import WorkspaceVM
+from jarvis.run_store import LocalSteps
 from jarvis.runtime_controller import RuntimeController
+from jarvis.runtime_events import EventEmitter
+from jarvis.tool_flow import Receipt, ToolFlow
+from jarvis.tool_schema import ToolError
+from jarvis.workspace import Workspace
 from tests.test_multi_model_switcher import _make_config, _RecordingLifecycle
 
 CONTEXT = 24576
@@ -43,6 +53,7 @@ class Server(Llama):
     """Replies from a script. An error code in it is a failed request, and a crash stops the server."""
 
     def _generate_once(self, messages, mode_name, mode, on_text=None, *_args, **_kwargs):
+        self.prompts.append((estimate_messages_tokens(messages), mode.max_tokens))
         step = self.script.pop(0) if self.script else "Answer."
         if not self.lifecycle.alive:
             step = "backend_crash"
@@ -63,7 +74,7 @@ def rig(tmp_path):
     config = _make_config(tmp_path)
     lifecycle = Lifecycle()
     runtime = Server(config.endpoints["llama"], 10, config.context)
-    runtime.lifecycle, runtime.script = lifecycle, []
+    runtime.lifecycle, runtime.script, runtime.prompts = lifecycle, [], []
     governor = ResourceGovernor(hardware=lifecycle.probe(), probe_fn=lifecycle.probe)
     context = ShellContext.create(
         config, runtime=runtime, governor=governor, lifecycle=lifecycle,
@@ -77,7 +88,7 @@ def rig(tmp_path):
     shown = []
     task = context.state.create("admin", "Recovery")
     return SimpleNamespace(
-        context=context, lifecycle=lifecycle, runtime=runtime, governor=governor, shown=shown,
+        context=context, lifecycle=lifecycle, runtime=runtime, governor=governor, shown=shown, task=task,
         ask=lambda: context.turns.ask(task, "Hello there", on_text=shown.append, tool_mode="off"))
 
 
@@ -115,7 +126,7 @@ def test_running_out_of_vram_reloads_with_less_context_and_does_not_save_it(rig)
     assert [t.context_length for t in rig.lifecycle.loads] == [CONTEXT // 2]
     turns = rig.context.turns
     assert (turns.config.context, rig.runtime.context) == (CONTEXT // 2, CONTEXT // 2)
-    assert turns.last_recovery.recovered and turns.last_recovery.fallback_profile_id is None
+    assert rig.context.state.error_events(limit=1)[0]["code"] == "vram_oom"
     assert rig.context.model_registry.active_profile.tuning.context_length == CONTEXT
     # A later crash keeps the lighter settings.
     rig.runtime.script = ["backend_crash"]
@@ -157,7 +168,7 @@ def test_a_server_jarvis_does_not_run_is_not_reported_as_recovered(tmp_path):
     config = _make_config(tmp_path)
     lifecycle = SimpleNamespace(alive=True)
     runtime = Server(config.endpoints["llama"], 10, config.context)
-    runtime.lifecycle, runtime.script = lifecycle, ["vram_oom"]
+    runtime.lifecycle, runtime.script, runtime.prompts = lifecycle, ["vram_oom"], []
     context = ShellContext.create(
         config, runtime=runtime, governor=ResourceGovernor(hardware=_RecordingLifecycle().probe()),
         adapter=SimpleNamespace(controller=RuntimeController(lambda _event: None)))
@@ -165,3 +176,114 @@ def test_a_server_jarvis_does_not_run_is_not_reported_as_recovered(tmp_path):
         context.turns.ask(context.state.create("admin", "No server"), "Hello there", tool_mode="off")
     assert caught.value.fallback_profile_id is None
     assert "stepped down" not in caught.value.user_message
+
+
+# -- Less memory in requests other than plain chat --------------------------------
+
+LONG = " ".join(f"Line {number} of the source says something different." for number in range(4000))
+
+
+def assert_shortened(rig):
+    """The first request did not fit the context after the reload, and its second prompt does."""
+    first, second = rig.runtime.prompts
+    assert sum(first) > CONTEXT // 2 > second[0]
+    assert second[0] < first[0]
+    assert [t.context_length for t in rig.lifecycle.loads] == [CONTEXT // 2]
+
+
+def tool_flow(rig):
+    turns = rig.context.turns
+    return ToolFlow(turns.config, turns.state, rig.runtime)
+
+
+def test_a_request_that_still_fits_is_sent_again_unchanged(rig):
+    rig.runtime.script = ["vram_oom"]
+    mode = rig.context.config.modes["fast"]
+    assert rig.runtime.generate([{"role": "user", "content": "Sort this email."}], "fast", mode).text == "Answer."
+    assert rig.runtime.prompts[0] == rig.runtime.prompts[1]
+
+
+def test_a_tool_answer_is_built_again_for_the_smaller_context(rig):
+    rig.runtime.script = ["vram_oom"]
+    flow = tool_flow(rig)
+    attempt = flow.attempt(rig.task, "envelope")
+    reply = flow.answer(attempt, "What does it say?", "fast", Receipt("ok", "draft_read", "a.md", LONG), None, "{}", None)
+    assert reply.text == "Answer."
+    assert_shortened(rig)
+
+
+def test_a_later_step_of_the_same_flow_uses_the_smaller_context(rig):
+    flow = tool_flow(rig)
+    assert rig.context.model_switcher.recover_backend("vram_oom")
+    attempt = flow.attempt(rig.task, "envelope")
+    flow.answer(attempt, "What does it say?", "fast", Receipt("ok", "draft_read", "a.md", LONG), None, "{}", None)
+    assert sum(rig.runtime.prompts[0]) <= CONTEXT // 2
+
+
+def test_a_plan_is_built_again_for_the_smaller_context(rig):
+    rig.runtime.script = ["vram_oom", json.dumps({"action": "answer", "arguments": {}})]
+    flow = tool_flow(rig)
+    planner = PlanRun(flow, rig.task, "Do the work", run=LocalSteps())
+    planner.run.put("research", [{"action": "draft_read", "arguments": {}, "result": {"text": LONG[:9000]}}] * 5)
+    planner.attempt = flow.attempt(rig.task, "envelope")
+    assert planner.research() == "answer"
+    assert_shortened(rig)
+
+
+def test_a_code_edit_continues_with_the_smaller_context(rig, tmp_path):
+    folder = tmp_path / "project"
+    folder.mkdir()
+    turns = rig.context.turns
+    work = Workspace(turns.config, turns.state, rig.runtime, folder, "Change x")
+    before = work._budgets()
+    rig.runtime.script = ["vram_oom"]
+    with pytest.raises(ToolError):  # The scripted model only says "Answer.", so there is no proposal.
+        work.propose()
+    assert [t.context_length for t in rig.lifecycle.loads] == [CONTEXT // 2]
+    assert work.config.context == CONTEXT // 2 and work._budgets() < before
+
+
+# -- What the window shows ---------------------------------------------------------
+
+
+def test_the_context_details_describe_the_loaded_model(rig):
+    events = []
+    turn = DesktopTurn(rig.context.turns, rig.task, "Hello there", tool_mode="off", emitter=EventEmitter(events.append))
+    turn.thread.join(10)
+    budget = next(event for event in events if type(event).__name__ == "ContextBudgetEvent")
+    assert (budget.profile_id, budget.kv_cache_type, budget.context_limit_tokens) == (
+        MODEL_ID_MINICPM_15B_MOE, "q4_0", CONTEXT)
+
+
+def test_diagnostics_describe_the_loaded_model(rig):
+    view = WorkspaceVM()
+    view._context = rig.context
+
+    def rows():
+        view.refreshDiagnostics()
+        return {row["label"]: row["value"] for row in view.diagnosticsRows}
+
+    assert rows()["Context Window"] == f"{CONTEXT} tok"
+    assert (rows()["KV Cache"], rows()["Quantization"]) == ("q4_0", "Q4_K_M")
+    assert "Profile" not in rows()
+    assert rig.context.model_switcher.recover_backend("vram_oom")
+    assert rows()["Context Window"] == f"{CONTEXT // 2} tok (lowered from {CONTEXT})"
+
+
+# -- Empty replies -----------------------------------------------------------------
+
+
+def test_an_empty_reply_is_asked_for_once_more(rig):
+    rig.runtime.script = [""]
+    assert rig.ask().text == "Answer."
+    rig.runtime.script = ["", "", "Too late."]
+    rig.runtime.prompts.clear()
+    assert rig.ask().text == ""
+    assert len(rig.runtime.prompts) == 2
+
+
+def test_an_empty_reply_without_randomness_is_not_repeated(rig):
+    rig.runtime.script = [""]
+    mode = replace(rig.context.config.modes["fast"], temperature=0)
+    assert rig.runtime.generate([{"role": "user", "content": "hi"}], "fast", mode).text == ""
+    assert len(rig.runtime.prompts) == 1
