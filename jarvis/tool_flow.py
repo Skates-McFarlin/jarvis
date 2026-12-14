@@ -120,6 +120,8 @@ class Attempt:
     run: LocalSteps = field(default_factory=LocalSteps)
     # The user's skills and folder rules for this request. See guidance.py.
     guidance: str = ""
+    # Set only for a step of a plan that the user approved. It may write while the chat is in plan mode.
+    approved_plan: bool = False
 
 
 MAX_CLARIFICATION = 600
@@ -871,6 +873,8 @@ class ToolFlow:
     @staticmethod
     def refuse_in_plan_mode(db, attempt):
         # Read again at the write itself, so turning plan mode on also stops work that had already started.
+        if attempt.approved_plan:
+            return
         if db.execute("SELECT 1 FROM plan_mode WHERE task_id=?", (attempt.task["id"],)).fetchone() is not None:
             raise plan_mode_error()
 

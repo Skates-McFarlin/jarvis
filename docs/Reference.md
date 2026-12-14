@@ -149,7 +149,7 @@ Press **Plan** under the text box to make Jarvis read-only in that chat. It can 
 
 A request that needs a change produces a plan, which opens in the Artifacts pane. It lists up to 8 steps with the exact details each tool will get. You can edit those details, leave steps out, approve or reject.
 
-- **Approve** turns plan mode off and runs the steps in order. The model is not asked again about what a step does. Steps that save content the plan could not show, such as rows found on the web or emails written later, still ask before they save.
+- **Approve** runs the steps in order. It covers that plan only: plan mode stays on, also when the plan stops part-way, until you press **Plan** again. The model is not asked again about what a step does. Steps that save content the plan could not show, such as rows found on the web or emails written later, still ask before they save.
 - **Reject** changes nothing and leaves plan mode on.
 - A message sent while the plan waits replaces it with a new plan.
 

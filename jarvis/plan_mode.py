@@ -92,7 +92,6 @@ class PlanRun:
             if plan == "answer":
                 return None
             self.approve(plan)
-        self.flow.state.set_plan_mode(self.task_id, False)
         self.status("Carrying out the plan")
         return self.carry_out(self.run.get("approved"))
 
@@ -300,8 +299,8 @@ class PlanRun:
 
     def call(self, tool, arguments, scope, intent):
         attempt = replace(self.flow.attempt(self.task_id, "plan", **self.parent), run=ScopedSteps(self.run, scope),
-                          guidance=self.attempt.guidance)
-        # The approved step is the only thing this call may do.
+                          guidance=self.attempt.guidance, approved_plan=True)
+        # The approved step is the only thing this call may do. Plan mode stays on for everything else in the chat.
         self.flow.only = frozenset({tool})
         attempt.taint.mark(*self.run.get("plan_taint", []))
         attempt.taint.approved = tool in SHOWN_IN_FULL

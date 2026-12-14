@@ -16,7 +16,7 @@ from jarvis.lists import read_table, write_table
 from jarvis.memory import Memory
 from jarvis.plan_mode import PlanRun
 from jarvis.recovery import RunJournal
-from jarvis.run_store import LocalSteps
+from jarvis.run_store import ApprovalPending, LocalSteps
 from jarvis.taint import Approval
 from jarvis.tool_flow import Receipt, ToolFlow
 from jarvis.tool_schema import READ_ONLY_TOOLS, TOOLS, ToolError
@@ -149,7 +149,7 @@ def test_an_approved_plan_runs_exactly_as_shown(planning):
     assert json.loads(request.artifact["items"][0]["arguments"]) == NOTE["arguments"]
     assert (planning.root / "note.md").read_text(encoding="utf-8").strip() == "Hello"
     assert len(planning.asked) == 1 and len(planning.model.seen) == 1 and planning.model.others == 0
-    assert not planning.state.plan_mode(planning.task)
+    assert planning.state.plan_mode(planning.task)  # The approval was for this plan only.
     assert "The plan is complete" in planning.state.history(planning.task)[-1]["final_text"]
 
 
@@ -278,6 +278,36 @@ def test_a_stopped_plan_continues_without_repeating_steps(planning):
     assert planning.model.seen == []
 
 
+@pytest.mark.parametrize("stop", [
+    ApprovalPending("request", "Write 1 email"), ToolError("canceled", "Canceled."), RuntimeError("crashed")])
+def test_a_plan_that_stops_part_way_leaves_plan_mode_on(planning, stop):
+    use_outreach(planning, CLINICS[0])
+    run, steps = LocalSteps(), plan(NOTE, step("list_write_emails", file="clinics.csv"))
+
+    def stopped(_request):
+        raise stop
+
+    planning.answers.extend([True, stopped])
+    with pytest.raises(type(stop)):
+        planning.ask(steps, run=run)
+    assert drafts(planning) == ["clinics.csv", "note.md"] and planning.state.plan_mode(planning.task)
+    # The approval covers the stopped plan and nothing else in the chat.
+    with pytest.raises(ToolError) as caught:
+        planning.flow.direct(planning.task, "draft_create", json.dumps({"name": "other.md", "content": "x"}), None)
+    assert caught.value.code == "plan_mode"
+    planning.ask(steps, run=run)
+    assert drafts(planning) == ["clinics-emails.csv", "clinics.csv", "note.md"]
+    assert planning.state.plan_mode(planning.task)
+
+
+def test_the_next_request_after_a_plan_needs_its_own_approval(planning):
+    planning.ask(plan(NOTE))
+    planning.answers.append(False)
+    with pytest.raises(ToolError) as caught:
+        planning.ask(plan(step("draft_create", name="second.md", content="Two")))
+    assert caught.value.code == "confirmation_denied" and drafts(planning) == ["note.md"]
+
+
 class HeadlessPlanTests(DurableRunCase):
     def test_exec_waits_with_a_plan_and_runs_it_once_approved(self):
         self.reply = lambda messages: plan(NOTE) if "Jarvis's planner" in messages[0]["content"] else "Done."
@@ -291,7 +321,7 @@ class HeadlessPlanTests(DurableRunCase):
         code, out, err = self.jarvis("runs", "approve", run["run"])
         self.assertEqual(code, 0, out + err)
         self.assertIn("The plan is complete", out)
-        self.assertFalse(self.state.plan_mode(run["task"]))
+        self.assertTrue(self.state.plan_mode(run["task"]))
         code, _, err = self.jarvis("exec", "--plan", "--workspace", str(self.folder), "Edit it")
         self.assertNotEqual(code, 0)
         self.assertIn("Use --plan with a request", err)
@@ -332,7 +362,7 @@ def test_the_window_toggles_plan_mode_and_shows_the_plan(window, qapp):  # noqa:
     root = ToolFlow(window.ctx.config, state, None).draft_root
     assert (root / "note.md").read_text(encoding="utf-8").strip() == "Edited"
     assert "The plan is complete" in texts(window)[-1]
-    assert not composer.planMode and not state.plan_mode(task)
+    assert composer.planMode and state.plan_mode(task)
 
 
 def test_plan_mode_belongs_to_its_chat(window, qapp):  # noqa: F811

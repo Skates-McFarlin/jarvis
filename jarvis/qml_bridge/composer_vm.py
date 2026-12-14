@@ -114,7 +114,7 @@ class ComposerVM(QObject):
             adapter.run_completed.connect(self._on_run_completed)
             adapter.run_canceled.connect(self._on_run_stopped)
             adapter.run_error.connect(self._on_run_error)
-            # Approving a plan turns plan mode off.
+            # A terminal command can also change the open chat's plan mode.
             adapter.phase_changed.connect(self._on_phase_changed)
 
     # -- Properties --------------------------------------------------------
