@@ -849,7 +849,7 @@ class ToolFlow:
         if changes:
             recipients = {found[index]: recipients[found[index]] for index in artifacts.revise(artifact, changes)}
         with self.state.transaction("BEGIN") as db:
-            self.refuse_in_plan_mode(db, attempt)
+            self.guard(db, attempt, writes=True)
         path = self.draft_root / EXCLUSION_FILE
         total, added = save_exclusions(path, recipients)
         summary = (f"scanned {scanned} sent emails, {len(recipients)} addresses, {added} new, {total} in the list, "
@@ -920,8 +920,9 @@ class ToolFlow:
             else self.clipboard_fixture
         )
         fingerprint = digest(json.dumps([name, str(root), args.model_dump()], sort_keys=True))
+        # The same words can ask for different content later in a chat, so the prompt alone does not identify a write.
         intent = (provided_intent(intent_id) if intent_id is not None else
-                  digest("prompt:" + text if text is not None else "direct:" + fingerprint))
+                  digest(f"prompt:{fingerprint}:{text}" if text is not None else "direct:" + fingerprint))
         key = (attempt.task["id"], intent)
         ledger = Ledger(self.state) if name == "email_draft_create" else None
         if not self.recorded_write(*key):

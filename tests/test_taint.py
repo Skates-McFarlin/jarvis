@@ -151,6 +151,41 @@ class TaintTests(unittest.TestCase):
         self.assertFalse(flow.draft_root.exists() and any(flow.draft_root.iterdir()))
         self.assertNotIn("draft_email", self.mail.tool_names())
 
+    def test_the_same_request_saves_a_different_email_later_in_the_chat(self):
+        second = SAVE.replace("Boiler visit", "Invoice").replace("Please confirm Friday.", "The invoice is attached.")
+        turns = self.turns("Dear Alice, please confirm Friday.", SAVE, "The invoice is attached.", second, second)
+        turns.ask(self.task, "Write a short note to Alice", "fast")
+        self.assertEqual(turns.ask(self.task, ASK_SAVE, "fast").status, "created")
+        self.marked("email")
+        turns.ask(self.task, "Write a short note about the invoice", "fast")
+        # The earlier save must not stand in for this one's approval.
+        self.assertEqual(turns.ask(self.task, ASK_SAVE, "fast", confirm=self.answer(True)).status, "created")
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("The invoice is attached.", self.asked[0].details)
+        self.assertEqual(self.mail.tool_names().count("draft_email"), 2)
+        # Asking again for the same email still saves it only once.
+        self.assertEqual(turns.ask(self.task, ASK_SAVE, "fast").status, "replayed")
+        self.assertEqual(self.mail.tool_names().count("draft_email"), 2)
+
+    def test_exclusions_are_not_saved_when_the_task_changed_during_approval(self):
+        found = {"ann@example.com": {"name": "Ann", "last": "2026-01-01"}}
+        for status in ("waiting", "complete"):
+            task = self.state.create("admin", status)
+            flow = ToolFlow(self.config, self.state)
+            flow.fastmail = SimpleNamespace(sent_recipients=lambda *_, **__: (found, 1, False))
+
+            def approve(_request, task=task, status=status):
+                if status == "complete":
+                    self.state.complete(task)
+                else:
+                    self.state.update(task, {}, status)
+                return True
+
+            with self.subTest(status=status), self.assertRaises(ToolError) as caught:
+                flow.direct(task, "email_exclusions", "{}", None, confirm=approve)
+            self.assertEqual(caught.exception.code, "task_changed")
+            self.assertFalse((flow.draft_root / "marketing-exclusions.csv").exists())
+
     def test_waiting_for_the_user_does_not_use_up_the_turn(self):
         with turn_time_limit(10):
             before = _TURN_DEADLINE.get()[0]
