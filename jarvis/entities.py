@@ -276,10 +276,16 @@ class Entities:
     def compare_new(self):
         """Suggest merges for entities not yet compared: each with up to MAX_CANDIDATES others with a similar alias.
 
-        Embeddings run outside any write transaction and are kept on the alias. When the embedding model is not
-        available, nothing is marked compared, so the next call tries again. Returns the new suggestions.
+        Embeddings run outside any write transaction and are kept on the alias, and are made again when the embedding
+        model's name changes. When the embedding model is not available, nothing is marked compared, so the next call
+        tries again. Returns the new suggestions.
         """
+        from .knowledge_vec import use_vector_model
+
         project = self.state.project
+        # Alias embeddings from another model are not comparable with new ones: clear them in every project.
+        use_vector_model(self.state, "entity_aliases", self.embedder,
+                         lambda db: db.execute("UPDATE entity_aliases SET embedding=NULL"))
         with self.state.transaction("BEGIN") as db:
             fresh = [row[0] for row in db.execute(
                 "SELECT id FROM entities WHERE project=? AND compared=0 AND merged_into IS NULL ORDER BY id", (project,))]

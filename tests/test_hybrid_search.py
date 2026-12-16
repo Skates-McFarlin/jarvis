@@ -8,11 +8,14 @@ from pathlib import Path
 
 from jarvis.knowledge import Knowledge
 from jarvis.knowledge_vec import (
+    DEFAULT_EMBEDDING_DIMS,
+    DEFAULT_EMBEDDING_MODEL,
     DEFAULT_RRF_K,
     FastEmbedCpuEmbedder,
     is_sqlite_vec_installed,
     normalize_vector,
     reciprocal_rank_fusion,
+    use_vector_model,
 )
 from jarvis.state import State
 
@@ -67,6 +70,14 @@ class SemanticConceptEmbedder:
     def embed_query(self, text: str):
         self.query_calls.append(text)
         return self._encode(text)
+
+
+class RenamedConceptEmbedder(SemanticConceptEmbedder):
+    """The same vectors under another model name, as after the embedding model is changed."""
+
+    @property
+    def model_name(self) -> str:
+        return "test-other-concept-cpu"
 
 
 class HybridSearchTests(unittest.TestCase):
@@ -126,6 +137,52 @@ class HybridSearchTests(unittest.TestCase):
             fts_count = db.execute(f"SELECT count(*) FROM {knowledge.fts}").fetchone()[0]
             vec_count = db.execute(f"SELECT count(*) FROM {knowledge.vec_table}").fetchone()[0]
             self.assertEqual((sec_count, fts_count, vec_count), (1, 1, 1))
+
+    def vector_model(self, table):
+        with self.state.transaction("BEGIN") as db:
+            row = db.execute("SELECT model,dimensions FROM vector_models WHERE vector_table=?", (table,)).fetchone()
+            count = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        return tuple(row), count
+
+    def test_vectors_are_embedded_again_when_the_embedding_model_changes(self) -> None:
+        (self.docs / "fees.md").write_text("# Commercial\nMonthly subscription tariff is $1200.\n", encoding="utf-8")
+        (self.docs / "ops.md").write_text("# Operations\nAirgap deployment keeps credentials offline.\n",
+                                          encoding="utf-8")
+        first = SemanticConceptEmbedder()
+        knowledge = Knowledge(self.state, embedder=first)
+        knowledge.sync(self.docs, select=True)
+        self.assertEqual(self.vector_model(knowledge.vec_table), (("test-semantic-concept-cpu", 8), 2))
+
+        # The same model keeps its vectors.
+        Knowledge(self.state, embedder=first).sync(self.docs)
+        self.assertEqual(len(first.batch_calls), 1)
+
+        second = RenamedConceptEmbedder()
+        knowledge = Knowledge(self.state, embedder=second)
+        self.assertEqual(self.vector_model(knowledge.vec_table), (("test-other-concept-cpu", 8), 0))
+        knowledge.sync(self.docs)  # No file changed, but every passage is embedded again.
+        self.assertEqual(sorted(len(call) for call in second.batch_calls), [2])
+        self.assertEqual(self.vector_model(knowledge.vec_table), (("test-other-concept-cpu", 8), 2))
+        with self.state.transaction("BEGIN") as db:
+            hits = knowledge.search(db, "How much is the invoice pricing?")
+        self.assertEqual(hits[0]["path"], "fees.md")
+        self.assertIn(hits[0]["retrieval_source"], {"vec", "hybrid"})
+
+    def test_vectors_saved_before_the_model_was_recorded_belong_to_the_default_model(self) -> None:
+        class Named:
+            def __init__(self, model_name, dimensions=DEFAULT_EMBEDDING_DIMS):
+                self.model_name, self.dimensions = model_name, dimensions
+
+        cleared = []
+        self.assertFalse(use_vector_model(self.state, "old_vectors", Named(DEFAULT_EMBEDDING_MODEL), cleared.append))
+        self.assertEqual(cleared, [])
+        self.assertTrue(use_vector_model(self.state, "older_vectors", Named("other/model"), cleared.append))
+        self.assertTrue(use_vector_model(self.state, "old_vectors", Named(DEFAULT_EMBEDDING_MODEL, 768),
+                                         cleared.append))
+        self.assertEqual(len(cleared), 2)
+        with self.state.transaction("BEGIN") as db:
+            self.assertEqual(sorted(tuple(row) for row in db.execute("SELECT * FROM vector_models")),
+                             [("old_vectors", DEFAULT_EMBEDDING_MODEL, 768), ("older_vectors", "other/model", 384)])
 
     def test_hybrid_rrf_beats_keyword_only_on_semantic_paraphrase(self) -> None:
         embedder = SemanticConceptEmbedder()

@@ -20,8 +20,10 @@ class FakeEmbedder:
     GROUPS = {"jon smith": 0, "john smith": 0, "jsmith@birch.example": 0, "birchwood": 1, "birch.example": 1,
               "birchwood labs": 1}
 
-    def __init__(self, available=True):
-        self.available, self.calls, self.axes = available, [], {}
+    dimensions = 64
+
+    def __init__(self, available=True, model_name="fake-names"):
+        self.available, self.calls, self.axes, self.model_name = available, [], {}, model_name
 
     def embed_batch(self, texts):
         self.calls.append(list(texts))
@@ -30,7 +32,7 @@ class FakeEmbedder:
         vectors = []
         for text in texts:
             axis = self.GROUPS.get(text) if text in self.GROUPS else self.axes.setdefault(text, 2 + len(self.axes))
-            vectors.append([1.0 if index == axis else 0.0 for index in range(64)])
+            vectors.append([1.0 if index == axis else 0.0 for index in range(self.dimensions)])
         return vectors
 
 
@@ -205,6 +207,16 @@ def test_without_the_embedding_model_new_names_wait_to_be_compared(setup):
     memory.edit("note.size", "41", "user edit", entity="Elm Street Bakery")
     Entities(state, embedder=embedder).compare_new()
     assert embedder.calls[-1] == ["elm street bakery"]
+
+
+def test_names_are_embedded_again_when_the_embedding_model_changes(setup):
+    state, memory = setup
+    Ledger(state).import_json(batch([("birch.example", "Birchwood", "import")]))
+    Entities(state, embedder=FakeEmbedder()).compare_new()
+    memory.edit("note.size", "40", "user edit", entity="Birchwood Labs")
+    renamed = FakeEmbedder(model_name="other-names")
+    assert len(Entities(state, embedder=renamed).compare_new()) == 1
+    assert "birchwood" in renamed.calls[0] and "birchwood labs" in renamed.calls[0]  # Old names too, not just the new.
 
 
 def test_a_ledger_name_another_entity_holds_is_suggested_not_joined(setup):

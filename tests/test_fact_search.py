@@ -12,7 +12,7 @@ from jarvis.knowledge_vec import is_sqlite_vec_installed
 from jarvis.memory import Memory
 from jarvis.state import State
 from tests.test_context_expansion import _make_config
-from tests.test_hybrid_search import SemanticConceptEmbedder
+from tests.test_hybrid_search import RenamedConceptEmbedder, SemanticConceptEmbedder
 
 
 class FactIndexTests(unittest.TestCase):
@@ -63,6 +63,18 @@ class FactIndexTests(unittest.TestCase):
         self.assertEqual(hits[0]["key"], "release.day")
         self.assertEqual(hits[0]["retrieval_source"], "hybrid")
         self.assertEqual(index.last_search_telemetry.mode, "hybrid")
+
+    @unittest.skipUnless(is_sqlite_vec_installed(), "sqlite-vec is not installed")
+    def test_facts_are_embedded_again_when_the_embedding_model_changes(self):
+        self.memory.edit("account.terms", "Invoices go out monthly.", "user edit")
+        self.memory.edit("release.day", "We ship on Thursdays.", "user edit")
+        self.index().lookup("invoice")
+        self.index().lookup("invoice")
+        self.assertEqual(len(self.embedder.batch_calls), 1)
+        renamed = RenamedConceptEmbedder()
+        hits = self.index(embedder=renamed).lookup("How much is the subscription fee?")
+        self.assertEqual([len(call) for call in renamed.batch_calls], [2])
+        self.assertEqual((self.keys(hits), hits[0]["retrieval_source"]), (["account.terms"], "vec"))
 
     @unittest.skipUnless(is_sqlite_vec_installed(), "sqlite-vec is not installed")
     def test_each_fact_is_embedded_once(self):

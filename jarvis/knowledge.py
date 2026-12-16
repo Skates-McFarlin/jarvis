@@ -26,6 +26,7 @@ from .knowledge_vec import (
     RetrievalTelemetry,
     reciprocal_rank_fusion,
     serialize_float32,
+    use_vector_model,
 )
 from .tool_io import pinned_directory, relative_parts, win_open
 from .tool_schema import ToolError
@@ -367,6 +368,13 @@ class Knowledge:
                     self._vec_enabled = True
                 except Exception:
                     self._vec_enabled = False
+        if self._vec_enabled:
+            # Passages that lose their vectors here are embedded again by the next sync (_embed_missing).
+            use_vector_model(state, self.vec_table, self._embedder, self._recreate_vec)
+
+    def _recreate_vec(self, db):
+        db.execute(f"DROP TABLE IF EXISTS {self.vec_table}")
+        self._create_vec(db)
 
     def _create_fts(self, db):
         db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {self.fts} USING fts5(heading, body)")

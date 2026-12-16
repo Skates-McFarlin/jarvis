@@ -9,6 +9,8 @@ Standing facts, whose keys name a preference, tone, style or constraint, apply t
 topic, so each lookup returns all of them first, whatever the message says.
 
 Vectors come from the CPU fastembed model document search uses. Without it, the lookup uses full-text search alone.
+When that model's name or size differs from the one recorded for the vector table, the vectors are cleared and every
+fact is embedded again.
 """
 
 import hashlib
@@ -24,6 +26,7 @@ from .knowledge_vec import (
     RetrievalTelemetry,
     reciprocal_rank_fusion,
     serialize_float32,
+    use_vector_model,
 )
 from .entities import lookup as entity_named
 from .memory import Memory
@@ -65,7 +68,7 @@ class FactIndex:
         self.fts = "memory_facts_fts_" + digest
         self.vec_table = "memory_facts_vec_" + digest
         self._embedder = None if not enable_vectors else embedder if embedder is not None else FastEmbedCpuEmbedder()
-        dims = int(getattr(self._embedder, "dimensions", DEFAULT_EMBEDDING_DIMS)) if self._embedder else 0
+        self._dims = int(getattr(self._embedder, "dimensions", DEFAULT_EMBEDDING_DIMS)) if self._embedder else 0
         self._max_vec_distance = float(max_vec_distance)
         self._vec_enabled = False
         self.last_search_telemetry = None
@@ -74,11 +77,22 @@ class FactIndex:
             db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {self.fts} USING fts5(entity, key, value, tokenize='porter unicode61')")
             if self._embedder is not None:
                 try:
-                    db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {self.vec_table} USING "
-                               f"vec0(assertion_id INTEGER PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)")
+                    self._create_vec(db)
                     self._vec_enabled = True
                 except Exception:
                     self._vec_enabled = False
+        if self._vec_enabled:
+            use_vector_model(state, self.vec_table, self._embedder, self._clear_vectors)
+
+    def _create_vec(self, db):
+        db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {self.vec_table} USING "
+                   f"vec0(assertion_id INTEGER PRIMARY KEY, embedding float[{self._dims}] distance_metric=cosine)")
+
+    def _clear_vectors(self, db):
+        """Remove vectors from another embedding model, so the next sync embeds every fact again."""
+        db.execute(f"DROP TABLE IF EXISTS {self.vec_table}")
+        self._create_vec(db)
+        db.execute("UPDATE memory_fact_index SET embedded=0 WHERE project=?", (self.state.project,))
 
     def _vectors_on(self):
         return bool(self._vec_enabled and self._embedder is not None and self._embedder.is_available())

@@ -31,6 +31,46 @@ DEFAULT_MAX_VEC_DISTANCE = 0.36
 DEFAULT_EMBED_WORKERS = max(1, min(12, (os.cpu_count() or 2) // 2))
 
 
+# Which embedding model made the vectors in each vector store, so the database file can move between installs: the
+# rest of it does not depend on any model, and vectors from another model are cleared and embedded again.
+VECTOR_MODELS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vector_models (
+    vector_table TEXT PRIMARY KEY, model TEXT NOT NULL, dimensions INTEGER NOT NULL
+)
+"""
+# Vectors saved before vector_models existed: Jarvis had only ever used this model.
+LEGACY_VECTOR_MODEL = (DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMS)
+
+
+def use_vector_model(state, table: str, embedder, clear) -> bool:
+    """Record *embedder*'s model as the one behind *table*'s vectors.
+
+    When the vectors there came from another model or have another size, clear(db) removes them in the same write
+    transaction, and the caller embeds again. Returns True when it did. The usual case, where the recorded model
+    matches, takes no write lock.
+    """
+    model = (str(embedder.model_name), int(embedder.dimensions))
+
+    def recorded(db):
+        db.execute(VECTOR_MODELS_SCHEMA)
+        row = db.execute("SELECT model,dimensions FROM vector_models WHERE vector_table=?", (table,)).fetchone()
+        return None if row is None else (str(row[0]), int(row[1]))
+
+    with state.transaction() as db:
+        if recorded(db) == model:
+            return False
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        stored = recorded(db)
+        if stored == model:
+            return False
+        changed = (stored or LEGACY_VECTOR_MODEL) != model
+        if changed:
+            clear(db)
+        db.execute("INSERT OR REPLACE INTO vector_models(vector_table,model,dimensions) VALUES(?,?,?)",
+                   (table, *model))
+    return changed
+
+
 def default_embedding_cache() -> str | None:
     """Keep model weights out of Temp, where a disk cleanup would silently turn off semantic search."""
     local = os.environ.get("LOCALAPPDATA")
