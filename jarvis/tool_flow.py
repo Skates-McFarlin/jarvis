@@ -48,7 +48,7 @@ from .tool_repair import heal_arguments, heal_envelope
 from .tool_schema import (READ_ONLY_TOOLS, TOOLS, ToolError, envelope_catalog, envelope_schema, intent_schema,
                           native_definitions, validate_arguments)
 from .batch_flow import SCRIPT_ERRORS, BatchSteps
-from .guidance import RULES_FILE, folder_rules, rules_text
+from .guidance import RULES_FILES, folder_rules, rules_text
 from .list_flow import ListSteps
 from .lists import CSV_EXTENSIONS, read_table
 from .query_privacy import privacy_check
@@ -860,9 +860,9 @@ class ToolFlow:
         if name == "file_read":
             return scoped_parts(self.source_root, value)
         parts = relative_parts(value, draft=TOOLS[name].writes)
-        if parts[-1].casefold() == RULES_FILE.casefold():
-            # Jarvis follows this file, so nothing it read may end up there.
-            raise ToolError("path_denied", f"{RULES_FILE} holds your own rules for Jarvis. Create or edit it yourself.")
+        if parts[-1].casefold() in {name.casefold() for name in RULES_FILES}:
+            # Jarvis follows these files, so nothing it read may end up there.
+            raise ToolError("path_denied", f"{parts[-1]} holds your own rules for Jarvis. Create or edit it yourself.")
         return parts
 
     def draft_listing(self):

@@ -18,7 +18,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
 - **Do repetitive work in one go.** For a mail merge or a change to every row of a CSV, the model writes one script that runs in a sandbox. You approve the results before they are saved.
-- **Teach it your way of working.** Save instructions as Markdown skills, or add an `AGENTS.md` to a folder. Jarvis reads them only when a request needs them.
+- **Teach it your way of working.** Save instructions as Markdown skills, or add an `AGENTS.md` or `CLAUDE.md` to a folder. Jarvis reads them only when a request needs them.
 
 ## Requirements
 

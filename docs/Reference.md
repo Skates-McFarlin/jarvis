@@ -63,7 +63,9 @@ py -3.11 -X utf8 -m jarvis workspace 'C:\Projects\sample' 'Fix the mismatch betw
 
 After approval, Jarvis runs only common test, lint and build commands from programs installed on your PATH, such as `pytest -q` or `npm run lint`. These run your project's own code. Anything else is listed as a manual check for you to run, including inline code, package downloads and programs given by path.
 
-The workspace tools read UTF-8 source inside the selected local folder. The planner lists a folder (up to 150 entries, with a count of any left out), finds files by a glob such as `**/test_*.py`, searches text and reads short line ranges. A search ignores case and takes a literal string or, with `regex`, a Python regular expression matched line by line, stopped after one second on any one file. An optional glob limits which files are searched, and it returns 9 matches unless asked for up to 30. Searches walk the folder level by level in name order and cover up to 6,000 files or 64 MiB, enough for a project of a few thousand source files. A search that stops early names the folders it did not reach. Hidden, dependency and credential paths, such as `.venv`, `node_modules` and `.env` files, and linked files and folders stay out of reach. Git inspection supports a standalone checkout selected at its root. Approvals apply to existing files and exact replacements. A proposal is sized so that it fits in what the model context leaves after the prompt. At 24,576 tokens it holds up to 6 replacements of 1,000 characters before and after and 2 new files of 3,000 characters. Smaller contexts allow less, and 49,152 tokens or more allow 8 replacements of 1,800 characters and 4 new files of 6,000 characters. A larger change is proposed in parts. Jarvis compares the current file bytes with the inspected version before editing. Close an editor's exclusive lock and inspect again if an approved file is busy. The built-in Python source check validates syntax and named imports from local modules using a bounded source snapshot. Project-specific commands such as `pytest` are shown for manual execution when Jarvis cannot enforce their scope.
+While it investigates, the planner can also run one check at a time with `workspace_check`, for example to see a failing test before it proposes a fix. **This runs your project's own code before you approve anything**, on the files as they are in the selected folder. It takes only a command that could run after approval, or one of the project's required checks (from [`[hooks.code]`](#checks-before-work-is-complete) or the project's files), so inline code such as `python -c` and other programs given by path are refused before they start. A check stops after 60 seconds, and it counts as one of the run's inspection steps and against its time limit. The planner sees the exit code and the end of the output, with pytest's short test summary kept whole. **Stop** ends the check's process and anything it started. [Plan mode](#plan-mode) refuses it.
+
+The workspace tools read UTF-8 source inside the selected local folder. The planner lists a folder (up to 150 entries, with a count of any left out), finds files by a glob such as `**/test_*.py`, searches text and reads short line ranges. A search ignores case and takes a literal string or, with `regex`, a Python regular expression matched line by line, stopped after one second on any one file. An optional glob limits which files are searched, and it returns 9 matches unless asked for up to 30. Searches walk the folder level by level in name order and cover up to 6,000 files or 64 MiB, enough for a project of a few thousand source files. A search that stops early names the folders it did not reach. Hidden, dependency and credential paths, such as `.venv`, `node_modules` and `.env` files, and linked files and folders stay out of reach. Git inspection supports a standalone checkout selected at its root. Approvals apply to existing files and exact replacements. A proposal is sized so that it fits in what the model context leaves after the prompt. At 16,384 and 24,576 tokens it holds up to 6 replacements of 500 characters before and after and 1 new file of 1,500 characters. Smaller contexts allow less. 32,768 tokens allow 6 replacements of 1,000 characters and 2 new files of 3,000 characters, and 49,152 tokens or more allow 8 replacements of 1,800 characters and 4 new files of 6,000 characters. A larger change is proposed in parts. Each step's prompt keeps as many recent tool results as the context holds after room for the largest proposal. Jarvis counts the prompt as the model server counted the previous one, so a 24,576-token context keeps about 45 KB of results. Results that do not fit are named in a short notice, with their paths and line ranges, so the planner can read them again. The planner may also keep working notes of up to 600 characters with each step. Jarvis sends the latest notes with every later step, including after new directions from you, and treats them as data, not instructions. Jarvis compares the current file bytes with the inspected version before editing. Close an editor's exclusive lock and inspect again if an approved file is busy. The built-in Python source check validates syntax and named imports from local modules using a bounded source snapshot. Project-specific commands such as `pytest` are shown for manual execution when Jarvis cannot enforce their scope.
 
 The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured Qwen server is running to measure real inference.
 
@@ -139,7 +141,7 @@ Once a chat reads web pages, email, files, the clipboard, an MCP source or your 
 - Each list step that saves something asks once. `list_email_drafts` asks once for the whole batch.
 - A batch script always asks, whatever it read, because the model wrote it. It asks once for each CSV, once for all text drafts and once for all emails, and saves nothing until you have approved them all.
 - Voice requests cannot show a card, so these actions are refused with a message to type the request instead.
-- Workspace edits and the project checks they run always need approval, whatever the turn read.
+- Workspace edits and the project checks they run after the edit always need approval, whatever the turn read. A check the planner runs while it investigates does not ask first, and runs your project's own code.
 
 `tool_events` records each answer with stage `confirm`.
 
@@ -153,7 +155,7 @@ A request that needs a change produces a plan, which opens in the Artifacts pane
 - **Reject** changes nothing and leaves plan mode on.
 - A message sent while the plan waits replaces it with a new plan.
 
-A question gets a normal answer. After reading files or email, the planner cannot search the web, so their content cannot end up in a search. A plan that stopped part-way can be [resumed](#resume-a-run) and does not repeat finished steps. Code edits do not use a plan, because they already only read until you approve the diff.
+A question gets a normal answer. After reading files or email, the planner cannot search the web, so their content cannot end up in a search. A plan that stopped part-way can be [resumed](#resume-a-run) and does not repeat finished steps. Code edits do not use a plan, because they change no files until you approve the diff. In a code edit's chat, plan mode also refuses the investigation checks that [run your project's code](#review-changes-to-a-local-project).
 
 In a terminal:
 
@@ -383,15 +385,15 @@ root = "D:/Jarvis/skills"
 
 ### Folder rules
 
-An `AGENTS.md` file holds rules for the folder it is in.
+An `AGENTS.md` or `CLAUDE.md` file holds rules for the folder it is in. When a folder has both, Jarvis reads `AGENTS.md` first and then `CLAUDE.md`.
 
 | Folder | Used for |
 | --- | --- |
-| A project you select for code edits | Every step of the edit. The `AGENTS.md` of a subfolder is added once Jarvis opens something in it. |
+| A project you select for code edits | Every step of the edit. The rules of a subfolder are added once Jarvis opens something in it. |
 | The drafts folder | List steps, batch scripts, plans and drafts |
 | The source folder | Reading a file there, with the rules of each folder on the way to it |
 
-Up to 4 KB of each file is used. Rules say how to do the work. They cannot widen what Jarvis may access, skip an approval or drop a required check. For a project you did not write, read its `AGENTS.md` first, because Jarvis follows it when proposing edits. `draft_create` cannot create an `AGENTS.md`.
+Up to 4 KB of rules is used for each folder, shared by its two files. Rules say how to do the work. They cannot widen what Jarvis may access, skip an approval or drop a required check. For a project you did not write, read its `AGENTS.md` and `CLAUDE.md` first, because Jarvis follows them when proposing edits. `draft_create` cannot create either file.
 
 ## Request dumps
 

@@ -8,9 +8,9 @@ A skill is <skills root>/<name>.md or <skills root>/<name>/SKILL.md, and starts 
     triggers: clinic list, physio outreach
     ---
 
-Typing /clinic-outreach or a trigger phrase in the first line loads it. Folder rules are AGENTS.md files in the folders
-Jarvis works in. None of this enters the system message, which stays the same from turn to turn so the model server
-can reuse it. It goes next to the request it applies to, and is not saved in the chat.
+Typing /clinic-outreach or a trigger phrase in the first line loads it. Folder rules are the AGENTS.md and CLAUDE.md
+files in the folders Jarvis works in. None of this enters the system message, which stays the same from turn to turn
+so the model server can reuse it. It goes next to the request it applies to, and is not saved in the chat.
 """
 
 import re
@@ -23,7 +23,8 @@ from .session_state import draft_root
 from .tool_io import decode_text, pinned_directory, win_open
 from .tool_schema import ToolError
 
-RULES_FILE = "AGENTS.md"
+# Read in this order. Together they share RULES_BYTES for each folder.
+RULES_FILES = ("AGENTS.md", "CLAUDE.md")
 SKILL_BYTES = 6144
 RULES_BYTES = 4096
 MAX_SKILLS = 100
@@ -137,22 +138,38 @@ def skill_text(skills):
 
 
 def folder_rules(root, parts=()):
-    """The AGENTS.md files from root down to the folder named by parts, outermost first, as (folder, text)."""
+    """The rules files from root down to the folder named by parts, outermost first, as (folder, text).
+
+    Each folder gives one entry: its AGENTS.md, then its CLAUDE.md, within RULES_BYTES together.
+    """
     found, folder = [], Path(root)
     for index in range(len(parts) + 1):
         folder = folder / parts[index - 1] if index else folder
+        texts, budget, clipped = [], RULES_BYTES, False
         try:
-            with pinned_directory(folder), win_open(folder / RULES_FILE) as handle:
-                text = handle.read(RULES_BYTES + 1)
+            with pinned_directory(folder):
+                for name in RULES_FILES:
+                    try:
+                        with win_open(folder / name) as handle:
+                            data = handle.read(budget + 1)
+                    except (ToolError, OSError):
+                        continue
+                    if len(data) > budget:
+                        data, clipped = data[:budget], True
+                    text = data.decode("utf-8-sig", "ignore").replace("\0", "").strip()
+                    if text:
+                        texts.append((name, text))
+                        budget -= len(data)
+                    if clipped:
+                        break
         except (ToolError, OSError):
             continue
-        clipped = len(text) > RULES_BYTES
-        text = text[:RULES_BYTES].decode("utf-8-sig", "ignore").replace("\0", "").strip()
-        if text:
+        if texts:
+            text = texts[0][1] if len(texts) == 1 else "\n\n".join(f"{name}:\n{text}" for name, text in texts)
             found.append(("/".join(parts[:index]) or ".", text + ("\n[The rest is not shown.]" if clipped else "")))
     return found
 
 
 def rules_text(rules):
-    return "\n\n".join(f"The user's rules for files in this folder ({folder}/{RULES_FILE}):\n{text}" if folder != "."
-                       else f"The user's rules for files in this folder ({RULES_FILE}):\n{text}" for folder, text in rules)
+    return "\n\n".join(f"The user's rules for files in this folder ({folder}/):\n{text}" if folder != "."
+                       else f"The user's rules for files in this folder:\n{text}" for folder, text in rules)

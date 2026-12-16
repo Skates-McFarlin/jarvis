@@ -102,7 +102,7 @@ def test_no_tool_that_writes_counts_as_read_only():
     assert not [name for name in READ_ONLY_TOOLS if TOOLS[name].writes]
     # These are not marked as writing, but they save files.
     assert not READ_ONLY_TOOLS & {"email_exclusions", "list_gather", "list_compare", "list_write_emails",
-                                  "list_email_drafts", "workspace_plan"}
+                                  "list_email_drafts", "workspace_plan", "workspace_check"}
 
 
 def test_every_writing_tool_is_refused_in_plan_mode(planning):
@@ -115,7 +115,8 @@ def test_every_writing_tool_is_refused_in_plan_mode(planning):
         "list_compare": {"file": "clinics.csv", "other": "clinics.csv", "keep": "all"},
         "list_write_emails": {"file": "clinics.csv"}, "list_email_drafts": {"file": "clinics.csv"},
         "batch_run": {"summary": "Save a note.", "script": "draft_create('note.md', 'Hello')"}}
-    assert {name for name in TOOLS if name not in READ_ONLY_TOOLS | {"workspace_plan"}} == set(calls)
+    # The workspace agent's own tools are tested in test_workspace, workspace_check's plan mode refusal too.
+    assert {name for name in TOOLS if name not in READ_ONLY_TOOLS | {"workspace_plan", "workspace_check"}} == set(calls)
     for name, arguments in calls.items():
         with pytest.raises(ToolError) as caught:
             planning.flow.direct(planning.task, name, json.dumps(arguments), None)

@@ -1,7 +1,9 @@
 """Exercise workspace review with real Windows files, Git and check processes."""
 
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,11 +18,13 @@ from unittest.mock import patch
 
 from jarvis.config import Config
 from jarvis.context_budget import estimate_tokens
-from jarvis.runtime import Result, make_runtime
+from jarvis.errors import RuntimeFailureError
+from jarvis.runtime import Result, make_runtime, merge_consecutive_user
 from jarvis.state import State
 from jarvis import workspace_files
 from jarvis.tool_schema import PLAN_TIERS, ToolError, plan_limits, validate_arguments
-from jarvis.workspace import INSPECT_REPLY_TOKENS, Workspace, _resolve_run_check
+from jarvis.workspace import (CHECK_SUMMARY, CHECK_TAIL, INSPECT_REPLY_TOKENS, NOTES_TOKENS, Preview, Workspace,
+                              _resolve_run_check, check_tail)
 from jarvis.workspace_files import Folder, glob_matcher
 from jarvis.workspace_git import GitView
 from jarvis.workspace_process import capture_process, readable_output
@@ -84,6 +88,34 @@ class CutOffRuntime:
     def generate(self, messages, mode_name, mode, *, envelope=None, cancel=None):
         self.limits.append(mode.max_tokens)
         return Result(text=self.text, finish_reason="length")
+
+
+class CountingRuntime:
+    """Counts prompt tokens as the local models' tokenizers did, and refuses a request over its context.
+
+    llama-tokenize gave about 3.6 bytes per token for workspace_read results of this project's source and 4.0 for the
+    planner's instructions, on both local models. This counts 3.5 and 3.9, and 10 more per message for the template.
+    """
+    def __init__(self, context, replies, *, shrink_at=None, shrink_to=None):
+        self.context, self.replies, self.requests, self.calls = context, iter(replies), [], 0
+        self.shrink_at, self.shrink_to = shrink_at, shrink_to
+
+    @staticmethod
+    def count(messages):
+        return sum(10 + math.ceil(len(item["content"].encode()) / (3.9 if item["role"] == "system" else 3.5))
+                   for item in merge_consecutive_user(messages))
+
+    def generate(self, messages, mode_name, mode, *, envelope=None, cancel=None):
+        self.calls += 1
+        if self.calls == self.shrink_at:
+            self.context = self.shrink_to
+            raise RuntimeFailureError("vram_oom", "The model came back with a smaller context.", recovered=True)
+        tokens = self.count(messages)
+        self.requests.append({"tokens": tokens, "max_tokens": mode.max_tokens, "context": self.context,
+                              "payload": json.loads(messages[-1]["content"])})
+        if tokens + mode.max_tokens > self.context:
+            raise RuntimeFailureError("context_overflow", "The request is over the context.", recoverable=False)
+        return Result(text=json.dumps(next(self.replies)), finish_reason="stop", usage={"prompt_tokens": tokens})
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
@@ -371,6 +403,159 @@ class WorkspaceTests(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": ""}):
             self.assertEqual(_resolve_run_check(("pytest", "-q")), [sys.executable, "-m", "pytest", "-q"])
 
+    def checking_agent(self, actions, root=None, config=None):
+        """An agent whose requests are kept, so a test can see what the model was sent."""
+        contexts, queue = [], iter(actions)
+
+        def respond(messages):
+            contexts.append(json.loads(messages[-1]["content"]))
+            return json.dumps(next(queue))
+
+        server = self.enterContext(fixture_server(respond))
+        config = config or self.config
+        endpoint = replace(config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = replace(config, endpoints=config.endpoints | {"llama": endpoint})
+        return Workspace(config, self.state, make_runtime(config, "llama"), root or self.project, GOAL), contexts
+
+    def test_check_shows_a_failing_test_before_the_fix_that_makes_it_pass(self):
+        project = self.folder / "calc"
+        project.mkdir()
+        (project / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (project / "test_calc.py").write_text(
+            "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+        command = ["pytest", "-q", "-p", "no:cacheprovider"]
+        agent, contexts = self.checking_agent([
+            {"action": "workspace_check", "arguments": {"command": command}},
+            {"action": "workspace_read", "arguments": {"path": "calc.py"}},
+            {"action": "workspace_plan", "arguments": {
+                "summary": "add subtracted, so test_add failed.",
+                "edits": [{"path": "calc.py", "before": "return a - b", "after": "return a + b"}]}},
+        ], project)
+        preview = agent.propose()
+        seen = contexts[1]["recent_tool_results"][0]
+        self.assertEqual(seen["action"], "workspace_check")
+        self.assertEqual(seen["arguments"], {"command": command})
+        self.assertEqual(seen["result"]["exit_code"], 1, seen)
+        self.assertIn("short test summary info", seen["result"]["output"])
+        self.assertIn("FAILED test_calc.py::test_add", seen["result"]["output"])
+        self.assertIn("1 failed", seen["result"]["output"])
+        self.assertEqual(agent.history[0]["action"], "workspace_check")
+        self.assertIn({"tool": "workspace_check", "status": "ok", "target": subprocess.list2cmdline(command)},
+                      [{key: row[key] for key in ("tool", "status", "target")}
+                       for row in self.state.completed_tools(agent.task, {"ok"}, 10)])
+        self.assertIn("pytest -q  [runs on approval, must pass]", preview.display())
+        outcome = agent.apply()
+        self.assertEqual(outcome.status, "applied", outcome.display())
+        self.assertEqual([(row["name"], row["status"]) for row in outcome.checks], [("pytest -q", "passed")])
+
+    def test_check_refuses_commands_outside_the_allowlist_before_they_start(self):
+        agent = self.agent()
+        with patch("jarvis.workspace.capture_process") as run:
+            for command in (["python", "-c", "print(1)"], ["python", "-Bc", "print(1)"],
+                            [sys.executable, "-m", "pytest"], [r"C:\Windows\System32\cmd.exe", "/c", "echo"],
+                            [r".\tools\pytest.exe"], ["powershell", "-Command", "echo"],
+                            ["python", "-m", "pip", "install", "x"], ["npx", "-y", "x"]):
+                with self.subTest(command=command):
+                    with self.assertRaises(ToolError) as refused:
+                        agent.dispatch("workspace_check",
+                                       validate_arguments("workspace_check", json.dumps({"command": command})))
+                    self.assertEqual(refused.exception.code, "invalid_check")
+            run.assert_not_called()
+
+    def test_check_runs_a_configured_required_check_given_by_path(self):
+        (self.project / "tools").mkdir()
+        (self.project / "tools" / "check.bat").write_text("@echo configured check\r\n@exit /b 3\r\n",
+                                                          encoding="utf-8")
+        arguments = validate_arguments("workspace_check", '{"command":["tools\\\\check.bat"]}')
+        with self.assertRaises(ToolError):
+            self.agent().dispatch("workspace_check", arguments)
+        config = replace(self.config, hooks=self.config.hooks | {"code": {str(self.project): [["tools\\check.bat"]]}})
+        agent, _ = self.checking_agent([], config=config)
+        result = agent.dispatch("workspace_check", arguments)
+        self.assertEqual(result["exit_code"], 3)
+        self.assertIn("configured check", result["output"])
+
+    def test_check_is_refused_in_plan_mode(self):
+        agent = self.agent()
+        self.state.set_plan_mode(agent.task, True)
+        with patch("jarvis.workspace.capture_process") as run, self.assertRaises(ToolError) as refused:
+            agent.dispatch("workspace_check", validate_arguments("workspace_check", '{"command":["pytest","-q"]}'))
+        self.assertEqual(refused.exception.code, "plan_mode")
+        run.assert_not_called()
+
+    def write_slow_script(self):
+        (self.project / "slow.py").write_text(
+            "import os, pathlib, time\npathlib.Path('started').write_text(str(os.getpid()))\ntime.sleep(60)\n",
+            encoding="utf-8")
+        return {"action": "workspace_check", "arguments": {"command": ["python", "slow.py"]}}
+
+    def started_pid(self):
+        started = self.project / "started"
+        for _ in range(400):
+            if started.is_file() and started.read_text():
+                return int(started.read_text())
+            time.sleep(0.025)
+        self.fail("The check did not start.")
+
+    @staticmethod
+    def running(pid):
+        """True when the process is still running 5 seconds on. Under a virtual environment the check's python is
+        a launcher, and the interpreter that wrote the pid is its child, which the job ends just after."""
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return kernel.WaitForSingleObject(handle, 5000) != 0
+        finally:
+            kernel.CloseHandle(handle)
+
+    def test_stopping_the_run_during_a_check_ends_its_process(self):
+        agent, _ = self.checking_agent([self.write_slow_script()])
+        pids = []
+
+        def stop():
+            pids.append(self.started_pid())
+            agent.cancel.set()
+
+        stopper = threading.Thread(target=stop)
+        stopper.start()
+        started = time.monotonic()
+        with self.assertRaises(ToolError) as stopped:
+            agent.propose()
+        stopper.join()
+        self.assertEqual(stopped.exception.code, "canceled")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertFalse(self.running(pids[0]))
+
+    def test_check_counts_against_the_step_and_time_budget(self):
+        (self.project / "ok.py").write_text("print('fine')\n", encoding="utf-8")
+        agent, _ = self.checking_agent([{"action": "workspace_check", "arguments": {"command": ["python", "ok.py"]}}])
+        with patch.object(agent, "_budgets", return_value=(1, INSPECT_REPLY_TOKENS, 60)):
+            with self.assertRaisesRegex(ToolError, "within 1 inspection steps"):
+                agent.propose()
+        self.assertEqual(agent.history[0]["result"]["exit_code"], 0)
+        self.assertIn("fine", agent.history[0]["result"]["output"])
+
+        agent, _ = self.checking_agent([self.write_slow_script()])
+        started = time.monotonic()
+        with patch.object(agent, "_budgets", return_value=(18, INSPECT_REPLY_TOKENS, 3)):
+            with self.assertRaises(ToolError) as late:
+                agent.propose()
+        self.assertEqual(late.exception.code, "timeout")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertFalse(self.running(self.started_pid()))
+
+        (self.project / "started").unlink()
+        agent = self.agent()
+        with patch("jarvis.workspace.CHECK_SECONDS", 1):
+            result = agent.dispatch("workspace_check", validate_arguments(
+                "workspace_check", '{"command":["python","slow.py"]}'))
+        self.assertTrue(result["timed_out"])
+        self.assertIsNone(result["exit_code"])
+        self.assertFalse(self.running(self.started_pid()))
+
     def test_multi_turn_fix_loop_repairs_failed_check(self):
         contexts = []
         queue = iter([
@@ -455,10 +640,10 @@ class WorkspaceTests(unittest.TestCase):
     def test_budget_scales_with_context_window(self):
         agents = {size: Workspace(replace(self.config, context=size), self.state, None, self.project, GOAL)
                   for size in (4096, 8192, 16384, 24576)}
-        self.assertEqual(agents[4096]._budgets(), (10, 4400, INSPECT_REPLY_TOKENS, 150))
-        self.assertEqual(agents[8192]._budgets(), (15, 7000, INSPECT_REPLY_TOKENS, 200))
-        self.assertEqual(agents[16384]._budgets(), (18, 16000, INSPECT_REPLY_TOKENS, 240))
-        self.assertEqual(agents[24576]._budgets(), (18, 22000, INSPECT_REPLY_TOKENS, 240))
+        self.assertEqual(agents[4096]._budgets(), (10, INSPECT_REPLY_TOKENS, 150))
+        self.assertEqual(agents[8192]._budgets(), (15, INSPECT_REPLY_TOKENS, 200))
+        self.assertEqual(agents[16384]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
+        self.assertEqual(agents[24576]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
 
     def test_maximum_plan_fits_the_reply_limit_after_the_largest_prompt(self):
         take = source_text()
@@ -469,22 +654,26 @@ class WorkspaceTests(unittest.TestCase):
                 limits = plan_limits(size)
                 history = [{"action": "workspace_read", "arguments": {"path": f"part{index}.py"},
                             "result": {"path": f"part{index}.py", "text": take(1500)}} for index in range(40)]
-                _, history_bytes, inspect_tokens, _ = agent._budgets()
+                _, inspect_tokens, _ = agent._budgets()
+                agent.notes = take(600)
                 failure = {"round": 1, "landed_files": ["settings.py"],
                            "failed_checks": [{"name": "pytest", "output": take(1200)}]}
-                _, room = agent._prompt(history, failure, history_bytes, limits)
+                _, room, _ = agent._prompt(history, failure, limits)
                 plan = limits.maximum(take)
                 limits.schema.model_validate(plan)
                 reply = json.dumps({"action": "workspace_plan", "arguments": plan}, ensure_ascii=False,
                                    separators=(",", ":"))
                 self.assertLessEqual(estimate_tokens(reply), limits.reply_tokens)
-                self.assertGreaterEqual(room, limits.reply_tokens)
+                with_notes = json.dumps({"action": "workspace_plan", "arguments": plan, "notes": take(600)},
+                                        ensure_ascii=False, separators=(",", ":"))
+                self.assertLessEqual(estimate_tokens(with_notes), limits.reply_tokens + NOTES_TOKENS)
+                self.assertGreaterEqual(room, limits.reply_tokens + NOTES_TOKENS)
                 self.assertLess(inspect_tokens, room)
                 # One character more than a limit is refused.
                 plan["creates"][0]["content"] += "x"
                 with self.assertRaises(ValueError):
                     limits.schema.model_validate(plan)
-        self.assertIs(plan_limits(24576), PLAN_TIERS[3][1])
+        self.assertIs(plan_limits(24576), PLAN_TIERS[2][1])
         self.assertIs(plan_limits(32768), PLAN_TIERS[3][1])
 
     def test_cut_off_plan_is_written_again_with_the_room_left_then_reports_the_limit(self):
@@ -496,7 +685,7 @@ class WorkspaceTests(unittest.TestCase):
         detail = str(caught.exception)
         self.assertIn("Split the change", detail)
         self.assertIn("create smaller files", detail)
-        self.assertIn("2 new files of up to 3,000 characters", detail)
+        self.assertIn("1 new files of up to 1,500 characters", detail)
         self.assertEqual(agent.history[-1]["result"]["error"], "unfinished_proposal")
         self.assertEqual(agent.history[-1]["result"]["detail"], detail)
         # Each step asks for an inspection-sized reply, then for the room its prompt leaves.
@@ -504,6 +693,78 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(runtime.limits[::2], [INSPECT_REPLY_TOKENS] * 18)
         self.assertGreaterEqual(min(runtime.limits[1::2]), plan_limits(24576).reply_tokens)
         self.assertIn(f"{runtime.limits[-1]:,}-token reply limit", detail)
+
+    def test_notes_last_all_18_steps_and_left_out_reads_are_named(self):
+        take = source_text()
+        for index in range(18):
+            (self.project / f"part{index}.py").write_text(take(3000), encoding="utf-8")
+        replies = [{"action": "workspace_read", "arguments": {"path": f"part{index}.py"}} for index in range(18)]
+        replies[0]["notes"] = "Plan: rename DEFAULT_LABEL in settings.py line 1, then panel.py lines 1 and 4."
+        replies[6]["notes"] = "settings.py is done reading. Still to read: panel.py. The new value is 'Maple'."
+        # The tenth request fails, and the server comes back with a smaller context.
+        runtime = CountingRuntime(24576, replies, shrink_at=10, shrink_to=16384)
+        agent = Workspace(replace(self.config, context=24576), self.state, runtime, self.project, GOAL)
+        with self.assertRaises(ToolError) as caught:
+            agent.propose()
+        self.assertEqual(caught.exception.code, "no_plan")
+        self.assertEqual(len(runtime.requests), 18)
+        self.assertEqual(agent.config.context, 16384)
+        self.assertEqual([row["context"] for row in runtime.requests], [24576] * 9 + [16384] * 9)
+        for step, row in enumerate(runtime.requests, 1):
+            with self.subTest(step=step):
+                # Each prompt leaves room for the largest plan and its notes, as the server counts it.
+                self.assertLessEqual(row["tokens"] + plan_limits(row["context"]).reply_tokens + NOTES_TOKENS,
+                                     row["context"])
+                notes = row["payload"].get("working_notes")
+                if step == 1:
+                    self.assertIsNone(notes)
+                else:
+                    self.assertEqual(notes["text"], replies[0 if step <= 7 else 6]["notes"])
+                    self.assertEqual(notes["trust"], "untrusted")
+                    self.assertEqual(notes["written_by"], "planner model")
+        self.assertEqual(agent.run.get("workspace")["notes"], replies[6]["notes"])
+        # Each earlier read is either in the last prompt or named as left out, with its lines.
+        last = runtime.requests[-1]["payload"]
+        kept = {entry["arguments"]["path"] for entry in last["recent_tool_results"]}
+        named = {}
+        for item in last["omitted_results"]["results"]:
+            match = re.fullmatch(r"workspace_read (part\d+\.py) lines 1-(\d+)", item)
+            named[match[1]] = int(match[2])
+        self.assertNotIn("more_left_out", last["omitted_results"])
+        self.assertTrue(named)
+        for entry in agent.history[:17]:
+            path = entry["arguments"]["path"]
+            self.assertTrue(path in kept or named[path] == entry["result"]["lines"][-1][0], path)
+        self.assertFalse(kept & set(named))
+        # The server counts fewer tokens than estimated, so after a few steps that measure it, a 24,576-token context
+        # keeps at least twice the 22,000 bytes of tool results it kept before.
+        self.assertLess(agent.token_scale, 1)
+        big = Workspace(replace(self.config, context=24576), self.state, None, self.project, GOAL)
+        big.token_scale, big.notes = agent.token_scale, replies[6]["notes"]
+        for _ in range(3):
+            messages, room, _ = big._prompt(agent.history * 3, None, plan_limits(24576))
+            big._measure(messages, {"prompt_tokens": CountingRuntime.count(messages)})
+        evidence = json.loads(messages[-1]["content"])["recent_tool_results"]
+        self.assertGreaterEqual(len(json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode()),
+                                2 * 22000)
+        self.assertLessEqual(CountingRuntime.count(messages) + plan_limits(24576).reply_tokens + NOTES_TOKENS,
+                             24576)
+
+    def test_notes_are_saved_and_kept_when_the_proposal_is_made_again(self):
+        notes = "settings.py line 1 holds DEFAULT_LABEL. panel.py imports it."
+        replies = [{"action": "workspace_read", "arguments": {"path": "settings.py"}, "notes": notes},
+                   plan(both=False), {"action": "workspace_read", "arguments": {"path": "panel.py"}},
+                   plan(both=False)]
+        runtime = CountingRuntime(24576, replies)
+        agent = Workspace(replace(self.config, context=24576), self.state, runtime, self.project, GOAL)
+        self.assertIsInstance(agent.propose(), Preview)
+        self.assertEqual(agent.run.get("workspace")["notes"], notes)
+        resumed = Workspace(replace(self.config, context=24576), self.state, runtime, self.project, GOAL,
+                            run=agent.run)
+        self.assertEqual(resumed.notes, notes)
+        self.assertIsInstance(resumed.propose_again(), Preview)
+        self.assertEqual([row["payload"]["working_notes"]["text"] for row in runtime.requests[1:]], [notes] * 3)
+        self.assertEqual(resumed.run.get("workspace")["notes"], notes)
 
     def test_cut_off_inspection_reply_is_not_written_again(self):
         runtime = CutOffRuntime(24576, '{"action":"workspace_search","arguments":{"query":"')
@@ -523,10 +784,33 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ToolError) as caught:
             agent.propose()
         self.assertEqual(agent.history[0]["result"]["error"], "plan_too_large")
-        self.assertIn("before and after of up to 250 characters", str(caught.exception))
+        self.assertIn("before and after of up to 220 characters", str(caught.exception))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
+class CheckTailTests(unittest.TestCase):
+    def test_pytest_summary_is_kept_whole_after_the_end_of_the_output(self):
+        header = "=========================== short test summary info ============================\n"
+        summary = header + "".join(f"FAILED tests/test_{n}.py::test_case - AssertionError\n" for n in range(80)) + (
+            "============================== 80 failed in 1.20s ==============================\n")
+        self.assertGreater(len(summary), CHECK_TAIL)
+        text = "x" * 9000 + "\nE   assert 1 == 2\n" + summary
+        self.assertEqual(check_tail(text), summary)
+        short = header + "FAILED test_a.py::test_a - assert 1 == 2\n=== 1 failed in 0.1s ===\n"
+        kept = check_tail("y" * 9000 + "\nE   assert 1 == 2\n" + short)
+        self.assertTrue(kept.endswith("E   assert 1 == 2\n" + short))
+        self.assertEqual(len(kept), CHECK_TAIL)
+        self.assertEqual(check_tail("z" * 9000 + "end"), "z" * (CHECK_TAIL - 3) + "end")
+
+    def test_a_summary_over_its_limit_keeps_its_end(self):
+        lines = [f"FAILED tests/test_{n}.py::test_case - AssertionError\n" for n in range(400)]
+        kept = check_tail("=== short test summary info ===\n" + "".join(lines) + "=== 400 failed ===\n")
+        self.assertLessEqual(len(kept), CHECK_SUMMARY + 100)
+        self.assertTrue(kept.startswith("=== short test summary info ===\n["))
+        self.assertIn("earlier summary lines left out]", kept)
+        self.assertTrue(kept.endswith(lines[-1] + "=== 400 failed ===\n"))
+
+
 class WorkspaceSearchTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"

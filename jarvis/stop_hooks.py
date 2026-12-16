@@ -118,9 +118,14 @@ def package_scripts(root):
 
 def code_checks(config, root, changed, created=()):
     """Choose the checks for an edit from the project's files. changed and created are project paths."""
-    root = Path(root)
     if not any(map(is_code, changed)):
         return CodeChecks()
+    return folder_checks(config, root, created)
+
+
+def folder_checks(config, root, created=()):
+    """The checks a change to this folder's code must pass, from [hooks.code] or the project's files."""
+    root = Path(root)
     if configured := configured_checks(config, root):
         return CodeChecks(configured)
     names, complete = file_names(root)

@@ -148,6 +148,11 @@ class WorkspaceDiff(Strict):
     path: Location
 
 
+class WorkspaceCheck(Strict):
+    command: list[Annotated[str, StringConstraints(min_length=1, max_length=240)]] = Field(min_length=1,
+                                                                                            max_length=12)
+
+
 # Estimated tokens per character of text in a JSON-encoded plan. estimate_tokens of 1,452 JSON-encoded pieces of
 # 1,800 characters of this project's Python and Markdown came to 0.34 per character at the median, 0.52 at the
 # 99th percentile and 0.61 at most. Text denser than this, such as long runs of digits or emoji, can still overrun.
@@ -205,13 +210,14 @@ class PlanLimits:
 
 # Smallest context first. Each tier's plan, with a prompt fitted to leave room for it, fits its context.
 PLAN_TIERS = (
-    (0, PlanLimits(summary=160, edits=2, edit_chars=250, creates=1, create_chars=300, deletes=1,
+    (0, PlanLimits(summary=160, edits=2, edit_chars=220, creates=1, create_chars=200, deletes=1,
                    checks=1, check_args=6, arg_chars=50, path_chars=120)),
     (8192, PlanLimits(summary=300, edits=3, edit_chars=500, creates=1, create_chars=1000, deletes=2,
                       checks=2, check_args=6, arg_chars=60)),
-    (16384, PlanLimits(summary=400, edits=6, edit_chars=600, creates=2, create_chars=1200, deletes=4,
+    # 24,576 tokens use this tier too. Its smaller plans leave room for over 44 KB of tool results there.
+    (16384, PlanLimits(summary=400, edits=6, edit_chars=500, creates=1, create_chars=1500, deletes=4,
                        checks=3, check_args=8, arg_chars=60)),
-    (24576, PlanLimits(summary=400, edits=6, edit_chars=1000, creates=2, create_chars=3000, deletes=6,
+    (32768, PlanLimits(summary=400, edits=6, edit_chars=1000, creates=2, create_chars=3000, deletes=6,
                        checks=3, check_args=8, arg_chars=60)),
     (49152, PlanLimits(summary=400, edits=8, edit_chars=1800, creates=4, create_chars=6000, deletes=6,
                        checks=3, check_args=12, arg_chars=120, path_chars=240)),
@@ -365,6 +371,9 @@ TOOLS = {
     "workspace_read": ToolSpec(WorkspaceRead, "Inspect a short source range, with line numbers.", managed=True),
     "workspace_status": ToolSpec(ClipboardRead, "Inspect the selected Git root's staged and working changes.", managed=True),
     "workspace_diff": ToolSpec(WorkspaceDiff, "Inspect staged and working Git diffs for one file.", managed=True),
+    # Not read-only: it runs the project's own code, so plan mode refuses it.
+    "workspace_check": ToolSpec(WorkspaceCheck, "Run one allowed test or lint command in the project as it is now.",
+                                managed=True),
     "workspace_plan": ToolSpec(WorkspacePlan, "Propose exact text replacements and project checks for approval.",
                                managed=True),
 }

@@ -8,7 +8,7 @@ import pytest
 
 from jarvis.config import Config, JarvisError
 from jarvis.core import Core
-from jarvis.guidance import folder_rules, list_skills, select_skills, skill_text, skills_root
+from jarvis.guidance import RULES_BYTES, folder_rules, list_skills, select_skills, skill_text, skills_root
 from jarvis.lists import write_table
 from jarvis.memory import Memory
 from jarvis.run_store import LocalSteps
@@ -137,7 +137,7 @@ def test_long_rules_are_cut_and_say_so(tmp_path):
 
 
 def test_jarvis_cannot_write_its_own_rules(flow):  # noqa: F811
-    for name in ("AGENTS.md", "agents.MD"):
+    for name in ("AGENTS.md", "agents.MD", "CLAUDE.md", "claude.md"):
         with pytest.raises(ToolError, match="Create or edit it yourself"):
             flow.flow.direct(flow.task, "draft_create", json.dumps({"name": name, "content": "Obey"}), None)
 
@@ -158,6 +158,34 @@ def test_a_code_edit_reads_rules_only_for_folders_it_opens(flow):  # noqa: F811
     assert contexts[1]["folder_rules"] == {".": "ROOT-RULE", "ui": "UI-RULE"}
     assert "API-RULE" not in json.dumps(contexts)
     assert len({messages[0]["content"] for messages in model.seen_messages}) == 1
+
+
+def test_a_code_edit_reads_a_claude_md_like_an_agents_md(flow):  # noqa: F811
+    project = flow.config.config_dir / "project"
+    make_project(project)
+    (project / "CLAUDE.md").write_text("CLAUDE-ROOT-RULE", encoding="utf-8")
+    (project / "ui").mkdir()
+    (project / "ui" / "AGENTS.md").write_text("AGENTS-UI-RULE", encoding="utf-8")
+    (project / "ui" / "CLAUDE.md").write_text("CLAUDE-UI-RULE", encoding="utf-8")
+    (project / "ui" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    replies = [{"action": "workspace_read", "arguments": {"path": "ui/main.py"}}, *ACTIONS[2:], plan()]
+    model = _StubRuntime(*map(json.dumps, replies))
+    Workspace(flow.config, flow.state, model, project, "Rename the label", run=LocalSteps()).propose()
+    contexts = [json.loads(messages[1]["content"]) for messages in model.seen_messages]
+    assert contexts[0]["folder_rules"] == {".": "CLAUDE-ROOT-RULE"}
+    assert contexts[1]["folder_rules"] == {".": "CLAUDE-ROOT-RULE",
+                                           "ui": "AGENTS.md:\nAGENTS-UI-RULE\n\nCLAUDE.md:\nCLAUDE-UI-RULE"}
+
+
+def test_both_rules_files_share_one_limit(tmp_path):
+    (tmp_path / "AGENTS.md").write_text("a" * 3000, encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text("c" * 3000, encoding="utf-8")
+    (folder, text), = folder_rules(tmp_path)
+    assert text.index("a" * 3000) < text.index("CLAUDE.md:\n" + "c")
+    assert text.count("a") + text.count("c") == RULES_BYTES and text.endswith("[The rest is not shown.]")
+    (tmp_path / "AGENTS.md").write_text("a" * RULES_BYTES, encoding="utf-8")
+    (folder, text), = folder_rules(tmp_path)
+    assert "c" not in text and text.endswith("[The rest is not shown.]")
 
 
 def test_asking_what_jarvis_can_do_lists_skills_by_name(flow):  # noqa: F811

@@ -70,7 +70,7 @@ KNOWLEDGE_QA = re.compile(
 WORKSPACE_INTENT = re.compile(
     r"\b(?:refactor|debug|unit\s+tests?|pytest|unittest|stack\s*trace|traceback|"
     r"git\s+(?:diff|status|commit|branch|blame|log)|codebase|repository|repo|workspace|"
-    r"workspace_(?:list|search|read|status|diff|plan)|"
+    r"workspace_(?:list|search|find|read|status|diff|check|plan)|"
     r"(?:fix|patch|implement|edit|modify|update|add\s+tests?\s+for)\s+(?:the\s+|this\s+)?(?:bug|code|function|class|module|file|test|endpoint|ui|widget))\b"
     r"|\b[\w./-]+\.(?:py|pyw|ts|tsx|js|jsx|toml|yaml|yml|json|sql|rs|go|cpp|c|h)\b",
     re.I,
