@@ -9,6 +9,7 @@ from pathlib import Path
 from time import perf_counter
 
 from jarvis.config import Config, JarvisError
+from jarvis.knowledge import Knowledge
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.suite import Jsonl
@@ -27,7 +28,7 @@ def expected_patch(preview):
                for edit in preview.edits)
 
 
-def measure(config, backend, fixture):
+def measure(config, backend, fixture, *, preseed=False):
     server = fixture_server(model([*ACTIONS, plan()])) if fixture else nullcontext()
     with tempfile.TemporaryDirectory() as path, server as local:
         folder = Path(path)
@@ -41,8 +42,11 @@ def measure(config, backend, fixture):
             runtime.health()
         except JarvisError as exc:
             return {"status": "not_run", "reason": str(exc)}
+        state = State(folder / "state.sqlite3", "workspace_timing")
+        if preseed:
+            Knowledge(state, enable_vectors=False).sync(selected)
         started = perf_counter()
-        agent = Workspace(config, State(folder / "state.sqlite3", "workspace_timing"), runtime, selected, GOAL)
+        agent = Workspace(config, state, runtime, selected, GOAL)
         try:
             preview = agent.propose()
             plan_ms = round((perf_counter() - started) * 1000, 2)
@@ -73,6 +77,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--backend", choices=("llama", "ollama"))
+    parser.add_argument("--mode", choices=("fast", "thinking"))
+    parser.add_argument("--preseed", action="store_true")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--repeats", type=int, default=1)
     args = parser.parse_args()
@@ -80,12 +86,15 @@ def main():
         parser.error("Use one to ten repeats.")
     local_config = ROOT / "jarvis.local.toml"
     config = Config.load(args.config or (local_config if local_config.is_file() else ROOT / "jarvis.toml"))
+    if args.mode:
+        config = replace(config, workspace=dict(config.workspace) | {"mode": args.mode})
+    mode = config.workspace.get("mode", "fast")
     backend = args.backend or config.backend
     passed = True
     with Jsonl(args.out) as sink:
         for attempt in range(1, args.repeats + 1):
-            row = measure(config, backend, fixture=not args.live)
-            sink.write({"attempt": attempt, "backend": backend,
+            row = measure(config, backend, fixture=not args.live, preseed=args.preseed)
+            sink.write({"attempt": attempt, "backend": backend, "mode": mode, "preseeded": args.preseed,
                         "observed_on": "resident_local_model" if args.live else "synthetic_http_fixture"} | row)
             print(f"Attempt {attempt}: {row['status']}")
             passed &= row["status"] == "pass"

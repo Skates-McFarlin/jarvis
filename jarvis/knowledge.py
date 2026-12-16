@@ -1228,3 +1228,100 @@ class Knowledge:
 
     def corpus(self, db):
         return [dict(row) for row in db.execute(f"{SECTION} WHERE s.project=? ORDER BY s.id", (self.state.project,))]
+
+
+def _indexed_root_prefix(db, project: str, root: Path) -> str | None:
+    """Return the stored knowledge_files path prefix if *root* is an indexed root (or inside one), else None."""
+    tables = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('knowledge_sources', 'knowledge_roots')"
+        )
+    }
+    if not tables:
+        return None
+    configured = []
+    if "knowledge_roots" in tables:
+        configured = [
+            dict(row)
+            for row in db.execute(
+                "SELECT root, indexed FROM knowledge_roots WHERE project=? ORDER BY rowid",
+                (project,),
+            )
+        ]
+    if not configured and "knowledge_sources" in tables:
+        row = db.execute(
+            "SELECT selected_root, indexed_root FROM knowledge_sources WHERE project=?",
+            (project,),
+        ).fetchone()
+        if row and row["selected_root"]:
+            is_indexed = bool(
+                row["indexed_root"]
+                and normalize_root_key(row["indexed_root"]) == normalize_root_key(row["selected_root"])
+            )
+            configured = [{"root": row["selected_root"], "indexed": 1 if is_indexed else 0}]
+    if not configured:
+        return None
+    root_paths = [absolute_root(r["root"]) for r in configured]
+    prefixes = Knowledge._path_prefixes(root_paths)
+    target_abs = absolute_root(root)
+    target_key = normalize_root_key(target_abs)
+    for item, indexed_abs in zip(configured, root_paths):
+        if item["indexed"] and normalize_root_key(indexed_abs) == target_key:
+            return prefixes.get(target_key, "")
+    for item, indexed_abs in zip(configured, root_paths):
+        if not item["indexed"]:
+            continue
+        try:
+            rel_sub = target_abs.relative_to(indexed_abs)
+        except ValueError:
+            continue
+        base_prefix = prefixes.get(normalize_root_key(indexed_abs), "")
+        sub_prefix = rel_sub.as_posix().strip("/")
+        return f"{base_prefix}{sub_prefix}/" if sub_prefix else base_prefix
+    return None
+
+
+def workspace_candidates(state, root, query: str, *, limit: int = 5) -> list[dict]:
+    """Return compact candidate {path, lines, heading?} hints from the project index for *root*."""
+    if not query or not query.strip() or limit <= 0:
+        return []
+    target_abs = absolute_root(root)
+    if target_abs is None:
+        return []
+    with state.transaction("BEGIN") as db:
+        prefix = _indexed_root_prefix(db, state.project, target_abs)
+    if prefix is None:
+        return []
+    knowledge = Knowledge(state)
+    with state.transaction("BEGIN") as db:
+        if not knowledge.has_documents(db):
+            return []
+        rows = knowledge.search(db, query, limit=max(limit * 3, 15))
+    results, seen, per_file = [], set(), {}
+    for row in rows:
+        stored = str(row["path"])
+        if prefix:
+            if not stored.startswith(prefix):
+                continue
+            rel_path = stored[len(prefix):]
+        else:
+            rel_path = stored
+        if not rel_path:
+            continue
+        first_line, last_line = int(row["first_line"]), int(row["last_line"])
+        key = (rel_path, first_line, last_line)
+        if key in seen or per_file.get(rel_path, 0) >= 2:
+            continue
+        if not (target_abs / rel_path).is_file():
+            continue
+        seen.add(key)
+        per_file[rel_path] = per_file.get(rel_path, 0) + 1
+        entry = {"path": rel_path, "lines": [first_line, last_line]}
+        heading = str(row.get("heading") or "").strip()
+        if heading and heading != rel_path:
+            entry["heading"] = heading[:120]
+        results.append(entry)
+        if len(results) >= limit:
+            break
+    return results

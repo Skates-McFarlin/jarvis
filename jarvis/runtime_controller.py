@@ -43,7 +43,7 @@ from .steering import Steering, with_steering
 from .taint import UNTRUSTED_NOTE, Approval, ConfirmRequest
 from .tool_flow import Receipt
 from .tool_schema import TOOLS, ToolError
-from .workspace import Workspace
+from .workspace import MAX_PLANS, Workspace
 
 
 # Runs that may be using the model server, so a model switch waits for them. The switch runs as a model_switch
@@ -335,7 +335,8 @@ class RuntimeController:
                     parent_turn_id=request["parent"] if "parent" in request else _UNSET, resumed=run)
             if run.kind == "workspace":
                 return self.submit_workspace_flow(config, self._state, runtime, request["root"], request["goal"],
-                                                  max_fix_rounds=request["max_fix_rounds"], resumed=run)
+                                                  max_fix_rounds=request["max_fix_rounds"],
+                                                  max_plans=request.get("max_plans", MAX_PLANS), resumed=run)
             if run.kind == "mail_triage":
                 return self.submit_mail_triage(config, runtime, query=request["query"], limit=request["limit"],
                                                resumed=run)
@@ -761,6 +762,7 @@ class RuntimeController:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         max_fix_rounds: int = 2,
+        max_plans: int = MAX_PLANS,
         resumed: RecoveredRun | None = None,
     ) -> RunHandle:
         """Run Workspace.propose(), gate apply() on PermissionGate, apply() or reject(), and optionally loop on failed checks."""
@@ -770,7 +772,8 @@ class RuntimeController:
             if resumed is None:
                 self._begin(
                     handle.run_id, kind="workspace", turn_id=handle.turn_id, durable=True, resumable=True,
-                    checkpoint={"request": {"root": str(root), "goal": goal, "max_fix_rounds": max_fix_rounds}},
+                    checkpoint={"request": {"root": str(root), "goal": goal, "max_fix_rounds": max_fix_rounds,
+                                            "max_plans": max_plans}},
                 )
 
             def finish_checked(outcome: Any, db: Any = None) -> None:
@@ -786,15 +789,19 @@ class RuntimeController:
                 emitter.phase_changed("Inspecting workspace", tool_call_id=tool_call_id)
                 agent = Workspace(config, state, runtime, root, goal, cancel=handle.cancel,
                                   run=self._steps(handle, emitter, resumed is not None),
-                                  closing=lambda: self.shutting_down)
+                                  closing=lambda: self.shutting_down, max_plans=max_plans)
                 if handle.run_id in self._stored:
                     self.journal.set_task(handle.run_id, agent.task)
                 outcome = agent.recheck() if resumed is not None else None
                 if outcome is not None:
-                    self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
-                    emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
-                                          tool_call_id=tool_call_id)
-                    return
+                    if agent.continuing and agent.part < max_plans:
+                        agent.record_part(state, with_steering(goal, agent.run.steered), outcome)
+                        agent.advance_part()
+                    else:
+                        self._finish(handle.run_id, "completed", checkpoint={"outcome": outcome.status})
+                        emitter.run_completed(status=outcome.status, text=outcome.display(), result=outcome,
+                                              tool_call_id=tool_call_id)
+                        return
                 preview = agent.preview or agent.propose(
                     on_progress=lambda detail: emitter.tool_progress(
                         "workspace_plan", "progress", "running", detail, tool_call_id=tool_call_id
@@ -804,7 +811,9 @@ class RuntimeController:
                 proposals = 0
                 while True:
                     check_turn(handle.cancel)
-                    round_key = idempotency_key or f"workspace:{agent.task}:{agent.attempt}"
+                    round_key = idempotency_key or f"workspace:{agent.task}:part{agent.part}:{agent.attempt}"
+                    if idempotency_key and agent.part > 1:
+                        round_key += f":part{agent.part}"
                     if idempotency_key and agent.fix_round:
                         round_key += f":fix{agent.fix_round}"
                     if idempotency_key and proposals:
@@ -875,6 +884,17 @@ class RuntimeController:
                         except ToolError as fix_exc:
                             if fix_exc.code == "canceled" or handle.cancel.is_set():
                                 raise
+                    if outcome.status == "applied" and preview.continues and agent.part < max_plans:
+                        agent.record_part(state, with_steering(goal, agent.run.steered), outcome)
+                        agent.advance_part()
+                        proposals = 0
+                        emitter.phase_changed(f"Inspecting workspace (part {agent.part})", tool_call_id=tool_call_id)
+                        preview = agent.propose(
+                            on_progress=lambda detail: emitter.tool_progress(
+                                "workspace_plan", "progress", "running", detail, tool_call_id=tool_call_id
+                            )
+                        )
+                        continue
                     # Opening the task later shows what was done, without feeding it to the model. The run ends in the
                     # same transaction, so resuming it cannot add this a second time.
                     with state.writing() as db:

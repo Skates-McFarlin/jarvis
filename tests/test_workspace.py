@@ -16,15 +16,15 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from jarvis.config import Config
+from jarvis.config import Config, JarvisError
 from jarvis.context_budget import estimate_tokens
 from jarvis.errors import RuntimeFailureError
 from jarvis.runtime import Result, make_runtime, merge_consecutive_user
 from jarvis.state import State
 from jarvis import workspace_files
 from jarvis.tool_schema import PLAN_TIERS, ToolError, plan_limits, validate_arguments
-from jarvis.workspace import (CHECK_SUMMARY, CHECK_TAIL, INSPECT_REPLY_TOKENS, NOTES_TOKENS, Preview, Workspace,
-                              _resolve_run_check, check_tail)
+from jarvis.workspace import (CHECK_SUMMARY, CHECK_TAIL, FAILURE_BUDGET, INSPECT_REPLY_TOKENS, NOTES_TOKENS, Preview,
+                              Workspace, _observed_ranges, _resolve_run_check, _trim_diff, check_tail, failure_output)
 from jarvis.workspace_files import Folder, glob_matcher
 from jarvis.workspace_git import GitView
 from jarvis.workspace_process import capture_process, readable_output
@@ -593,6 +593,91 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(second.status, "applied", second.display())
         self.assertEqual((self.project / "panel.py").read_bytes(), EXPECTED["panel.py"].encode())
 
+    def test_fix_round_with_long_pytest_output_keeps_failure_diff_notes_and_reads(self):
+        (self.project / "test_panel.py").write_text(
+            "import panel\n\n"
+            "def test_render_title_uses_configured_label():\n"
+            "    for index in range(120):\n"
+            "        print(f'diagnostic-line-{index:03d}: ' + 'noise ' * 8)\n"
+            "    assert panel.label() == 'Maple', f'got {panel.label()!r}'\n\n"
+            "def test_secondary_check():\n"
+            "    assert panel.label() == 'Maple'\n",
+            encoding="utf-8",
+        )
+        notes = "Plan: rename DEFAULT_LABEL to DISPLAY_LABEL in settings.py and panel.py."
+        broken_settings = 'DEFAULT_LABEL = "Cedar"\n'
+        first_plan = {
+            "action": "workspace_plan",
+            "arguments": {
+                "summary": "Set the label to Cedar first.",
+                "edits": [{"path": "settings.py", "before": BASE["settings.py"], "after": broken_settings}],
+                "python_source_check": False,
+                "run_checks": [["pytest"]],
+                "manual_checks": [],
+            },
+        }
+        fix_plan_without_read = {
+            "action": "workspace_plan",
+            "arguments": {
+                "summary": "Fix settings.py without reading again.",
+                "edits": [{"path": "settings.py", "before": broken_settings, "after": 'DEFAULT_LABEL = "Maple"\n'}],
+                "python_source_check": False,
+                "run_checks": [["pytest"]],
+                "manual_checks": [],
+            },
+        }
+        contexts = []
+        queue = iter([
+            {**ACTIONS[2], "notes": notes},
+            ACTIONS[3],
+            first_plan,
+            # First step of the fix round tries to edit without reading again: must be refused because observed cleared.
+            fix_plan_without_read,
+            {"action": "workspace_read", "arguments": {"path": "settings.py"}},
+            fix_plan_without_read,
+        ])
+
+        def respond(messages):
+            contexts.append(json.loads(messages[-1]["content"]))
+            return json.dumps(next(queue))
+
+        server = self.enterContext(fixture_server(respond))
+        endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = replace(self.config, endpoints=self.config.endpoints | {"llama": endpoint})
+        agent = Workspace(config, self.state, make_runtime(config, "llama"), self.project, GOAL)
+
+        agent.propose()
+        first = agent.apply()
+        self.assertEqual(first.status, "check_failed", first.display())
+        raw_output = first.checks[-1]["output"]
+        self.assertGreater(len(raw_output), 4000)
+
+        fix_preview = agent.propose_fix()
+        self.assertEqual(agent.fix_round, 1)
+        self.assertEqual(agent.history[0]["result"]["error"], "uninspected")
+        self.assertIn("+++ b/settings.py", fix_preview.diff)
+
+        fix_context = contexts[3]
+        self.assertEqual(fix_context["working_notes"]["text"], notes)
+        failure = fix_context["previous_check_failure"]
+        self.assertEqual(failure["previously_read"], {"panel.py": "1-4", "settings.py": "1"})
+        self.assertIn("+++ b/settings.py", failure["applied_diff"])
+        self.assertIn('+DEFAULT_LABEL = "Cedar"', failure["applied_diff"])
+        check_out = failure["failed_checks"][0]["output"]
+        self.assertIn("test_render_title_uses_configured_label", check_out)
+        self.assertIn("AssertionError", check_out)
+        self.assertIn("got 'Cedar'", check_out)
+        self.assertIn("short test summary info", check_out)
+        total_bytes = (
+            len(check_out.encode("utf-8"))
+            + len(failure["applied_diff"].encode("utf-8"))
+            + sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in failure["previously_read"].items())
+        )
+        self.assertLessEqual(total_bytes, FAILURE_BUDGET)
+
+        second = agent.apply()
+        self.assertEqual(second.status, "applied", second.display())
+
     def test_syntax_slips_in_a_proposal_are_repaired_without_another_request(self):
         replies = iter([json.dumps(action) for action in ACTIONS[:3]]
                        + ["```json\n" + json.dumps(ACTIONS[3])[:-1] + ",}\n```", json.dumps(plan()) + "}"])
@@ -644,6 +729,111 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(agents[8192]._budgets(), (15, INSPECT_REPLY_TOKENS, 200))
         self.assertEqual(agents[16384]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
         self.assertEqual(agents[24576]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
+
+    def test_workspace_config_settings_and_validation(self):
+        base = (ROOT / "jarvis.toml").read_text(encoding="utf-8")
+        path = self.folder / "workspace-config.toml"
+        path.write_text(base + '\n[workspace]\nsteps = 25\nseconds = 360\nmode = "thinking"\n', encoding="utf-8")
+        loaded = Config.load(path)
+        self.assertEqual(loaded.workspace, {"steps": 25, "seconds": 360, "mode": "thinking"})
+        for bad in (
+            "[workspace]\nsteps = 0\n",
+            "[workspace]\nsteps = true\n",
+            "[workspace]\nseconds = -5\n",
+            "[workspace]\nseconds = false\n",
+            '[workspace]\nmode = "deep"\n',
+            "[workspace]\nunknown = 1\n",
+        ):
+            with self.subTest(bad=bad.strip()):
+                path.write_text(base + "\n" + bad, encoding="utf-8")
+                with self.assertRaises(JarvisError):
+                    Config.load(path)
+
+    def test_workspace_settings_override_budgets_and_step_limit(self):
+        cfg = replace(self.config, context=8192, workspace={"steps": 3, "seconds": 45})
+        agent = Workspace(cfg, self.state, None, self.project, GOAL)
+        self.assertEqual(agent._budgets(), (3, INSPECT_REPLY_TOKENS, 45))
+
+        class LoopRuntime:
+            context = 8192
+
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, messages, mode_name, mode, **kwargs):
+                self.calls += 1
+                return Result(text=json.dumps({"action": "workspace_list", "arguments": {}}),
+                              finish_reason="stop", usage={"prompt_tokens": 100})
+
+        runtime = LoopRuntime()
+        agent = Workspace(cfg, self.state, runtime, self.project, GOAL)
+        with self.assertRaises(ToolError) as caught:
+            agent.propose()
+        self.assertEqual(caught.exception.code, "no_plan")
+        self.assertEqual(runtime.calls, 3)
+        self.assertIn("3 inspection steps", str(caught.exception))
+
+    def test_thinking_mode_counts_against_reply_budget_and_omits_thinking_from_history(self):
+        secret_thought = "PRIVATE_CHAIN_OF_THOUGHT_DO_NOT_SAVE"
+
+        class ThinkingRuntime:
+            context = 4096
+
+            def __init__(self):
+                self.calls = []
+                self.replies = [*ACTIONS, plan()]
+
+            def generate(self, messages, mode_name, mode, **kwargs):
+                self.calls.append({"messages": messages, "mode_name": mode_name, "mode": mode,
+                                   "envelope": kwargs.get("envelope")})
+                reply = self.replies[len(self.calls) - 1]
+                return Result(
+                    text=json.dumps(reply),
+                    reasoning_text=secret_thought,
+                    reasoning_chunks=1,
+                    finish_reason="stop",
+                    usage={"prompt_tokens": 300, "completion_tokens": 250},
+                )
+
+        # At 4096 context, room is smaller than modes["thinking"].max_tokens (4096), so max_tokens is capped at room.
+        cfg = replace(self.config, context=4096, workspace={"mode": "thinking"})
+        runtime = ThinkingRuntime()
+        agent = Workspace(cfg, self.state, runtime, self.project, GOAL)
+        _, inspect_tokens, _ = agent._budgets()
+        self.assertEqual(inspect_tokens, cfg.modes["thinking"].max_tokens)
+        preview = agent.propose()
+        self.assertIsInstance(preview, Preview)
+        self.assertEqual(len(runtime.calls), 5)
+        for call in runtime.calls:
+            self.assertEqual(call["mode_name"], "thinking")
+            self.assertEqual(call["mode"].temperature, cfg.modes["thinking"].temperature)
+            self.assertLess(call["mode"].max_tokens, cfg.modes["thinking"].max_tokens)
+            self.assertLessEqual(call["mode"].max_tokens, 4096)
+            self.assertNotIn(secret_thought, json.dumps(call["messages"]))
+        # Thinking text must not appear in history or saved run state.
+        self.assertNotIn(secret_thought, json.dumps(agent.history))
+        self.assertNotIn(secret_thought, json.dumps(agent.run.get("workspace")))
+
+        # Verify Llama._generate_once does not inflate envelope max_tokens past the workspace reply budget.
+        from types import SimpleNamespace
+        llama = make_runtime(cfg, "llama")
+        llama.active_model_profile = SimpleNamespace(
+            capabilities=SimpleNamespace(thinking_mode=True),
+            sampling=SimpleNamespace(thinking_max_tokens=8192, enable_thinking_kwarg="enable_thinking",
+                                     reasoning_format="deepseek"),
+        )
+        captured = {}
+
+        def fake_exchange(path, body, *args):
+            captured["body"] = body
+            return Result(text="{}", finish_reason="stop")
+
+        with patch.object(llama, "_exchange", side_effect=fake_exchange):
+            llama._generate_once([{"role": "user", "content": "hi"}], "thinking",
+                                 replace(cfg.modes["thinking"], max_tokens=1500),
+                                 envelope={"type": "object"})
+        self.assertEqual(captured["body"]["max_tokens"], 1500)
+        self.assertEqual(captured["body"]["chat_template_kwargs"], {"enable_thinking": True})
 
     def test_maximum_plan_fits_the_reply_limit_after_the_largest_prompt(self):
         take = source_text()
@@ -810,6 +1000,66 @@ class CheckTailTests(unittest.TestCase):
         self.assertIn("earlier summary lines left out]", kept)
         self.assertTrue(kept.endswith(lines[-1] + "=== 400 failed ===\n"))
 
+    def test_failure_output_keeps_first_traceback_and_short_summary_within_budget(self):
+        long_pytest = (
+            "============================= test session starts =============================\n"
+            "================================== FAILURES ===================================\n"
+            "____________________________ test_first_broken ________________________________\n\n"
+            "    def test_first_broken():\n"
+            + "".join(f"        step_{n} = {n}\n" for n in range(60))
+            + ">       assert compute(1) == 42\n"
+            "E       AssertionError: assert 41 == 42\n\n"
+            "tests/test_alpha.py:65: AssertionError\n"
+            "---------------------------- Captured stdout call -----------------------------\n"
+            + "noisy log line\n" * 300
+            + "____________________________ test_second_broken _______________________________\n"
+            "    def test_second_broken():\n"
+            ">       assert False\n"
+            "E       assert False\n"
+            "tests/test_alpha.py:80: AssertionError\n"
+            "=========================== short test summary info ===========================\n"
+            + "".join(f"FAILED tests/test_alpha.py::test_case_{n} - AssertionError\n" for n in range(50))
+            + "50 failed, 10 passed in 1.20s\n"
+        )
+        kept = failure_output(long_pytest, 1000)
+        self.assertLessEqual(len(kept.encode("utf-8")), 1000)
+        self.assertIn("test_first_broken", kept)
+        self.assertIn("assert compute(1) == 42", kept)
+        self.assertIn("AssertionError: assert 41 == 42", kept)
+        self.assertIn("short test summary info", kept)
+        self.assertIn("50 failed, 10 passed in 1.20s", kept)
+        self.assertNotIn("noisy log line", kept)
+
+    def test_failure_output_handles_huge_assertion_diff_and_plain_output(self):
+        huge_diff_tb = (
+            "================================== FAILURES ===================================\n"
+            "_____________________________ test_big_dict ___________________________________\n"
+            ">       assert actual == expected\n"
+            "E       AssertionError: assert {'a': 1} == {'a': 2}\n"
+            + "".join(f"E         extra diff line {n} " + "x" * 60 + "\n" for n in range(40))
+            + "tests/test_big.py:12: AssertionError\n"
+        )
+        kept = failure_output(huge_diff_tb, 400)
+        self.assertLessEqual(len(kept.encode("utf-8")), 400)
+        self.assertIn("test_big_dict", kept)
+        self.assertIn("assert actual == expected", kept)
+        self.assertIn("AssertionError", kept)
+        self.assertIn("tests/test_big.py:12: AssertionError", kept)
+        plain = "line\n" * 500 + "FINAL ERROR\n"
+        plain_kept = failure_output(plain, 200)
+        self.assertLessEqual(len(plain_kept.encode("utf-8")), 200)
+        self.assertTrue(plain_kept.endswith("FINAL ERROR\n"))
+
+    def test_trim_diff_and_observed_ranges(self):
+        big_diff = "--- a/app.py\n+++ b/app.py\n" + "".join(f"+line {n}\n" for n in range(200))
+        trimmed = _trim_diff(big_diff, 250)
+        self.assertLessEqual(len(trimmed.encode("utf-8")), 250)
+        self.assertTrue(trimmed.startswith("--- a/app.py\n+++ b/app.py\n"))
+        self.assertTrue(trimmed.endswith("[diff truncated]"))
+        observed = {"mymodule.py": ("d1", {1, 2, 3, 7, 10, 11, 12}), "other.py": ("d2", {5})}
+        history = [{"action": "workspace_read", "result": {"path": "MyModule.py"}}]
+        self.assertEqual(_observed_ranges(observed, history), {"MyModule.py": "1-3, 7, 10-12", "other.py": "5"})
+
 
 class WorkspaceSearchTests(unittest.TestCase):
     def setUp(self):
@@ -953,3 +1203,57 @@ class RepositorySearchTests(unittest.TestCase):
             self.assertFalse(result["truncated"])
         found = folder.find("**/test_workspace*.py", ".", cancel)["files"]
         self.assertIn("tests/test_workspace.py", found)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
+class WorkspacePreseedTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(self.temp)
+        self.project = self.root / "project"
+        make_project(self.project)
+        self.config = replace(Config.load(ROOT / "jarvis.toml"), state_dir=self.root / "state")
+        self.state = State(self.config.state_dir / "jarvis.sqlite3", self.config.project)
+
+    def test_unindexed_workspace_omits_candidate_locations(self):
+        agent = Workspace(self.config, self.state, None, self.project, GOAL)
+        payload = json.loads(agent.context([]))
+        self.assertNotIn("candidate_locations", payload)
+
+    def test_indexed_workspace_preseeds_early_steps_and_drops_after_two_results(self):
+        from jarvis.knowledge import Knowledge
+
+        Knowledge(self.state, enable_vectors=False).sync(self.project)
+        agent = Workspace(self.config, self.state, None, self.project, GOAL)
+        step1 = json.loads(agent.context([]))
+        candidates = step1.get("candidate_locations", [])
+        self.assertTrue(candidates)
+        paths = [item["path"] for item in candidates]
+        self.assertIn("settings.py", paths)
+        for item in candidates:
+            self.assertIsInstance(item["lines"], list)
+            self.assertEqual(len(item["lines"]), 2)
+            self.assertNotIn("text", item)
+        # Still present after 1 tool result, dropped at 2 results or during failure_context.
+        one = [{"action": "workspace_read", "arguments": {"path": "settings.py"}, "result": {"lines": [[1, "x"]]}}]
+        self.assertIn("candidate_locations", json.loads(agent.context(one)))
+        self.assertNotIn("candidate_locations", json.loads(agent.context(one * 2)))
+        self.assertNotIn("candidate_locations", json.loads(agent.context([], failure_context={"error": "failed"})))
+
+    def test_multi_root_preseed_strips_prefix_filters_other_roots_and_skips_deleted(self):
+        from jarvis.knowledge import Knowledge
+
+        other = self.root / "other_repo"
+        other.mkdir()
+        (other / "settings.py").write_text('DEFAULT_LABEL = "draft"\n', encoding="utf-8")
+        knowledge = Knowledge(self.state, enable_vectors=False)
+        knowledge.sync(self.project)
+        knowledge.sync(other, add=True)
+        # Delete panel.py on disk after indexing so stale entries are filtered out.
+        (self.project / "panel.py").unlink()
+        agent = Workspace(self.config, self.state, None, self.project, GOAL)
+        candidates = json.loads(agent.context([])).get("candidate_locations", [])
+        paths = [item["path"] for item in candidates]
+        self.assertIn("settings.py", paths)
+        self.assertNotIn("panel.py", paths)
+        self.assertTrue(all(not p.startswith("project/") and not p.startswith("other_repo/") for p in paths))

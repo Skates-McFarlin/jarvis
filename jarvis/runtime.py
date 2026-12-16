@@ -421,7 +421,7 @@ class Runtime:
                        *, tools=None, envelope=None, cancel=None, private_image=False):
         merged = merge_consecutive_user(messages)
         path, body = self.request(merged, mode_name, mode)
-        output_limit = self.output_limit(merged, mode_name, mode, tools)
+        output_limit = mode.max_tokens if envelope is not None else self.output_limit(merged, mode_name, mode, tools)
         if output_limit != mode.max_tokens:
             if path == "/v1/chat/completions":
                 body["max_tokens"] = output_limit

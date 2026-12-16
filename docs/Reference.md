@@ -67,7 +67,18 @@ While it investigates, the planner can also run one check at a time with `worksp
 
 The workspace tools read UTF-8 source inside the selected local folder. The planner lists a folder (up to 150 entries, with a count of any left out), finds files by a glob such as `**/test_*.py`, searches text and reads short line ranges. A search ignores case and takes a literal string or, with `regex`, a Python regular expression matched line by line, stopped after one second on any one file. An optional glob limits which files are searched, and it returns 9 matches unless asked for up to 30. Searches walk the folder level by level in name order and cover up to 6,000 files or 64 MiB, enough for a project of a few thousand source files. A search that stops early names the folders it did not reach. Hidden, dependency and credential paths, such as `.venv`, `node_modules` and `.env` files, and linked files and folders stay out of reach. Git inspection supports a standalone checkout selected at its root. Approvals apply to existing files and exact replacements. A proposal is sized so that it fits in what the model context leaves after the prompt. At 16,384 and 24,576 tokens it holds up to 6 replacements of 500 characters before and after and 1 new file of 1,500 characters. Smaller contexts allow less. 32,768 tokens allow 6 replacements of 1,000 characters and 2 new files of 3,000 characters, and 49,152 tokens or more allow 8 replacements of 1,800 characters and 4 new files of 6,000 characters. A larger change is proposed in parts. Each step's prompt keeps as many recent tool results as the context holds after room for the largest proposal. Jarvis counts the prompt as the model server counted the previous one, so a 24,576-token context keeps about 45 KB of results. Results that do not fit are named in a short notice, with their paths and line ranges, so the planner can read them again. The planner may also keep working notes of up to 600 characters with each step. Jarvis sends the latest notes with every later step, including after new directions from you, and treats them as data, not instructions. Jarvis compares the current file bytes with the inspected version before editing. Close an editor's exclusive lock and inspect again if an approved file is busy. The built-in Python source check validates syntax and named imports from local modules using a bounded source snapshot. Project-specific commands such as `pytest` are shown for manual execution when Jarvis cannot enforce their scope.
 
-The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured Qwen server is running to measure real inference.
+Optional `[workspace]` settings in `jarvis.toml` override the planner's investigation limits and mode:
+
+```toml
+[workspace]
+steps = 18       # default: 10 (<8,192 ctx), 15 (8,192+), or 18 (16,384+)
+seconds = 240    # default: 150 (<8,192 ctx), 200 (8,192+), or 240 (16,384+)
+mode = "fast"    # "fast" (default, temperature 0) or "thinking"
+```
+
+When `mode = "thinking"`, the planner uses the `[modes.thinking]` sampling settings, counts thinking tokens against the step's reply budget (at most the room the prompt leaves in context), and keeps thinking text out of the saved workspace history.
+
+The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured local model server is running to measure real inference, and `--mode fast` or `--mode thinking` to override `[workspace] mode` for a run.
 
 ```powershell
 py -3.11 -X utf8 -m tests.workflow_regression --out .jarvis/release.json

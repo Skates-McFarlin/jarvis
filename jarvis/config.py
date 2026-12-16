@@ -1,3 +1,4 @@
+import math
 import sys
 import tomllib
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,7 @@ class Config:
     hooks: dict = field(default_factory=dict)
     skills: dict = field(default_factory=dict)
     max_prefill_tokens: int | None = None
+    workspace: dict = field(default_factory=dict)
 
     @property
     def effective_max_prefill_tokens(self) -> int | None:
@@ -121,6 +123,7 @@ class Config:
             local.get("hooks", {}),
             local.get("skills", {}),
             scope.get("max_prefill_tokens"),
+            local.get("workspace", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
@@ -142,6 +145,24 @@ class Config:
             raise JarvisError('Set [overlay] hotkey to a key combination such as "Ctrl+Alt+J", or "off", in TOML.')
         if not isinstance(config.skills.get("root", ""), str):
             raise JarvisError("Set [skills] root to a folder in TOML.")
+        if not isinstance(config.workspace, dict):
+            raise JarvisError("Set [workspace] to a TOML table.")
+        unknown_workspace = set(config.workspace) - {"steps", "seconds", "mode"}
+        if unknown_workspace:
+            raise JarvisError("Use only steps, seconds and mode under [workspace] in TOML.")
+        if "steps" in config.workspace and (
+            type(config.workspace["steps"]) is not int or config.workspace["steps"] <= 0
+        ):
+            raise JarvisError("Set [workspace] steps to a positive integer in TOML.")
+        if "seconds" in config.workspace and (
+            isinstance(config.workspace["seconds"], bool)
+            or not isinstance(config.workspace["seconds"], (int, float))
+            or not math.isfinite(config.workspace["seconds"])
+            or config.workspace["seconds"] <= 0
+        ):
+            raise JarvisError("Set [workspace] seconds to a positive number in TOML.")
+        if "mode" in config.workspace and config.workspace["mode"] not in {"fast", "thinking"}:
+            raise JarvisError('Set [workspace] mode to "fast" or "thinking" in TOML.')
         validate_config(config.hooks)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")

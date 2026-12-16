@@ -186,6 +186,7 @@ class PlanLimits:
             "python_source_check": False,
             "run_checks": [list(command) for _ in range(self.checks)],
             "manual_checks": [list(command) for _ in range(self.checks)],
+            "continues": False,
         }
 
     @property
@@ -256,6 +257,7 @@ def _plan_schema(limits):
         python_source_check: bool = False
         run_checks: list[command] = Field(default_factory=list, max_length=limits.checks)
         manual_checks: list[command] = Field(default_factory=list, max_length=limits.checks)
+        continues: bool = False
 
     _PLAN_SCHEMAS[limits] = WorkspacePlan
     return WorkspacePlan
