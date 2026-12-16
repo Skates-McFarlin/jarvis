@@ -1,11 +1,13 @@
 """Project-isolated full-text indexes and local source reconciliation."""
 
+import atexit
 import hashlib
 import math
 import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -133,6 +135,35 @@ CREATE TEMP TABLE passages(path TEXT, heading TEXT, first_line INTEGER, last_lin
                            part INTEGER, body TEXT, location TEXT);
 CREATE INDEX temp.passages_path ON passages(path);
 """
+
+_QUERY_EMBED_LOCK = threading.Lock()
+_QUERY_EMBED_EXECUTOR: ThreadPoolExecutor | None = None
+_QUERY_EMBED_ATEXIT_REGISTERED = False
+
+
+def _get_query_embed_executor() -> ThreadPoolExecutor:
+    """Lazily initialize the shared single-worker executor for CPU query embeddings."""
+    global _QUERY_EMBED_EXECUTOR, _QUERY_EMBED_ATEXIT_REGISTERED
+    with _QUERY_EMBED_LOCK:
+        if _QUERY_EMBED_EXECUTOR is None:
+            _QUERY_EMBED_EXECUTOR = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="jarvis-query-embed",
+            )
+            if not _QUERY_EMBED_ATEXIT_REGISTERED:
+                atexit.register(close_query_embed_executor)
+                _QUERY_EMBED_ATEXIT_REGISTERED = True
+        return _QUERY_EMBED_EXECUTOR
+
+
+def close_query_embed_executor(*, wait: bool = True) -> None:
+    """Shut down the shared query-embedding executor cleanly."""
+    global _QUERY_EMBED_EXECUTOR
+    with _QUERY_EMBED_LOCK:
+        executor = _QUERY_EMBED_EXECUTOR
+        _QUERY_EMBED_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=wait)
 
 
 class SyncStopped(Exception):
@@ -1118,12 +1149,16 @@ class Knowledge:
         use_vectors = bool(query and query.strip() and self._vec_enabled and embedder_ok and self._has_vectors(db))
         candidates = max(DEFAULT_HYBRID_CANDIDATES, int(limit))
         if use_vectors:
-            # Run CPU query embedding concurrently with the text searches.
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                vec_future = pool.submit(self._embedder.embed_query, query)
+            # Run CPU query embedding concurrently with the text searches on the shared worker.
+            pool = _get_query_embed_executor()
+            vec_future = pool.submit(self._embedder.embed_query, query)
+            try:
                 fts_rows = self._fts_search(db, query, candidates)
                 code_rows = self._code_search(db, query, candidates)
-                query_vec = vec_future.result()
+            except BaseException:
+                vec_future.cancel()
+                raise
+            query_vec = vec_future.result()
             vec_rows = self._vec_search(db, query_vec, candidates) if query_vec else []
         else:
             code_rows = self._code_search(db, query, candidates)

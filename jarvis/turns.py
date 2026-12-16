@@ -348,17 +348,20 @@ class Turns:
             return resolved_mode, self.config.modes[resolved_mode]
         return "fast", self.config.modes["fast"]
 
-    def _knowledge_state(self, text):
+    def _knowledge_state(self, text, *, limit=3):
         if self.state is None:
-            return False, False
+            return False, (), None
         try:
             knowledge = Knowledge(self.state)
             with self.state.transaction("BEGIN") as db:
                 has_docs = knowledge.has_documents(db)
-                has_match = bool(knowledge.search(db, text, limit=1)) if has_docs and text.strip() else False
-            return has_docs, has_match
+                if not has_docs or not text.strip():
+                    return has_docs, (), None
+                hits = tuple(knowledge.search(db, text, limit=limit))
+                roots = knowledge.evidence_roots(db) if hits else None
+            return has_docs, hits, roots
         except Exception:
-            return False, False
+            return False, (), None
 
     def ask(self, task_id, text, mode="fast", on_text=None, *, tool_mode=None, evidence_query=None,
             online=None, public_queries=(), local_input=False, cancel=None, on_speech=None, on_route=None,
@@ -452,9 +455,15 @@ class Turns:
             if reply is not None:
                 return reply
 
-        knowledge_available, knowledge_matches = (
-            (True, True) if evidence_query is not None else self._knowledge_state(text)
-        )
+        prefetched_roots = None
+
+        def probe_knowledge():
+            nonlocal prefetched_roots
+            has_docs, hits, roots = self._knowledge_state(text, limit=3)
+            prefetched_roots = roots
+            return has_docs, hits
+
+        skip_knowledge_probe = bool(screenshot or attachments or evidence_query is not None)
         parallel = _runtime_parallel(self.config, self.runtime)
         routing_decisions = None if parallel == 1 else Decisions.of(self.config, "routing", self.runtime, cancel=cancel)
         decision = classify_request(
@@ -464,7 +473,7 @@ class Turns:
             has_screenshot=bool(screenshot),
             attachments=attachments,
             evidence_query=evidence_query,
-            knowledge_available=knowledge_available,
+            knowledge_available=evidence_query is not None,
             online=online,
             public_queries=public_queries,
             local_input=local_input,
@@ -472,7 +481,8 @@ class Turns:
             tool_mode=tool_mode,
             workspace_active=workspace_active,
             privacy=privacy_check(self.config),
-            knowledge_matches=knowledge_matches,
+            knowledge_matches=True if evidence_query is not None else None,
+            knowledge_probe=None if skip_knowledge_probe else probe_knowledge,
             decisions=routing_decisions,
             parallel=parallel,
         )
@@ -522,8 +532,12 @@ class Turns:
             on_text(OFFLINE_NOTICE)
 
         effective_evidence_query = evidence_query
-        if effective_evidence_query is None and decision.use_knowledge and knowledge_matches and not attachments:
+        evidence_hits = None
+        evidence_roots = None
+        if effective_evidence_query is None and decision.use_knowledge and decision.knowledge_hits and not attachments:
             effective_evidence_query = text
+            evidence_hits = decision.knowledge_hits
+            evidence_roots = prefetched_roots
 
         reply = None
         if tool_mode != "off" and effective_evidence_query is None:
@@ -561,6 +575,8 @@ class Turns:
                     attachments=attachments,
                     on_budget=record_budget,
                     on_event=on_event,
+                    evidence_hits=evidence_hits,
+                    evidence_roots=evidence_roots,
                 )
             finally:
                 if self.config is config:  # Otherwise the model switcher reloaded the model and set it.

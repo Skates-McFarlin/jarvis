@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Collection, Literal, Sequence
+from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from .decisions import DEEP, DOCUMENTS, Decisions
 from .tool_schema import TOOLS
@@ -481,6 +481,8 @@ class RoutingDecision:
     use_workspace: bool = False
     confidence: float = 1.0
     main_model_used: bool = False
+    knowledge_hits: tuple[dict[str, Any], ...] = ()
+    knowledge_top_score: float | None = None
 
     @property
     def category_label(self) -> str:
@@ -624,6 +626,9 @@ def classify_request(
     workspace_active: bool = False,
     privacy: Any | None = None,
     knowledge_matches: bool | None = None,
+    knowledge_hits: Sequence[Mapping[str, Any]] | None = None,
+    knowledge_top_score: float | None = None,
+    knowledge_probe: Callable[[], tuple[bool, Sequence[Mapping[str, Any]]]] | None = None,
     decisions: Decisions | None = None,
     parallel: int | None = None,
 ) -> RoutingDecision:
@@ -636,6 +641,37 @@ def classify_request(
     first_line = request.partition("\n")[0]
     allowed = set(allowed_tools) if allowed_tools is not None else set(TOOLS)
     complex_cue = _is_complex_prompt(request)
+
+    probed = False
+    resolved_available = knowledge_available
+    resolved_hits: tuple[dict[str, Any], ...] | None = (
+        tuple(dict(hit) for hit in knowledge_hits) if knowledge_hits is not None else None
+    )
+    resolved_matches = (
+        bool(resolved_hits) if knowledge_matches is None and resolved_hits is not None else knowledge_matches
+    )
+    resolved_top_score = knowledge_top_score
+    if resolved_top_score is None and resolved_hits:
+        top = resolved_hits[0].get("rrf_score")
+        resolved_top_score = float(top) if isinstance(top, (int, float)) else None
+
+    def _resolve_knowledge() -> tuple[bool, bool | None, tuple[dict[str, Any], ...], float | None]:
+        nonlocal probed, resolved_available, resolved_hits, resolved_matches, resolved_top_score
+        if not probed and knowledge_probe is not None:
+            probed = True
+            has_docs, hits = knowledge_probe()
+            resolved_available = bool(has_docs)
+            resolved_hits = tuple(dict(hit) for hit in hits)
+            resolved_matches = bool(resolved_hits)
+            if resolved_hits and resolved_top_score is None:
+                top = resolved_hits[0].get("rrf_score")
+                resolved_top_score = float(top) if isinstance(top, (int, float)) else None
+        return (
+            resolved_available,
+            resolved_matches,
+            resolved_hits or (),
+            resolved_top_score,
+        )
 
     # 1. Screenshot / document analysis
     screenshot_cmd = bool(SCREENSHOT_INTENT.match(text)) if not local_input else False
@@ -732,7 +768,7 @@ def classify_request(
     # 3. Knowledge-grounded Q&A
     explicit_knowledge = evidence_query is not None
     lexical_knowledge = bool(KNOWLEDGE_QA.search(first_line))
-    if explicit_knowledge or (lexical_knowledge and (knowledge_available or not MENTION_ONLY.search(first_line))):
+    if explicit_knowledge:
         default_runtime = "thinking" if complex_cue else "fast"
         resolved = forced_runtime or default_runtime
         return RoutingDecision(
@@ -740,11 +776,30 @@ def classify_request(
             interaction_mode=norm_mode,
             resolved_mode=resolved,
             override_applied=is_override,
-            reason="explicit_evidence_query" if explicit_knowledge else "knowledge_cue",
+            reason="explicit_evidence_query",
             budget_profile="knowledge",
             web_route=web_route,
             use_knowledge=True,
+            knowledge_hits=resolved_hits or (),
+            knowledge_top_score=resolved_top_score,
         )
+    if lexical_knowledge:
+        has_docs, _, hits, top_score = _resolve_knowledge()
+        if has_docs or not MENTION_ONLY.search(first_line):
+            default_runtime = "thinking" if complex_cue else "fast"
+            resolved = forced_runtime or default_runtime
+            return RoutingDecision(
+                category="knowledge_grounded_qa",
+                interaction_mode=norm_mode,
+                resolved_mode=resolved,
+                override_applied=is_override,
+                reason="knowledge_cue",
+                budget_profile="knowledge",
+                web_route=web_route,
+                use_knowledge=True,
+                knowledge_hits=hits,
+                knowledge_top_score=top_score,
+            )
 
     # 4. Workspace engineering
     if workspace_active or WORKSPACE_INTENT.search(first_line):
@@ -803,7 +858,17 @@ def classify_request(
     # High confidence for short/simple conversational turns; lower confidence for longer
     # borderline turns, which the main model may settle.
     words = request.split()
-    borderline = (len(words) >= 12) or (knowledge_available and len(words) >= 6 and "?" in request)
+    may_need_knowledge = (len(words) >= 12) or (len(words) >= 6 and "?" in request)
+    if may_need_knowledge:
+        has_docs, matches, hits, top_score = _resolve_knowledge()
+    else:
+        has_docs, matches, hits, top_score = (
+            resolved_available,
+            resolved_matches,
+            resolved_hits or (),
+            resolved_top_score,
+        )
+    borderline = (len(words) >= 12) or (has_docs and len(words) >= 6 and "?" in request)
     default_conf = 0.65 if borderline else 0.92
     decision = RoutingDecision(
         category="quick_conversational",
@@ -817,11 +882,11 @@ def classify_request(
         confidence=default_conf,
     )
     effective_knowledge_matches = (
-        bool(knowledge_matches)
+        bool(matches)
         if parallel == 1
-        else (knowledge_available if knowledge_matches is None else knowledge_matches)
+        else (has_docs if matches is None else matches)
     )
-    return _apply_decisions(
+    settled = _apply_decisions(
         decision,
         request,
         forced_runtime=forced_runtime,
@@ -829,3 +894,6 @@ def classify_request(
         decisions=None if parallel == 1 else decisions,
         parallel=parallel,
     )
+    if settled.use_knowledge and hits:
+        return replace(settled, knowledge_hits=hits, knowledge_top_score=top_score)
+    return settled
