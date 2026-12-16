@@ -126,6 +126,10 @@ def run(folder, server):
     history = data("memory", "list", "--history")
     assert history["product.name"]["status"] == "conflict"
     assert {r["value"] for r in history["product.name"]["history"]} == {"Oldbrand", "Otherbrand"}
+    why = data("memory", "why", "product.name")
+    assert why["status"] == "conflict" and {item["kind"] for item in why["sources"]} == {"edit"}, why
+    assert len({item["task_id"] for item in why["sources"]}) == 2 and {item["check"] for item in why["sources"]} == {
+        "unchanged"}, why
 
     ledger = data("outreach", "import", FIXTURES / "ledger-revision.json")
     assert ledger["contacts"] == {"inserted": 0, "duplicates": 1} and ledger["events"]["inserted"] == 1, ledger
@@ -133,6 +137,9 @@ def run(folder, server):
     assert "product.name" in run_failure(config, "outreach", "draft", str(draft_task), EMAIL)
     data("memory", "set", "product.name", "Examplia", "--source", "synthetic founder correction / brand decision")
     data("memory", "set", "outreach.constraints", CONSTRAINT, "--source", "synthetic founder correction / reply brief")
+    why = data("memory", "why", "product.name")["sources"]
+    assert [(item["kind"], item["note"]) for item in why] == [
+        ("edit", "synthetic founder correction / brand decision")], why
     product.write_text(revised_product, encoding="utf-8")
     (source / "retired.txt").unlink()
     delta = data("knowledge", "sync")

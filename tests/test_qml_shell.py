@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication
 
 from jarvis.app_context import ShellContext
 from jarvis.config import Config
+from jarvis.memory import capture_edit
 from jarvis.qml_app import QML_DIR, create_qml_shell
 from jarvis.qml_bridge.app_state import format_relative_time
 from jarvis.qml_bridge.chat_vm import parse_structured_blocks
@@ -158,8 +159,8 @@ def test_delete_conversation_is_refused_when_unsafe(qml_session, monkeypatch) ->
     assert chat.deleteConversation(task_id) is False
     run.kind = "knowledge_sync"
     with state.transaction("BEGIN IMMEDIATE") as db:
-        db.execute("INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source) "
-                   "VALUES (?,'a.b','v','objective',?,1,'s')", (state.project, task_id))
+        db.execute("INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,episode_id) "
+                   "VALUES (?,'a.b','v','objective',?,1,?)", (state.project, task_id, capture_edit(db, "s", "a.b", "v")))
     assert chat.deleteConversation(task_id) is False
     assert [row["id"] for row in state.list_tasks()] == [task_id]
 

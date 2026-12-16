@@ -104,15 +104,16 @@ def test_a_backdated_fact_takes_its_place_in_the_timeline(setup):
     assert july["user.city"]["sources"][0]["value"] == "York"
 
 
-def test_dates_in_the_future_or_unreadable_are_refused_and_entity_id_is_kept(setup):
+def test_dates_in_the_future_or_unreadable_are_refused_and_the_named_entity_is_kept(setup):
     state, memory = setup
     with pytest.raises(JarvisError, match="future"):
         memory.edit("user.city", "Leeds", "user edit", valid_from="2999-01-01")
     with pytest.raises(JarvisError, match="YYYY-MM-DD"):
         memory.edit("user.city", "Leeds", "user edit", valid_from="last March")
-    saved = memory.edit("partner.city", "Hull", "user edit", entity_id="person:sam")
-    assert saved["entity_id"] == "person:sam"
-    assert resolve(state, memory)["partner.city"]["sources"][0]["entity_id"] == "person:sam"
+    saved = memory.edit("partner.city", "Hull", "user edit", entity="Sam")
+    assert saved["entity"] == "Sam" and isinstance(saved["entity_id"], int)
+    source = resolve(state, memory)["partner.city"]["sources"][0]
+    assert (source["entity_id"], source["entity"]) == (saved["entity_id"], "Sam")
     assert rows(state)[0]["key"] == "partner.city"
 
 
@@ -150,5 +151,5 @@ def test_an_older_database_gets_the_columns_dated_from_when_each_fact_was_saved(
                     ("Examplia", "explicit", None, "2025-02-01 09:00:00")])
     ensure_assertion_columns(db)
     ensure_assertion_columns(db)  # Running it again on every start changes nothing.
-    assert db.execute("SELECT valid_from,entity_id FROM memory_assertions ORDER BY id").fetchall() == [
-        ("2025-01-01 10:00:01", None), ("2025-01-01 10:00:01", None), ("2025-02-01 09:00:00", None)]
+    assert db.execute("SELECT valid_from FROM memory_assertions ORDER BY id").fetchall() == [
+        ("2025-01-01 10:00:01",), ("2025-01-01 10:00:01",), ("2025-02-01 09:00:00",)]

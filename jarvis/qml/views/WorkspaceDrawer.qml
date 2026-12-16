@@ -949,6 +949,94 @@ Rectangle {
                 }
             }
 
+            // A new name that may be someone or something Jarvis already knows. Nothing merges until you choose.
+            Text {
+                textFormat: Text.PlainText
+                visible: WorkspaceVM.entityMergeCount > 0
+                text: "Same as? (" + WorkspaceVM.entityMergeCount + ") · nothing is merged until you choose"
+                color: Theme.textMuted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+
+            ListView {
+                id: mergeList
+                visible: WorkspaceVM.entityMergeCount > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, 240)
+                clip: true
+                spacing: 6
+                model: WorkspaceVM.entityMerges
+
+                delegate: Rectangle {
+                    width: ListView.view.width
+                    height: mergeCol.implicitHeight + 16
+                    radius: Theme.radiusSm
+                    color: Theme.bgElevated
+                    border.width: 1
+                    border.color: Qt.alpha(Theme.accent, 0.5)
+
+                    ColumnLayout {
+                        id: mergeCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 4
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: modelData.entityName + " (" + modelData.entityKind + ") → "
+                                  + modelData.intoName + " (" + modelData.intoKind + ")"
+                            color: Theme.textPrimary
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeSm
+                            font.weight: Font.DemiBold
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: modelData.reason
+                            color: Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        RowLayout {
+                            spacing: 6
+                            Button {
+                                text: "Merge"
+                                onClicked: WorkspaceVM.acceptEntityMerge(modelData.mergeId)
+                                background: Rectangle { radius: Theme.radiusSm; color: Theme.accent }
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text; color: Theme.textOnAccent
+                                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.weight: Font.DemiBold
+                                    leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
+                                }
+                            }
+                            Button {
+                                text: "Keep apart"
+                                onClicked: WorkspaceVM.dismissEntityMerge(modelData.mergeId)
+                                background: Rectangle { radius: Theme.radiusSm; color: "transparent"; border.width: 1; border.color: Theme.borderSubtle }
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text; color: Theme.textPrimary
+                                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs
+                                    leftPadding: 10; rightPadding: 10; topPadding: 4; bottomPadding: 4
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             ListView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -957,10 +1045,13 @@ Rectangle {
                 model: WorkspaceVM.memoryModel
 
                 delegate: Rectangle {
+                    id: memRow
                     width: ListView.view.width
                     height: memCol.implicitHeight + 16
                     radius: Theme.radiusSm
                     color: Theme.bgElevated
+                    // Why Jarvis holds this fact: its exact source, from WorkspaceVM.explainMemory.
+                    property var why: null
 
                     ColumnLayout {
                         id: memCol
@@ -988,6 +1079,13 @@ Rectangle {
                                 tone: model.flag === "conflict" ? "danger" : "warning"
                             }
                             IconButton {
+                                iconName: "info"
+                                iconSize: 12
+                                buttonSize: 22
+                                tooltipText: memRow.why ? "Hide source" : "Why?"
+                                onClicked: memRow.why = memRow.why ? null : WorkspaceVM.explainMemory(model.memKey)
+                            }
+                            IconButton {
                                 iconName: "edit"
                                 iconSize: 12
                                 buttonSize: 22
@@ -1011,6 +1109,32 @@ Rectangle {
                             font.pixelSize: Theme.fontSizeSm
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            visible: memRow.why !== null
+                            text: memRow.why ? memRow.why.text : ""
+                            color: Theme.textMuted
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        RowLayout {
+                            visible: memRow.why !== null && (memRow.why.taskId >= 0 || memRow.why.path !== "")
+                            spacing: 6
+                            SmallButton {
+                                visible: memRow.why !== null && memRow.why.taskId >= 0
+                                text: "Open chat"
+                                onClicked: ChatVM.openConversation(memRow.why.taskId)
+                            }
+                            SmallButton {
+                                visible: memRow.why !== null && memRow.why.path !== ""
+                                text: "Open file"
+                                onClicked: Qt.openUrlExternally("file:///" + memRow.why.path.replace(/\\/g, "/"))
+                            }
                         }
                     }
                 }

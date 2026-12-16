@@ -237,6 +237,15 @@ class _FakeSuggestRuntime:
         return {"A": 1.0 - CONFLICT, "B": CONFLICT}
 
 
+def _saved_turn(state, text=FACT_TURN):
+    """A chat with the user's turn saved, as the app saves it before scheduling suggestions."""
+    task_id = state.create("admin", "Chat")
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        db.execute("INSERT INTO turns(task_id,generation,user_text,final_text) VALUES(?,1,?,'Noted.')",
+                   (task_id, text))
+    return task_id
+
+
 def _suggest_cfg():
     return SimpleNamespace(
         modes={"fast": Mode(max_tokens=1024, temperature=0.7, top_p=0.9, top_k=40)},
@@ -255,9 +264,10 @@ def test_fact_turn_deferred_until_conversation_switch_and_keeps_conflict_check(t
                      "I prefer short replies without bullet lists", None))
     )
     turns = SimpleNamespace(config=_suggest_cfg(), state=state, runtime=runtime, last_turn_untrusted=True)
+    chat = _saved_turn(state)
     suggester = MemorySuggester(idle_seconds=IDLE_FLUSH_SECONDS)
 
-    suggester.schedule(turns, 1, FACT_TURN, Result(text="Got it.", finish_reason="stop"))
+    suggester.schedule(turns, chat, FACT_TURN, Result(text="Got it.", finish_reason="stop"))
     assert runtime.generate_calls == []
     assert suggester.pending_count == 1
 
@@ -280,10 +290,11 @@ def test_fact_turn_flushes_on_idle_timeout_and_cancels_when_new_turn_starts(tmp_
         _facts_json(("project.name", "The project is called Quillmoor.", "Our project is called Quillmoor", None))
     )
     turns = SimpleNamespace(config=_suggest_cfg(), state=state, runtime=runtime, last_turn_untrusted=True)
+    chat = _saved_turn(state)
 
     # Case 1: New turn starts before idle timeout -> timer is canceled and does NOT fire.
     suggester = MemorySuggester(idle_seconds=0.12)
-    suggester.schedule(turns, 1, FACT_TURN, Result(text="Understood.", finish_reason="stop"))
+    suggester.schedule(turns, chat, FACT_TURN, Result(text="Understood.", finish_reason="stop"))
     suggester.cancel()
     time.sleep(0.22)
     assert runtime.generate_calls == []
@@ -292,7 +303,7 @@ def test_fact_turn_flushes_on_idle_timeout_and_cancels_when_new_turn_starts(tmp_
     suggester2 = MemorySuggester(idle_seconds=0.06)
     done = threading.Event()
     suggester2.listeners.append(lambda _staged: done.set())
-    suggester2.schedule(turns, 1, FACT_TURN, Result(text="Understood.", finish_reason="stop"))
+    suggester2.schedule(turns, chat, FACT_TURN, Result(text="Understood.", finish_reason="stop"))
     assert runtime.generate_calls == []
     assert done.wait(2.0)
     assert len(runtime.generate_calls) == 1
@@ -306,8 +317,9 @@ def test_fact_turn_flushes_on_clean_controller_shutdown(tmp_path):
         _facts_json(("project.name", "The project is called Quillmoor.", "Our project is called Quillmoor", None))
     )
     turns = SimpleNamespace(config=_suggest_cfg(), state=state, runtime=runtime, last_turn_untrusted=True)
+    chat = _saved_turn(state)
     controller = RuntimeController(lambda _event: None, state=state)
-    controller.memory_suggester.schedule(turns, 1, FACT_TURN, Result(text="Noted.", finish_reason="stop"))
+    controller.memory_suggester.schedule(turns, chat, FACT_TURN, Result(text="Noted.", finish_reason="stop"))
     assert runtime.generate_calls == []
 
     controller.shutdown(timeout=5.0)

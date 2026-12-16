@@ -10,14 +10,13 @@ import json
 import re
 import threading
 from dataclasses import dataclass, replace
-from datetime import datetime
 from typing import Annotated
 
 from pydantic import Field, StringConstraints, ValidationError
 
 from .config import JarvisError
 from .decisions import Decisions
-from .memory import Memory, same_fact, validate_entry
+from .memory import Memory, capture_turn, find_turn, same_fact, validate_entry
 from .tool_schema import Strict, ToolError, strict_json
 
 
@@ -154,8 +153,12 @@ def parse_facts(raw, user_text):
     return kept
 
 
-def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, cancel=None):
-    """Stage up to MAX_FACTS suggestions from one turn. Returns the suggestions that are now pending."""
+def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, cancel=None, turn_id=None):
+    """Stage up to MAX_FACTS suggestions from one turn. Returns the suggestions that are now pending.
+
+    Each suggestion points to the episode for the saved turn *turn_id*, by default the task's newest turn with
+    *user_text*.
+    """
     if trivial(user_text) or not has_durable_fact_cue(user_text) or (cancel is not None and cancel.is_set()):
         return []
     memory = Memory(state)
@@ -170,14 +173,21 @@ def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, 
                                 envelope=Facts.model_json_schema(), cancel=cancel)
     if response.canceled or not response.usable:
         return []
-    provenance = f"chat {task_id}, {datetime.now():%Y-%m-%d %H:%M}"
+    facts = parse_facts(response.text, user_text)
+    if not facts:
+        return []
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        turn_id = turn_id if turn_id is not None else find_turn(db, task_id, user_text)
+        if turn_id is None:
+            return []
+        episode = capture_turn(db, turn_id)
     decisions = Decisions.of(config, "memory_conflicts", runtime, cancel=cancel)
     staged = []
-    for fact in parse_facts(response.text, user_text):
+    for fact in facts:
         if cancel is not None and cancel.is_set():
             break
         try:
-            result = memory.propose_fact(fact.key, fact.value, provenance, quote=fact.quote, task_id=task_id,
+            result = memory.propose_fact(fact.key, fact.value, episode, quote=fact.quote, task_id=task_id,
                                          replaces=fact.replaces, decisions=decisions)
         except JarvisError:
             continue
@@ -199,6 +209,7 @@ class _QueuedTurn:
     task_id: int
     user_text: str
     assistant_text: str | None
+    turn_id: int | None = None
 
 
 class MemorySuggester:
@@ -257,6 +268,12 @@ class MemorySuggester:
         # sees only the user's words.
         untrusted = getattr(turns, "last_turn_untrusted", True)
         assistant_text = None if untrusted else getattr(result, "text", None)
+        # Find the saved turn now, before later turns follow it, so each suggestion points to its exact source.
+        try:
+            with turns.state.transaction("BEGIN") as db:
+                turn_id = find_turn(db, task_id, user_text)
+        except Exception:
+            turn_id = None
         item = _QueuedTurn(
             config=turns.config,
             state=turns.state,
@@ -265,6 +282,7 @@ class MemorySuggester:
             task_id=task_id,
             user_text=user_text,
             assistant_text=assistant_text,
+            turn_id=turn_id,
         )
         with self._lock:
             self._queue.append(item)
@@ -331,7 +349,7 @@ class MemorySuggester:
                 break
             try:
                 staged = suggest(item.config, item.state, item.runtime, item.task_id,
-                                 item.user_text, item.assistant_text, cancel=cancel)
+                                 item.user_text, item.assistant_text, cancel=cancel, turn_id=item.turn_id)
                 self.last_error = None
             except Exception as exc:  # A failed suggestion pass must never affect the chat.
                 self.last_error = f"{type(exc).__name__}: {exc}"

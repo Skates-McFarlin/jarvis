@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from jarvis.config import JarvisError, Mode
-from jarvis.memory import MAX_PENDING, Memory, new_prompt_session
+from jarvis.memory import MAX_PENDING, Memory, capture_turn, new_prompt_session
 from jarvis.memory_suggest import (
     IDLE_FLUSH_SECONDS,
     Facts,
@@ -37,6 +37,17 @@ class FakeRuntime:
         return Result(text=self.text, finish_reason="stop")
 
 
+def chat_turn(state, text=USER, task_id=None):
+    """Save a chat turn and return the episode for it."""
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        if task_id is None or db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is None:
+            task_id = db.execute("INSERT INTO tasks(id,project,role,goal) VALUES(?,?,'admin','Chat')",
+                                 (task_id, state.project)).lastrowid
+        turn_id = db.execute("INSERT INTO turns(task_id,generation,user_text,final_text) VALUES(?,1,?,'Noted.')",
+                             (task_id, text)).lastrowid
+        return capture_turn(db, turn_id)
+
+
 def config(**memory):
     return SimpleNamespace(modes={"fast": Mode(max_tokens=1024, temperature=0.7, top_p=0.9, top_k=40)},
                            memory=memory)
@@ -47,6 +58,7 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.state = State(Path(self.temp.name) / "state.db", "demo")
         self.memory = Memory(self.state)
+        self.chat = {number: chat_turn(self.state, f"Turn {number}: {USER}") for number in range(1, 4)}
         new_prompt_session()
 
     def tearDown(self):
@@ -57,7 +69,7 @@ class MemorySuggestionStoreTest(unittest.TestCase):
             return self.memory.prompt_records(db, frozen=frozen)
 
     def test_pending_suggestion_stays_out_of_prompts_until_next_session(self):
-        staged = self.memory.propose_fact("project.name", "The project is called Quillmoor.", "chat 1",
+        staged = self.memory.propose_fact("project.name", "The project is called Quillmoor.", self.chat[1],
                                           quote="Our project is called Quillmoor")
         self.assertEqual(staged["status"], "pending")
         self.assertEqual(self.records(), {})
@@ -77,8 +89,8 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         self.assertEqual(self.records(frozen=True)["product.name"]["value"], "Examplia")
 
     def test_edited_acceptance_and_dismissal(self):
-        first = self.memory.propose_fact("preference.reply_style", "Prefers short replies.", "chat 1")
-        second = self.memory.propose_fact("user.city", "Lives in Springfield.", "chat 1")
+        first = self.memory.propose_fact("preference.reply_style", "Prefers short replies.", self.chat[1])
+        second = self.memory.propose_fact("user.city", "Lives in Springfield.", self.chat[1])
         self.memory.accept(first["id"], "  Prefers short replies   without bullet lists. ")
         self.memory.dismiss(second["id"])
         self.assertEqual(self.records()["preference.reply_style"]["value"],
@@ -88,28 +100,29 @@ class MemorySuggestionStoreTest(unittest.TestCase):
             self.memory.accept(second["id"])
         with self.assertRaises(JarvisError):
             self.memory.dismiss(first["id"])
-        again = self.memory.propose_fact("user.city", "lives in  springfield.", "chat 2")
+        again = self.memory.propose_fact("user.city", "lives in  springfield.", self.chat[2])
         self.assertEqual(again["status"], "dismissed")
 
     def test_duplicates_and_same_key_updates(self):
         self.memory.edit("project.name", "Quillmoor", "user edit")
-        self.assertEqual(self.memory.propose_fact("project.title", "quillmoor", "chat 1")["status"], "duplicate")
-        first = self.memory.propose_fact("preference.tone", "Prefers a formal tone.", "chat 1")
-        self.assertEqual(self.memory.propose_fact("preference.tone", "Prefers a formal tone.", "chat 2")["status"],
+        self.assertEqual(self.memory.propose_fact("project.title", "quillmoor", self.chat[1])["status"], "duplicate")
+        first = self.memory.propose_fact("preference.tone", "Prefers a formal tone.", self.chat[1])
+        self.assertEqual(self.memory.propose_fact("preference.tone", "Prefers a formal tone.", self.chat[2])["status"],
                          "duplicate")
-        updated = self.memory.propose_fact("preference.tone", "Prefers a casual tone.", "chat 3")
+        updated = self.memory.propose_fact("preference.tone", "Prefers a casual tone.", self.chat[3])
         self.assertEqual((updated["status"], updated["id"]), ("updated", first["id"]))
         pending = self.memory.pending()
-        self.assertEqual([(row["key"], row["value"], row["provenance"]) for row in pending],
-                         [("preference.tone", "Prefers a casual tone.", "chat 3")])
+        self.assertEqual([(row["key"], row["value"], row["episode_id"]) for row in pending],
+                         [("preference.tone", "Prefers a casual tone.", self.chat[3])])
+        self.assertEqual(pending[0]["source"], "chat turn 3")
 
     def test_replacement_shows_old_value_and_other_key_is_forgotten_on_accept(self):
         self.memory.edit("project.name", "Quillmoor", "user edit")
-        same = self.memory.propose_fact("project.name", "Brackenfold", "chat 1")
+        same = self.memory.propose_fact("project.name", "Brackenfold", self.chat[1])
         self.assertEqual((same["replaces_key"], same["replaces_value"]), ("project.name", "Quillmoor"))
         self.memory.dismiss(same["id"])
 
-        other = self.memory.propose_fact("project.title", "Brackenfold", "chat 2", replaces="project.name")
+        other = self.memory.propose_fact("project.title", "Brackenfold", self.chat[2], replaces="project.name")
         self.assertEqual((other["replaces_key"], other["replaces_value"]), ("project.name", "Quillmoor"))
         self.memory.accept(other["id"])
         records = self.records()
@@ -122,7 +135,7 @@ class MemorySuggestionStoreTest(unittest.TestCase):
 
     def test_queue_is_capped_and_stale_items_expire(self):
         for index in range(MAX_PENDING + 3):
-            self.memory.propose_fact(f"note.item_{index}", f"Fact number {index}.", "chat 1")
+            self.memory.propose_fact(f"note.item_{index}", f"Fact number {index}.", self.chat[1])
         pending = self.memory.pending()
         self.assertEqual(len(pending), MAX_PENDING)
         self.assertNotIn("note.item_0", {row["key"] for row in pending})
@@ -133,15 +146,15 @@ class MemorySuggestionStoreTest(unittest.TestCase):
     def test_possible_contradiction_under_another_key_is_shown_for_review(self):
         self.memory.edit("user.name", "Robin", "user edit")
         self.memory.edit("preference.tone", "Prefers a formal tone.", "user edit")
-        staged = self.memory.propose_fact("profile.name", "Robin Vale", "chat 1")
+        staged = self.memory.propose_fact("profile.name", "Robin Vale", self.chat[1])
         self.assertEqual(staged["status"], "pending")
         self.assertEqual(staged["possible_conflicts"], [{"key": "user.name", "value": "Robin"}])
         self.assertEqual(self.memory.pending()[0]["conflicts"], [{"key": "user.name", "value": "Robin"}])
         # A key the main model names is shown too; a replaced key is shown as replaced instead.
         self.memory.check_conflicts = lambda *args: ["preference.tone"]
-        style = self.memory.propose_fact("preference.style", "Prefers casual replies.", "chat 2")
+        style = self.memory.propose_fact("preference.style", "Prefers casual replies.", self.chat[2])
         self.assertEqual(style["possible_conflicts"], [{"key": "preference.tone", "value": "Prefers a formal tone."}])
-        replaced = self.memory.propose_fact("preference.voice", "Prefers casual replies, always.", "chat 3",
+        replaced = self.memory.propose_fact("preference.voice", "Prefers casual replies, always.", self.chat[3],
                                             replaces="preference.tone")
         self.assertEqual(replaced["possible_conflicts"], [])
 
@@ -151,7 +164,7 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         with State(path, "demo").transaction("BEGIN IMMEDIATE") as db:
             db.execute("ALTER TABLE memory_suggestions DROP COLUMN conflicts")
         memory = Memory(State(path, "demo"))
-        memory.propose_fact("project.name", "Quillmoor", "chat 1")
+        memory.propose_fact("project.name", "Quillmoor", chat_turn(memory.state))
         self.assertEqual(memory.pending()[0]["conflicts"], [])
 
     def test_prompt_facts_leave_out_source_and_revision(self):
@@ -160,7 +173,7 @@ class MemorySuggestionStoreTest(unittest.TestCase):
             self.assertEqual(self.memory.prompt_facts(db), {"project.name": {"value": "Quillmoor"}})
 
     def test_suggestions_are_kept_per_project(self):
-        self.memory.propose_fact("project.name", "Quillmoor", "chat 1")
+        self.memory.propose_fact("project.name", "Quillmoor", self.chat[1])
         self.assertEqual(Memory(State(self.state.path, "other")).pending(), [])
 
 
@@ -168,6 +181,8 @@ class ExtractionTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.state = State(Path(self.temp.name) / "state.db", "demo")
+        for task_id in (1, 7):
+            chat_turn(self.state, USER, task_id)
         new_prompt_session()
 
     def tearDown(self):
@@ -218,7 +233,10 @@ class ExtractionTest(unittest.TestCase):
         self.assertLessEqual(call["mode"].max_tokens, 400)
         self.assertEqual(call["envelope"], Facts.model_json_schema())
         self.assertEqual(Memory(self.state).pending()[0]["task_id"], 7)
-        self.assertTrue(Memory(self.state).pending()[0]["provenance"].startswith("chat 7, "))
+        pending = Memory(self.state).pending()[0]
+        with self.state.transaction("BEGIN") as db:
+            turn = db.execute("SELECT id FROM turns WHERE task_id=7").fetchone()[0]
+        self.assertEqual((pending["kind"], pending["ref"], pending["source"]), ("turn", str(turn), f"chat turn {turn}"))
         # Known and pending facts are passed so the model does not repeat them.
         payload = json.loads(call["messages"][1]["content"].split("\n", 1)[1])
         self.assertEqual(payload["pending_suggestions"], {})

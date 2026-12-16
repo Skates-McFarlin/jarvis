@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 from pathlib import Path
+import threading
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..diagnostics import export_diagnostic_bundle, request_dump_summary
 from ..config import JarvisError
+from ..entities import Entities
 from ..knowledge import Knowledge
 from ..memory import Memory
 from ..runtime_events import (PermissionRequestedEvent, PermissionResolvedEvent, RunCanceledEvent, RunCompletedEvent,
@@ -112,6 +114,7 @@ class WorkspaceVM(QObject):
         self._memory_query: str = ""
         self._memory_only_flagged: bool = False
         self._memory_suggestions: list[dict[str, Any]] = []
+        self._entity_merges: list[dict[str, Any]] = []
         self.memorySuggestionsReady.connect(self.refreshMemory)
 
         self._tasks: list[dict[str, Any]] = []
@@ -156,6 +159,7 @@ class WorkspaceVM(QObject):
             self.refreshKnowledge()
         elif tab == "memory":
             self.refreshMemory()
+            self._compare_entities()  # Names saved elsewhere, such as by a sprint job or the command line.
         elif tab == "tasks":
             self.refreshTasks()
         elif tab == "diagnostics":
@@ -392,6 +396,14 @@ class WorkspaceVM(QObject):
     @Property(int, notify=memoryChanged)
     def memorySuggestionCount(self) -> int:
         return len(self._memory_suggestions)
+
+    @Property("QVariantList", notify=memoryChanged)
+    def entityMerges(self) -> list[dict[str, Any]]:
+        return list(self._entity_merges)
+
+    @Property(int, notify=memoryChanged)
+    def entityMergeCount(self) -> int:
+        return len(self._entity_merges)
 
     @Property("QVariantList", notify=tasksChanged)
     def tasks(self) -> list[dict[str, Any]]:
@@ -763,13 +775,55 @@ class WorkspaceVM(QObject):
                     "replacesKey": row["replaces_key"] or "",
                     "replacesValue": row["replaces_value"] or "",
                     "conflictsText": "; ".join(f"{item['key']}: {item['value']}" for item in row["conflicts"]),
-                    "provenance": row["provenance"],
+                    "provenance": f"{row['source']}, {row['captured_at'][:16]}",
                 }
                 for row in Memory(self._context.state).pending()
             ]
         except Exception:
             self._memory_suggestions = []
+        try:
+            self._entity_merges = [merge_view(row) for row in Entities(self._context.state).pending()]
+        except Exception:
+            self._entity_merges = []
         self.memoryChanged.emit()
+
+    def _compare_entities(self) -> None:
+        """Look for known entities a new name may be, off the UI thread: the embedding model can take a while to load."""
+        state = self._context.state if self._context is not None else None
+        if state is None:
+            return
+
+        def run() -> None:
+            try:
+                found = Entities(state).compare_new()
+            except Exception:  # A failed comparison only means no suggestion this time.
+                return
+            if found:
+                self.memorySuggestionsReady.emit()
+
+        threading.Thread(target=run, name="jarvis-entity-compare", daemon=True).start()
+
+    @Slot(int)
+    def acceptEntityMerge(self, merge_id: int) -> None:
+        self._decide_merge(merge_id, True)
+
+    @Slot(int)
+    def dismissEntityMerge(self, merge_id: int) -> None:
+        self._decide_merge(merge_id, False)
+
+    def _decide_merge(self, merge_id: int, accept: bool) -> None:
+        if self._context is None or self._context.state is None:
+            return
+        entities = Entities(self._context.state)
+        try:
+            if accept:
+                result = entities.accept(int(merge_id))
+                self._show_banner(f"Merged into {result['name']}.", "info")
+            else:
+                entities.dismiss(int(merge_id))
+        except JarvisError as exc:
+            self._show_banner(str(exc), "warning")
+        self.refreshMemory()
 
     @Slot(int, str)
     def acceptMemorySuggestion(self, suggestion_id: int, value: str) -> None:
@@ -779,6 +833,7 @@ class WorkspaceVM(QObject):
         try:
             Memory(self._context.state).accept(int(suggestion_id), value.strip() or None)
             message, tone = "Saved to memory. Jarvis uses it from the next session.", "info"
+            self._compare_entities()
         except JarvisError as exc:
             message, tone = str(exc), "warning"
         if self._app_state is not None:
@@ -795,6 +850,16 @@ class WorkspaceVM(QObject):
             if self._app_state is not None:
                 self._app_state.showBanner(str(exc), "warning")
         self.refreshMemory()
+
+    @Slot(str, result="QVariantMap")
+    def explainMemory(self, key: str) -> dict[str, Any]:
+        """Why Jarvis holds *key*: the exact source of the fact, with the chat or file to open."""
+        if self._context is None or self._context.state is None:
+            return {"text": "", "taskId": -1, "path": ""}
+        try:
+            return explanation_view(Memory(self._context.state).explain(key))
+        except JarvisError as exc:
+            return {"text": str(exc), "taskId": -1, "path": ""}
 
     @Slot(str, str, result=bool)
     def saveMemory(self, key: str, value: str) -> bool:
@@ -821,6 +886,7 @@ class WorkspaceVM(QObject):
             return False
         self._show_banner(message, "info")
         self.refreshMemory()
+        self._compare_entities()
         return True
 
     def _show_banner(self, text: str, tone: str) -> None:
@@ -1268,3 +1334,57 @@ class WorkspaceVM(QObject):
     @Slot(str)
     def rejectRequest(self, request_id: str) -> None:
         self.answer_request(request_id, False)
+
+
+EXPLAIN_CHARS = 4000
+KIND_NAMES = {"user": "you", "project": "project", "organization": "organization", "contact": "contact",
+              "other": "new name"}
+
+
+def merge_view(row: dict[str, Any]) -> dict[str, Any]:
+    """A merge suggestion for the Memory panel: which name may be which entity, and how alike they are."""
+    same = row["alias"] == row["similar_to"]
+    return {
+        "mergeId": int(row["id"]),
+        "entityName": row["entity_name"],
+        "entityKind": KIND_NAMES.get(row["entity_kind"], row["entity_kind"]),
+        "intoName": row["into_name"],
+        "intoKind": KIND_NAMES.get(row["into_kind"], row["into_kind"]),
+        "reason": (f"Both are called “{row['alias']}”" if same else
+                   f"“{row['alias']}” is like “{row['similar_to']}” ({round(row['similarity'] * 100)}% similar)"),
+    }
+_CHECKS = {
+    "turn": {"changed": "That message was edited after Jarvis read it.", "missing": "That chat turn no longer exists."},
+    "file": {"changed": "The file has changed since then.", "missing": "The file is no longer there."},
+    "edit": {"changed": "That objective's staged facts have changed since.", "missing": "That objective was deleted."},
+}
+
+
+def explanation_view(result: dict[str, Any]) -> dict[str, Any]:
+    """Plain text for the Memory panel from Memory.explain(), with the chat or file the newest source opens."""
+    lines, task_id, path = [], -1, ""
+    for source in result["sources"]:
+        kind, when = source["kind"], str(source["captured_at"])[:16]
+        if kind == "turn":
+            lines.append(f"From {source['label']}, {when}.")
+            if source.get("quote"):
+                lines.append(f"Quote: “{source['quote']}”")
+            if source.get("text"):
+                text = source["text"]
+                lines.append("You said: “" + (text if len(text) <= EXPLAIN_CHARS else text[:EXPLAIN_CHARS] + "…") + "”")
+            task_id = source["task_id"] if source.get("task_id") is not None else task_id
+        elif kind == "file":
+            lines.append(f"From the file {source['path']}, read {when}.")
+            path = source["path"] if source["check"] != "missing" else path
+        elif kind == "email":
+            lines.append(f"From the Fastmail message {source['message_id']}, read {when}.")
+        elif source.get("task_id") is not None:
+            lines.append(f"You staged it on objective {source['task_id']}, {when}.")
+        else:
+            lines.append(f"You saved it yourself ({source['note']}), {when}.")
+        note = _CHECKS.get(kind, {}).get(source["check"])
+        if note:
+            lines.append(note)
+    if result["status"] == "conflict":
+        lines.insert(0, "These sources disagree:")
+    return {"text": "\n".join(lines), "taskId": task_id, "path": path}

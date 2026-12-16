@@ -1,4 +1,7 @@
-"""Relational, project-scoped contact identities and historical outreach events."""
+"""Relational, project-scoped contact identities and historical outreach events.
+
+Each organization and contact links to its entity (see entities.py), found by its domain or email.
+"""
 
 import hashlib
 import json
@@ -11,6 +14,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError, field_validator
 
 from .config import JarvisError
+from .entities import ensure_entities, link_ledger_row
 from .lists import EMAIL, FREEMAIL
 from .tool_schema import Strict, ToolError, strict_json
 
@@ -18,11 +22,11 @@ from .tool_schema import Strict, ToolError, strict_json
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS organizations (
     project TEXT NOT NULL REFERENCES projects(name), domain TEXT NOT NULL, name TEXT NOT NULL,
-    source TEXT NOT NULL, PRIMARY KEY(project,domain)
+    source TEXT NOT NULL, entity_id INTEGER REFERENCES entities(id), PRIMARY KEY(project,domain)
 );
 CREATE TABLE IF NOT EXISTS contacts (
     project TEXT NOT NULL, email TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL,
-    role TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(project,email),
+    role TEXT NOT NULL, source TEXT NOT NULL, entity_id INTEGER REFERENCES entities(id), PRIMARY KEY(project,email),
     FOREIGN KEY(project,domain) REFERENCES organizations(project,domain)
 );
 CREATE INDEX IF NOT EXISTS contacts_domain ON contacts(project,domain,email);
@@ -139,6 +143,8 @@ class Ledger:
         self.state = state
         with state.transaction() as db:
             db.executescript(SCHEMA)
+        with state.transaction("BEGIN IMMEDIATE") as db:
+            ensure_entities(db)
 
     def import_json(self, text):
         try:
@@ -172,6 +178,8 @@ class Ledger:
                         if exc.sqlite_errorname == "SQLITE_CONSTRAINT_FOREIGNKEY":
                             raise JarvisError(f"Missing organization or contact for {key} {getattr(item, key)}.") from None
                         raise
+                    if table in {"organizations", "contacts"}:
+                        link_ledger_row(db, project, table, getattr(item, key), item.name)
                     inserted += 1
                 counts[label] = {"inserted": inserted, "duplicates": duplicates}
         return counts

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .core import section_evidence
+from .entities import Entities
 from .knowledge import Knowledge
 from .ledger import Ledger, OutreachDraft, outreach_key
 from .memory import Memory, parse_when
@@ -28,6 +29,9 @@ def register(commands):
     listing = memory.add_parser("list")
     listing.add_argument("--history", action="store_true")
     listing.add_argument("--as-of", help="Facts as they stood on a date (YYYY-MM-DD) or at a time")
+    why = memory.add_parser("why", help="Show the exact source of a saved fact")
+    why.add_argument("key")
+    why.add_argument("--as-of", help="The source of the fact as it stood on a date (YYYY-MM-DD) or at a time")
     for name in ("set", "forget"):
         edit = memory.add_parser(name)
         edit.add_argument("key")
@@ -35,7 +39,12 @@ def register(commands):
             edit.add_argument("value")
         edit.add_argument("--source", required=True, help="Short provenance note")
         edit.add_argument("--since", help="When it became true (or stopped being true), if not now: YYYY-MM-DD")
-        edit.add_argument("--entity", help="Optional ID of the person or thing the fact is about")
+        edit.add_argument("--entity", help="Who or what the fact is about, by name or entity ID, if not the first "
+                                           "part of the key")
+    memory.add_parser("entities", help="List the people, organizations and projects facts are about")
+    memory.add_parser("merges", help="Check new names and list suggested merges")
+    for name, text in (("merge", "Merge two entities as suggested"), ("keep-apart", "Dismiss a merge suggestion")):
+        memory.add_parser(name, help=text).add_argument("id", type=int, help="Merge suggestion ID")
 
     outreach = commands.add_parser("outreach", help="Import historical contact data, dedupe and draft locally")
     outreach = outreach.add_subparsers(dest="action", required=True)
@@ -69,6 +78,17 @@ def run(args, config, state, backend, output, *, confirm=None):
         memory = Memory(state)
         if args.action == "run":
             output(memory.run())
+        elif args.action in {"entities", "merges", "merge", "keep-apart"}:
+            entities = Entities(state)
+            if args.action == "entities":
+                output(entities.list())
+            elif args.action == "merges":
+                entities.compare_new()
+                output(entities.pending())
+            else:
+                output(entities.accept(args.id) if args.action == "merge" else entities.dismiss(args.id))
+        elif args.action == "why":
+            output(memory.explain(args.key, as_of=parse_when(args.as_of, end_of_day=True) if args.as_of else None))
         elif args.action in {"jobs", "list"}:
             with state.transaction("BEGIN") as db:
                 if args.action == "jobs":
@@ -77,8 +97,12 @@ def run(args, config, state, backend, output, *, confirm=None):
                     as_of = parse_when(args.as_of, end_of_day=True) if args.as_of else None
                     output(memory.resolve(db, history=args.history, as_of=as_of))
         else:
-            output(memory.edit(args.key, getattr(args, "value", None), args.source, valid_from=args.since,
-                               entity_id=args.entity))
+            entity = int(args.entity) if args.entity and args.entity.isdigit() else args.entity
+            result = memory.edit(args.key, getattr(args, "value", None), args.source, valid_from=args.since,
+                                 entity=entity)
+            # A new name may be someone Jarvis already knows: `memory merges` lists what to decide.
+            result["merge_suggestions"] = len(Entities(state).compare_new())
+            output(result)
         return
     if args.action == "draft":
         runtime = make_runtime(config, backend)
@@ -104,7 +128,9 @@ def run(args, config, state, backend, output, *, confirm=None):
         return
     ledger = Ledger(state)
     if args.action == "import":
-        output(ledger.import_json(args.file.read_text(encoding="utf-8-sig")))
+        result = ledger.import_json(args.file.read_text(encoding="utf-8-sig"))
+        result["merge_suggestions"] = len(Entities(state).compare_new())
+        output(result)
     else:
         with state.transaction("BEGIN") as db:
             output(ledger.lookup(db, args.email))

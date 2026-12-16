@@ -16,11 +16,12 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QMetaObject
 from PySide6.QtWidgets import QApplication
 
 from jarvis.app_context import ShellContext
 from jarvis.config import Config
-from jarvis.memory import Memory
+from jarvis.memory import Memory, capture_turn
 from jarvis.qml_app import create_qml_shell
 from jarvis.recovery import RunJournal
 from jarvis.screen_capture import Frame, Rect
@@ -169,7 +170,7 @@ def test_code_edit_waits_for_approval(window, qapp, tmp_path, approve):
     assert window.session.app_state.window_layout.get("code_folder") == str(project)
 
 
-def test_memory_is_added_changed_and_forgotten_by_hand(window):
+def test_memory_is_added_changed_and_forgotten_by_hand(window, qapp):
     workspace, memory = window.workspace, Memory(window.ctx.state)
 
     def stored():
@@ -181,8 +182,48 @@ def test_memory_is_added_changed_and_forgotten_by_hand(window):
     assert workspace.saveMemory("Favourite tree", "Maple")
     assert workspace.saveMemory("product.name", "Examplia Two")
     assert stored() == {"product.name": {"value": "Examplia Two"}, "note.favourite_tree": {"value": "Maple"}}
+    why = workspace.explainMemory("note.favourite_tree")
+    assert why["text"].startswith("You saved it yourself (Memory panel), ") and why["taskId"] == -1, why
+    # The panel's Why? button shows the same text under the fact.
+    window.session.app_state.openWorkspaceTab("memory")
+    window.session.root_window.show()
+    qapp.processEvents()
+
+    def items(item):
+        for child in item.childItems():
+            yield child
+            yield from items(child)
+
+    def shown():
+        return [item.property("text") for item in items(window.session.root_window.contentItem())
+                if item.metaObject().className().startswith("QQuickText") and item.isVisible()
+                and str(item.property("text") or "").startswith("You saved it yourself")]
+
+    assert shown() == []
+    buttons = [item for item in items(window.session.root_window.contentItem())
+               if item.property("tooltipText") == "Why?" and item.isVisible()]
+    assert buttons
+    QMetaObject.invokeMethod(buttons[0], "click")
+    until(qapp, lambda: len(shown()) == 1)
+    window.session.root_window.hide()
     workspace.forgetMemory("product.name")
     assert "product.name" not in stored()
+    assert workspace.explainMemory("missing.key")["text"] == "Nothing is saved under missing.key."
+
+
+def test_a_suggestion_shows_its_chat_turn_and_opens_it_once_saved(window):
+    state, workspace, memory = window.ctx.state, window.workspace, Memory(window.ctx.state)
+    task = state.create("admin", "Chat")
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        turn = db.execute("INSERT INTO turns(task_id,generation,user_text,final_text) VALUES(?,1,?,'Noted.')",
+                          (task, "Remember that I live in Leeds.")).lastrowid
+        episode = capture_turn(db, turn)
+    staged = memory.propose_fact("user.city", "Lives in Leeds.", episode, quote="I live in Leeds", task_id=task)
+    workspace.refreshMemory()
+    assert workspace.memorySuggestions[0]["provenance"].startswith(f"chat turn {turn}, ")
+    workspace.acceptMemorySuggestion(staged["id"], "")
+    why = workspace.explainMemory("user.city")
+    assert why["taskId"] == task and "You said: “Remember that I live in Leeds.”" in why["text"], why
 
 
 def test_interrupted_work_is_listed_and_only_a_safe_sync_resumes(window, qapp, tmp_path):

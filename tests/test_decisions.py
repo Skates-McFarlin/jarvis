@@ -11,7 +11,7 @@ import pytest
 
 from jarvis.config import Config, JarvisError
 from jarvis.decisions import CONFLICT, DEEP, DOCUMENTS, Decisions
-from jarvis.memory import Memory, new_prompt_session
+from jarvis.memory import Memory, capture, new_prompt_session
 from jarvis.routing import _apply_decisions, classify_request
 from jarvis.runtime import make_runtime
 from jarvis.state import State
@@ -97,7 +97,9 @@ def test_contradicted_facts_are_flagged_and_a_stopped_model_is_asked_once(tmp_pa
     memory.edit("preference.tone", "Prefers a formal tone.", "user edit")
     memory.edit("preference.length", "Prefers short replies.", "user edit")
     runtime = Chooser(CONFLICT - 0.01, CONFLICT)
-    staged = memory.propose_fact("preference.style", "Prefers casual replies.", "chat 1", decisions=Decisions(runtime))
+    with memory.state.transaction("BEGIN IMMEDIATE") as db:
+        episode = capture(db, "turn", "1", "I prefer casual replies.")
+    staged = memory.propose_fact("preference.style", "Prefers casual replies.", episode, decisions=Decisions(runtime))
     assert staged["status"] == "pending" and len(staged["possible_conflicts"]) == len(runtime.prompts) - 1 == 1
     stopped = Chooser(OSError("stopped"))
     assert memory.check_conflicts("preference.style", "Prefers casual replies.", Decisions(stopped)) == []
