@@ -6,7 +6,7 @@ from pathlib import Path
 from .core import section_evidence
 from .knowledge import Knowledge
 from .ledger import Ledger, OutreachDraft, outreach_key
-from .memory import Memory
+from .memory import Memory, parse_when
 from .outreach import Outreach
 from .runtime import make_runtime
 from .tool_flow import ToolFlow
@@ -25,13 +25,17 @@ def register(commands):
     memory = memory.add_subparsers(dest="action", required=True)
     memory.add_parser("run")
     memory.add_parser("jobs")
-    memory.add_parser("list").add_argument("--history", action="store_true")
+    listing = memory.add_parser("list")
+    listing.add_argument("--history", action="store_true")
+    listing.add_argument("--as-of", help="Facts as they stood on a date (YYYY-MM-DD) or at a time")
     for name in ("set", "forget"):
         edit = memory.add_parser(name)
         edit.add_argument("key")
         if name == "set":
             edit.add_argument("value")
         edit.add_argument("--source", required=True, help="Short provenance note")
+        edit.add_argument("--since", help="When it became true (or stopped being true), if not now: YYYY-MM-DD")
+        edit.add_argument("--entity", help="Optional ID of the person or thing the fact is about")
 
     outreach = commands.add_parser("outreach", help="Import historical contact data, dedupe and draft locally")
     outreach = outreach.add_subparsers(dest="action", required=True)
@@ -67,9 +71,14 @@ def run(args, config, state, backend, output, *, confirm=None):
             output(memory.run())
         elif args.action in {"jobs", "list"}:
             with state.transaction("BEGIN") as db:
-                output(memory.jobs(db) if args.action == "jobs" else memory.resolve(db, history=args.history))
+                if args.action == "jobs":
+                    output(memory.jobs(db))
+                else:
+                    as_of = parse_when(args.as_of, end_of_day=True) if args.as_of else None
+                    output(memory.resolve(db, history=args.history, as_of=as_of))
         else:
-            output(memory.edit(args.key, getattr(args, "value", None), args.source))
+            output(memory.edit(args.key, getattr(args, "value", None), args.source, valid_from=args.since,
+                               entity_id=args.entity))
         return
     if args.action == "draft":
         runtime = make_runtime(config, backend)

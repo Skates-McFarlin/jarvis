@@ -403,8 +403,9 @@ def load_memory_records(state: State, *, include_forgotten: bool = False) -> lis
         gen = int(latest.get("generation") or current_gen)
 
         if status == "conflict":
+            # The competing values are the ones in force now, not those a later sprint already replaced.
             distinct_vals = tuple(
-                dict.fromkeys(str(h.get("value") or "") for h in history if h.get("value") is not None)
+                dict.fromkeys(str(h.get("value") or "") for h in (sources or history) if h.get("value") is not None)
             )
             rows.append(
                 MemoryRecordRow(
@@ -414,7 +415,7 @@ def load_memory_records(state: State, *, include_forgotten: bool = False) -> lis
                     flag="conflict",
                     flag_detail=f"Conflict: {len(distinct_vals)} competing objective assertions",
                     authority="objective",
-                    source=f"{len(history)} assertions",
+                    source=f"{len(sources or history)} assertions",
                     generation=gen,
                     current_generation=current_gen,
                     revision_count=len(history),

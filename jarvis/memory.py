@@ -8,6 +8,7 @@ prefix stays the same for the rest of this one.
 import json
 import re
 from collections import defaultdict
+from datetime import date, datetime, time, timezone
 from uuid import uuid4
 
 from .config import JarvisError
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS memory_assertions (
     value TEXT, authority TEXT NOT NULL CHECK(authority IN ('objective','explicit')),
     task_id INTEGER REFERENCES tasks(id), generation INTEGER NOT NULL,
     source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    valid_from TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, entity_id TEXT,
     UNIQUE(project,key,task_id),
     CHECK((authority='objective' AND task_id IS NOT NULL AND value IS NOT NULL)
         OR (authority='explicit' AND task_id IS NULL))
@@ -57,6 +59,48 @@ def ensure_suggestion_columns(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(memory_suggestions)")}
     if "conflicts" not in columns:
         db.execute("ALTER TABLE memory_suggestions ADD COLUMN conflicts TEXT NOT NULL DEFAULT '[]'")
+
+
+def ensure_assertion_columns(db):
+    """Add the validity columns to databases made before them, dating each old fact from when it was saved.
+
+    The facts one sprint job saved share one date, the latest of them, so they still compare as one set.
+    """
+    columns = {row[1] for row in db.execute("PRAGMA table_info(memory_assertions)")}
+    if "valid_from" not in columns:
+        db.execute("ALTER TABLE memory_assertions ADD COLUMN valid_from TEXT")
+        db.execute("""UPDATE memory_assertions SET valid_from=CASE authority WHEN 'objective' THEN
+                          (SELECT MAX(o.created_at) FROM memory_assertions AS o WHERE o.authority='objective'
+                           AND o.project=memory_assertions.project AND o.generation=memory_assertions.generation)
+                      ELSE created_at END""")
+    if "entity_id" not in columns:
+        db.execute("ALTER TABLE memory_assertions ADD COLUMN entity_id TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS memory_valid ON memory_assertions(project,key,valid_from,id)")
+
+
+def utc_now():
+    """The current time in the form SQLite's CURRENT_TIMESTAMP gives, which every stored date uses."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_when(text, *, end_of_day=False):
+    """A stored timestamp for a date or a date and time the user gave.
+
+    A bare date starts at midnight, or ends at 23:59:59 with *end_of_day*, so "as of 2026-03-15" includes facts
+    dated during that day. A time without a zone is local time.
+    """
+    text = str(text).strip()
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            raise JarvisError("Give a date as YYYY-MM-DD, or a date and time as YYYY-MM-DD HH:MM.") from None
+        moment = moment.astimezone(timezone.utc)
+    else:
+        moment = datetime.combine(day, time(23, 59, 59) if end_of_day else time())
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def prompt_session():
@@ -114,6 +158,20 @@ def validate_staged(values):
         validate_entry(key, value)
 
 
+def with_ends(entries):
+    """Copies of a key's rows, in timeline order, with valid_until: the date the next row of the same kind ended it.
+
+    The end is derived, never stored. An objective row ends at the next sprint job's date, and None means it
+    still holds.
+    """
+    ended = []
+    for index, row in enumerate(entries):
+        later = (other["valid_from"] for other in entries[index + 1:] if other["authority"] == row["authority"]
+                 and (row["authority"] == "explicit" or other["valid_from"] > row["valid_from"]))
+        ended.append(row | {"valid_until": next(later, None)})
+    return ended
+
+
 class Memory:
     def __init__(self, state):
         self.state = state
@@ -132,12 +190,12 @@ class Memory:
             for (generation,) in rows:
                 tasks = db.execute("SELECT id,state FROM tasks WHERE project=? AND completed_generation=? ORDER BY id",
                                    (project, generation)).fetchall()
-                count = 0
+                count, now = 0, utc_now()  # A job's facts share a date, so differing values among them conflict.
                 for task_id, state_json in tasks:
                     for key, value in json.loads(state_json).get("memory", {}).items():
-                        db.execute("""INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source)
-                                      VALUES(?,?,?,'objective',?,?,?)""",
-                                   (project, key, value, task_id, generation, f"task {task_id} / state.memory.{key}"))
+                        db.execute("""INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source,
+                                      valid_from) VALUES(?,?,?,'objective',?,?,?,?)""",
+                                   (project, key, value, task_id, generation, f"task {task_id} / state.memory.{key}", now))
                         count += 1
                 db.execute("UPDATE sprint_memory_jobs SET finished_at=CURRENT_TIMESTAMP WHERE project=? AND generation=?",
                            (project, generation))
@@ -265,19 +323,31 @@ class Memory:
             raise JarvisError("This memory suggestion was already handled or has expired.")
         return {"id": suggestion_id, "status": "dismissed"}
 
-    def _insert(self, db, key, value, source):
+    def _insert(self, db, key, value, source, *, valid_from=None, entity_id=None):
         source = clip_source(source)
         generation = self.state._sprint(db)["generation"]
-        return db.execute("""INSERT INTO memory_assertions(project,key,value,authority,generation,source)
-                             VALUES(?,?,?,'explicit',?,?)""",
-                          (self.state.project, key, value, generation, source)).lastrowid
+        return db.execute("""INSERT INTO memory_assertions(project,key,value,authority,generation,source,valid_from,
+                             entity_id) VALUES(?,?,?,'explicit',?,?,?,?)""",
+                          (self.state.project, key, value, generation, source, valid_from or utc_now(),
+                           entity_id)).lastrowid
 
-    def edit(self, key, value, source):
+    def edit(self, key, value, source, *, valid_from=None, entity_id=None):
+        """Save a revision of *key*, or forget it when *value* is None. Rows are only ever added.
+
+        *valid_from* backdates it ("I moved in March"): it holds from that date until the next row for the key.
+        """
         validate_entry(key, value if value is not None else "Forget")
         validate_entry(key, source)
+        since = parse_when(valid_from) if valid_from is not None else utc_now()
+        if since > utc_now():
+            raise JarvisError("A fact cannot start in the future.")
+        if entity_id is not None and (not isinstance(entity_id, str) or not entity_id.strip()
+                                      or len(entity_id) > 128):
+            raise JarvisError("An entity ID is nonempty text of at most 128 characters.")
         with self.state.transaction("BEGIN IMMEDIATE") as db:
-            row_id = self._insert(db, key, value, source.strip())
-            return {"revision": row_id, "key": key, "value": value, "source": source.strip()}
+            row_id = self._insert(db, key, value, source.strip(), valid_from=since, entity_id=entity_id)
+            return {"revision": row_id, "key": key, "value": value, "source": source.strip(), "valid_from": since,
+                    "entity_id": entity_id}
 
     def deferred_revisions(self, db):
         """Assertion ids from suggestions accepted in this prompt session, kept out of its prompts."""
@@ -288,24 +358,40 @@ class Memory:
             ids.update(json.loads(raw))
         return ids
 
-    def resolve(self, db, *, history=False, exclude=()):
+    def resolve(self, db, *, history=False, exclude=(), as_of=None):
+        """Each key's fact as of a moment, by default now: active, forgotten or in conflict.
+
+        A row holds from its valid_from until the valid_from of the next row for the key, so rows are never
+        edited and a backdated row takes its place in the timeline. A row without a value means "no longer
+        true". Explicit rows (the user's) outrank objective ones (sprint jobs) once any is in force. A sprint
+        job's rows share a date; if they disagree the key is in conflict until a later row settles it. A key
+        with no row in force yet is left out. *as_of* is a stored timestamp (see parse_when).
+        """
+        at = as_of or utc_now()
         grouped = defaultdict(list)
-        for row in db.execute("SELECT * FROM memory_assertions WHERE project=? ORDER BY key,id", (self.state.project,)):
+        for row in db.execute("""SELECT * FROM memory_assertions WHERE project=?
+                                 ORDER BY key,COALESCE(valid_from,created_at),id""", (self.state.project,)):
             entry = dict(row)
             if entry["id"] in exclude:
                 continue
+            entry["valid_from"] = entry["valid_from"] or entry["created_at"]
             grouped[entry.pop("key")].append(entry)
         result = {}
         for key, entries in grouped.items():
-            explicit = next((row for row in reversed(entries) if row["authority"] == "explicit"), None)
+            known = [row for row in entries if row["valid_from"] <= at]
+            if not known:
+                continue
+            explicit = [row for row in known if row["authority"] == "explicit"]
             if explicit:
-                current = {"status": "active" if explicit["value"] is not None else "forgotten", "sources": [explicit]}
-            elif len({row["value"] for row in entries}) == 1:
-                current = {"status": "active", "sources": entries}
+                latest = explicit[-1]
+                current = {"status": "active" if latest["value"] is not None else "forgotten", "sources": [latest]}
             else:
-                current = {"status": "conflict", "sources": []}
+                last = max((row["valid_from"], row["generation"]) for row in known)
+                group = [row for row in known if (row["valid_from"], row["generation"]) == last]
+                status = "active" if len({row["value"] for row in group}) == 1 else "conflict"
+                current = {"status": status, "sources": group}
             if history:
-                current["history"] = entries
+                current["history"] = with_ends(entries)
             result[key] = current
         return result
 

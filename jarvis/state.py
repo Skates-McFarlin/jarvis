@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import JarvisError, ROLES
 from .context_budget import block_start, history_block
 from .knowledge_vec import load_sqlite_vec
-from .memory import SUGGESTIONS_SCHEMA, ensure_suggestion_columns, validate_staged
+from .memory import SUGGESTIONS_SCHEMA, ensure_assertion_columns, ensure_suggestion_columns, validate_staged
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
     mark_earlier_turns,
@@ -120,6 +120,7 @@ class State:
             db.execute("DROP TABLE IF EXISTS system_one_audit")  # The log of a removed feature.
             db.executescript(SUGGESTIONS_SCHEMA)
             ensure_suggestion_columns(db)
+            ensure_assertion_columns(db)
         with self.transaction("BEGIN IMMEDIATE") as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tainted_turns'").fetchone() is None:
                 db.execute(_TAINTED_TURNS_SCHEMA)
