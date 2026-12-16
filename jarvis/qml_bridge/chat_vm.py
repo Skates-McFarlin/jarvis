@@ -427,11 +427,25 @@ class ChatVM(QObject):
         self.historyQueryChanged.emit()
         self.historyCountChanged.emit()
 
+    def _flush_memory_on_switch(self, new_task_id: int | None) -> None:
+        if self._context is None:
+            return
+        controller = getattr(getattr(self._context, "adapter", None), "controller", None)
+        suggester = getattr(controller, "memory_suggester", None)
+        if suggester is not None and hasattr(suggester, "on_conversation_switch"):
+            try:
+                suggester.on_conversation_switch(new_task_id)
+            except Exception:
+                pass
+
     @Slot(int)
     def openConversation(self, task_id: int) -> None:
         if task_id < 0 or self._context is None or self._context.state is None:
             return
+        prev_task_id = self._active_task_id
         self._active_task_id = int(task_id)
+        if prev_task_id is not None and prev_task_id != int(task_id):
+            self._flush_memory_on_switch(int(task_id))
         try:
             task = self._context.state.status(task_id)
             title = str(task.get("goal") or f"Conversation #{task_id}").strip()
@@ -451,7 +465,10 @@ class ChatVM(QObject):
 
     @Slot()
     def startNewConversation(self) -> None:
+        prev_task_id = self._active_task_id
         self._active_task_id = None
+        if prev_task_id is not None:
+            self._flush_memory_on_switch(None)
         self._active_title = "New conversation"
         self._transcript_model.clear()
         self.activeTaskIdChanged.emit()

@@ -300,6 +300,7 @@ class Runtime:
         self.last_recovery: RuntimeRecoveryEvent | None = None
         self.active_model_profile = None
         self.request_dump: RequestDumper | None = None
+        self.parallel: int | None = None
 
     def output_limit(self, messages, mode_name, mode, tools=None):
         """Thinking replies may use the context the prompt leaves free, up to the profile's own limit.
@@ -325,6 +326,9 @@ class Runtime:
     def confirm_server(self):
         """Raise if the program on the port is not a model server. Called before a prompt is sent to it."""
 
+    def invalidate_server_confirmation(self):
+        """Drop any cached server identity confirmation after a key change or connection/runtime error."""
+
     def get(self, path):
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
         try:
@@ -332,6 +336,7 @@ class Runtime:
             with connection.getresponse() as response:
                 return read_json_response(response)
         except (OSError, http.client.HTTPException, ValueError, JarvisError) as exc:
+            self.invalidate_server_confirmation()
             detail = f"Cannot read {self.endpoint.url}{path}. Is the local model server running? {exc}"
             failure_code = classify_runtime_failure(exc) or "backend_crash"
             raise make_runtime_failure_error(failure_code, detail=detail) from exc
@@ -374,6 +379,7 @@ class Runtime:
                     continue
                 return result
             except RuntimeFailureError as err:
+                self.invalidate_server_confirmation()
                 if (
                     self.on_recover is None
                     or err.code == "context_overflow"  # A restart cannot make the prompt fit.
@@ -485,6 +491,7 @@ class Runtime:
                             return
                         events.put((time.perf_counter(), kind, data))
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, JarvisError) as exc:
+                self.invalidate_server_confirmation()
                 if not stop.is_set():
                     error = JarvisError("The local server did not complete image inference.") if private_image else exc
                     events.put((time.perf_counter(), "error", error))
@@ -524,6 +531,7 @@ class Runtime:
                         raise make_runtime_failure_error(failure_code, detail=detail) from data
                     raise JarvisError(detail) from data
                 if kind == "closed":
+                    self.invalidate_server_confirmation()
                     raise make_runtime_failure_error(
                         "backend_crash",
                         detail="Model stream ended before its terminal event.",
@@ -589,12 +597,28 @@ class Runtime:
 
 
 class Llama(Runtime):
+    def __init__(self, endpoint: Endpoint, timeout: float, context: int, *, on_recover=None, max_recovery_attempts: int = 1):
+        super().__init__(endpoint, timeout, context, on_recover=on_recover, max_recovery_attempts=max_recovery_attempts)
+        self.parallel: int = 1
+        self._confirmed_server_key: tuple[str, int, str | None] | None = None
+        self._confirm_lock = threading.Lock()
+
+    def invalidate_server_confirmation(self):
+        with self._confirm_lock:
+            self._confirmed_server_key = None
+
     def confirm_server(self):
         if self.endpoint.allow_unidentified_server:
             return
+        server_key = self.api_key()
+        cache_key = (self.host, self.port, server_key)
+        with self._confirm_lock:
+            if self._confirmed_server_key == cache_key:
+                return
+        headers = {"Authorization": f"Bearer {server_key}"} if server_key else {}
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
         try:
-            connection.request("GET", "/props", headers=self.auth_headers())
+            connection.request("GET", "/props", headers=headers)
             with connection.getresponse() as response:
                 if response.status == 503:
                     read_json_response(response)  # Still loading: report that.
@@ -602,10 +626,19 @@ class Llama(Runtime):
                     props = read_json_response(response)
                 except (ValueError, JarvisError):
                     props = None
+        except BaseException:
+            self.invalidate_server_confirmation()
+            raise
         finally:
             connection.close()
         if not isinstance(props, dict) or not isinstance(props.get("model_alias"), str) or not props["model_alias"]:
+            self.invalidate_server_confirmation()
             raise JarvisError(unidentified_server(self.host, self.port))
+        slots = props.get("total_slots")
+        if isinstance(slots, int) and slots > 0:
+            self.parallel = slots
+        with self._confirm_lock:
+            self._confirmed_server_key = cache_key
 
     def health(self):
         return self.get("/health")

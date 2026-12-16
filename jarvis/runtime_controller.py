@@ -1244,6 +1244,11 @@ class RuntimeController:
             else:
                 joined += 1
 
+        try:
+            self.memory_suggester.shutdown(timeout=max(0.0, deadline - time.monotonic()))
+        except Exception:
+            pass
+
         dispatcher_remaining = max(0.1, deadline - time.monotonic())
         dispatcher_closed = self.dispatcher.close(drain=True, timeout=dispatcher_remaining)
 

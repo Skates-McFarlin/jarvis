@@ -1,14 +1,15 @@
-"""Suggest durable memory facts after a chat turn. The user accepts or dismisses each suggestion.
+"""Suggest durable memory facts from chat turns. The user accepts or dismisses each suggestion.
 
-The extraction pass runs on a background thread after the reply has finished and is canceled when
-the next turn starts, so it never delays a reply. The main model writes the
-suggestions and then checks each one against similar saved facts.
+Eligible turns are gated by deterministic lexical cues and queued rather than extracted immediately,
+so single-slot (--parallel 1) servers keep their conversation KV cache warm across multi-turn chats.
+Queued turns flush on conversation switch, after idle timeout, or on clean shutdown, and any active
+pass is canceled immediately when a new turn starts.
 """
 
 import json
 import re
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Annotated
 
@@ -22,10 +23,43 @@ from .tool_schema import Strict, ToolError, strict_json
 
 MAX_FACTS = 3
 EXTRACT_MAX_TOKENS = 400
+IDLE_FLUSH_SECONDS = 300.0  # 5 minutes of idle time before flushing queued turns.
 KEY_PATTERN = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$"
 TRIVIAL = re.compile(
     r"(?:(?:ok(?:ay)?|thanks?(?: you)?|thx|ty|yes|yeah|yep|no|nope|sure|great|cool|nice|hi|hello|hey|"
     r"good (?:morning|afternoon|evening|night)|bye|goodbye|got it|sounds good|perfect)[\s.!?,]*)+",
+    re.IGNORECASE,
+)
+# Deterministic lexical pre-gate: turns without durable-fact cues never schedule an LLM extraction pass.
+DURABLE_FACT_CUE = re.compile(
+    r"\b(?:"
+    # Explicit memory or standing-instruction cues
+    r"remember(?:\s+(?:that|this|my|our|to))?|don['’]t\s+forget|do\s+not\s+forget|keep\s+in\s+mind|"
+    r"for\s+future\s+reference|from\s+now\s+on|going\s+forward|always|never|"
+    # First-person identity, role, location, or profile
+    r"my\s+name\s+is|call\s+me|i(?:'m|’m|\s+am)\s+called|i\s+go\s+by|"
+    r"i\s+work\s+(?:at|for|as|on|in|with)|i\s+live\s+in|i(?:'m|’m|\s+am)\s+(?:based|located)\s+in|"
+    r"i\s+(?:run|own)\s+(?:a|an|my|our)|"
+    r"i(?:'m|’m|\s+am)\s+(?:a|an|the)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:engineer|developer|designer|manager|founder|owner|director|writer|doctor|lawyer|student|teacher|"
+    r"researcher|consultant|lead|architect|analyst|admin|marketer|contractor|freelancer|ceo|cto|pm|editor|"
+    r"scientist|photographer|artist|coach|therapist|accountant|nurse|pilot|chef)|"
+    r"my\s+(?:name|role|job|title|company|team|organi[sz]ation|employer|business|city|country|timezone|"
+    r"time\s+zone|location|pronouns?|schedule|working\s+hours|budget|deadline|goal|stack|setup|os|system|"
+    r"hardware|gpu|machine|language|preferred|e-?mail|phone|address)|"
+    # Lasting preferences and style
+    r"i\s+(?:prefer|dislike|hate)|i\s+(?:usually|typically|normally|tend\s+to)|"
+    r"(?:my|our)\s+(?:preference|style|tone|format|convention|workflow|standard|rule|policy)|"
+    r"i\s+(?:like|want|need)\s+(?:you|jarvis|replies|responses|answers|output|messages|e-?mails?|drafts?)\s+to|"
+    # Project / product names, goals, and constraints
+    r"(?:my|our|the)\s+(?:project|product|app|application|repo|repository|codebase|company|brand|client|"
+    r"team|service|platform|tool|site|website)\s+(?:is\s+called|is\s+named|name\s+is|uses|runs|targets|"
+    r"requires|must|cannot|can['’]t|follows|is\s+an?)|"
+    r"(?:project|product)(?:['’]s)?\s+(?:name|goal|constraint|requirement|deadline|budget|target|audience|"
+    r"stack|language|framework|policy|rule)|"
+    r"(?:our|my)\s+(?:constraint|requirement|deadline|budget|goal|objective|target|audience|stack|workflow)"
+    r")\b"
+    r"|\b(?:constraints?|requirements?)\s*:",
     re.IGNORECASE,
 )
 SPECIFIC = re.compile(r"https?://\S+|[^\s@]+@[^\s@]+|\S*\d\S*")
@@ -67,6 +101,12 @@ def trivial(text):
     """Short or pleasantry-only turns carry no durable facts."""
     stripped = (text or "").strip()
     return len(stripped.split()) < 4 or bool(TRIVIAL.fullmatch(stripped))
+
+
+def has_durable_fact_cue(text):
+    """True when the user's message has a lexical cue for identity, preferences, project facts, or standing rules."""
+    stripped = (text or "").strip()
+    return bool(stripped and DURABLE_FACT_CUE.search(stripped))
 
 
 def supported(fact, user_text):
@@ -116,7 +156,7 @@ def parse_facts(raw, user_text):
 
 def suggest(config, state, runtime, task_id, user_text, assistant_text=None, *, cancel=None):
     """Stage up to MAX_FACTS suggestions from one turn. Returns the suggestions that are now pending."""
-    if trivial(user_text) or (cancel is not None and cancel.is_set()):
+    if trivial(user_text) or not has_durable_fact_cue(user_text) or (cancel is not None and cancel.is_set()):
         return []
     memory = Memory(state)
     with state.transaction("BEGIN") as db:
@@ -150,64 +190,155 @@ def enabled(config):
     return bool(getattr(config, "memory", {}).get("suggestions", True))
 
 
-class MemorySuggester:
-    """Run one extraction pass at a time after a finished turn, and cancel it when a new turn starts."""
+@dataclass(frozen=True)
+class _QueuedTurn:
+    config: object
+    state: object
+    runtime: object
+    governor: object
+    task_id: int
+    user_text: str
+    assistant_text: str | None
 
-    def __init__(self):
+
+class MemorySuggester:
+    """Queue eligible turns and flush them on conversation switch, idle timeout, or clean shutdown."""
+
+    def __init__(self, *, idle_seconds: float = IDLE_FLUSH_SECONDS):
+        self.idle_seconds = float(idle_seconds)
         self._lock = threading.Lock()
-        self._cancel = None
+        self._cancel: threading.Event | None = None
+        self._queue: list[_QueuedTurn] = []
+        self._idle_timer: threading.Timer | None = None
+        self._worker: threading.Thread | None = None
         self.listeners = []
         self.last_error = None
 
-    def cancel(self):
+    @property
+    def pending_count(self) -> int:
         with self._lock:
+            return len(self._queue)
+
+    def _cancel_timer_locked(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_timer_locked(self):
+        self._cancel_timer_locked()
+        if not self._queue or self.idle_seconds < 0:
+            return
+        timer = threading.Timer(self.idle_seconds, self._on_idle_timeout)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _on_idle_timeout(self):
+        self.flush()
+
+    def cancel(self):
+        """Cancel any pending idle flush and abort an in-flight extraction pass immediately."""
+        with self._lock:
+            self._cancel_timer_locked()
             if self._cancel is not None:
                 self._cancel.set()
 
     def schedule(self, turns, task_id, user_text, result):
-        """Start a pass for a finished turn. Returns its thread, or None when the turn is skipped."""
+        """Queue an eligible finished turn for deferred extraction. Does not start an LLM call immediately."""
         if (task_id is None or getattr(turns, "state", None) is None or not enabled(turns.config)
-                or not getattr(result, "usable", False) or getattr(result, "canceled", False)
-                or trivial(user_text)):
+                or not getattr(result, "usable", False) or getattr(result, "canceled", False)):
+            return None
+        if trivial(user_text) or not has_durable_fact_cue(user_text):
+            with self._lock:
+                if self._queue and (self._worker is None or not self._worker.is_alive()):
+                    self._arm_idle_timer_locked()
             return None
         # Tool, web and document turns, and turns that continue them, hold untrusted text, so the extractor
         # sees only the user's words.
         untrusted = getattr(turns, "last_turn_untrusted", True)
         assistant_text = None if untrusted else getattr(result, "text", None)
-        cancel = threading.Event()
+        item = _QueuedTurn(
+            config=turns.config,
+            state=turns.state,
+            runtime=turns.runtime,
+            governor=getattr(turns, "governor", None),
+            task_id=task_id,
+            user_text=user_text,
+            assistant_text=assistant_text,
+        )
         with self._lock:
+            self._queue.append(item)
+            self._arm_idle_timer_locked()
+        return None
+
+    def on_conversation_switch(self, new_task_id=None):
+        """Flush queued turns when switching away from the active conversation."""
+        del new_task_id
+        return self.flush()
+
+    def flush(self):
+        """Start a background extraction pass for all queued turns. Returns its thread, or None when idle."""
+        with self._lock:
+            self._cancel_timer_locked()
+            if not self._queue:
+                if self._worker is not None and self._worker.is_alive() and (
+                        self._cancel is None or not self._cancel.is_set()):
+                    return self._worker
+                return None
+            if (self._worker is not None and self._worker.is_alive()
+                    and self._cancel is not None and not self._cancel.is_set()):
+                return self._worker
+            batch = list(self._queue)
+            self._queue.clear()
+            cancel = threading.Event()
             if self._cancel is not None:
                 self._cancel.set()
             self._cancel = cancel
-        # Held from before the finished turn lets go, so a waiting model switch cannot stop the server mid-pass.
-        governor = getattr(turns, "governor", None)
-        hold = governor.begin_turn() if governor is not None else None
+            # Hold the governor before starting the thread so a waiting model switch cannot stop the server mid-pass.
+            governor = next((item.governor for item in batch if item.governor is not None), None)
+            hold = governor.begin_turn() if governor is not None else None
 
-        def run():
-            try:
-                self._run(turns.config, turns.state, turns.runtime, task_id, user_text, assistant_text, cancel)
-            finally:
-                if governor is not None:
-                    governor.end_turn(hold)
-
-        thread = threading.Thread(target=run, name="jarvis-memory-suggest", daemon=True)
-        thread.start()
-        return thread
-
-    def _run(self, config, state, runtime, task_id, user_text, assistant_text, cancel):
-        try:
-            staged = suggest(config, state, runtime, task_id, user_text, assistant_text, cancel=cancel)
-            self.last_error = None
-        except Exception as exc:  # A failed suggestion pass must never affect the chat.
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            staged = []
-        finally:
-            with self._lock:
-                if self._cancel is cancel:
-                    self._cancel = None
-        if staged and not cancel.is_set():
-            for listener in list(self.listeners):
+            def run():
                 try:
-                    listener(staged)
-                except Exception:
-                    pass
+                    self._run_batch(batch, cancel)
+                finally:
+                    if governor is not None:
+                        governor.end_turn(hold)
+                    with self._lock:
+                        if self._cancel is cancel:
+                            self._cancel = None
+                        if self._worker is thread:
+                            self._worker = None
+
+            thread = threading.Thread(target=run, name="jarvis-memory-suggest", daemon=True)
+            self._worker = thread
+            thread.start()
+            return thread
+
+    def shutdown(self, timeout: float = 5.0):
+        """Flush queued turns on clean shutdown, waiting up to *timeout* seconds."""
+        thread = self.flush()
+        if thread is None:
+            return
+        thread.join(timeout=max(0.0, float(timeout)))
+        if thread.is_alive():
+            self.cancel()
+            thread.join(timeout=0.5)
+
+    def _run_batch(self, batch, cancel):
+        for item in batch:
+            if cancel.is_set():
+                break
+            try:
+                staged = suggest(item.config, item.state, item.runtime, item.task_id,
+                                 item.user_text, item.assistant_text, cancel=cancel)
+                self.last_error = None
+            except Exception as exc:  # A failed suggestion pass must never affect the chat.
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                staged = []
+            if staged and not cancel.is_set():
+                for listener in list(self.listeners):
+                    try:
+                        listener(staged)
+                    except Exception:
+                        pass

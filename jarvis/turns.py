@@ -287,6 +287,19 @@ def source_date(source):
     return ", ".join(dates) or "publication date unavailable"
 
 
+def _runtime_parallel(config, runtime) -> int | None:
+    """Return the active slot parallelism (1 for single-slot llama.cpp)."""
+    runtime_parallel = getattr(runtime, "parallel", None)
+    if isinstance(runtime_parallel, int) and runtime_parallel > 0:
+        return runtime_parallel
+    hw_parallel = getattr(config, "hardware", {}).get("parallel") if config is not None else None
+    if isinstance(hw_parallel, int) and hw_parallel > 0:
+        return hw_parallel
+    if getattr(config, "backend", None) == "llama":
+        return 1
+    return None
+
+
 class Turns:
     def __init__(self, config, state, runtime, *, web=None, screen=None, governor=None,
                  on_recovery=None, backend_recover=None):
@@ -442,6 +455,8 @@ class Turns:
         knowledge_available, knowledge_matches = (
             (True, True) if evidence_query is not None else self._knowledge_state(text)
         )
+        parallel = _runtime_parallel(self.config, self.runtime)
+        routing_decisions = None if parallel == 1 else Decisions.of(self.config, "routing", self.runtime, cancel=cancel)
         decision = classify_request(
             text,
             interaction_mode=mode,
@@ -458,7 +473,8 @@ class Turns:
             workspace_active=workspace_active,
             privacy=privacy_check(self.config),
             knowledge_matches=knowledge_matches,
-            decisions=Decisions.of(self.config, "routing", self.runtime, cancel=cancel),
+            decisions=routing_decisions,
+            parallel=parallel,
         )
         self.last_routing = decision
         self.last_budget_plan = None

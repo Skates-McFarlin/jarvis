@@ -141,3 +141,31 @@ def test_llama_reads_the_probabilities_of_the_letters(tmp_path):
         server.server_close()
     assert shares == pytest.approx({"A": 0.2, "B": 0.7})
     assert len(bodies) == 1 and bodies[0]["max_tokens"] == 1 and bodies[0]["logprobs"] is True
+
+
+def test_single_slot_parallel_skips_hot_path_decisions_and_uses_knowledge_match():
+    runtime = Chooser(DOCUMENTS, DEEP)
+    matched = classify_request(
+        UNCLEAR,
+        knowledge_available=True,
+        knowledge_matches=True,
+        decisions=Decisions(runtime),
+        parallel=1,
+    )
+    assert matched.category == "knowledge_grounded_qa"
+    assert matched.use_knowledge is True
+    assert matched.reason == "knowledge_match"
+    assert matched.main_model_used is False
+    assert runtime.prompts == []
+
+    unmatched = classify_request(
+        UNCLEAR,
+        knowledge_available=True,
+        knowledge_matches=False,
+        decisions=Decisions(runtime),
+        parallel=1,
+    )
+    assert unmatched.category == "quick_conversational"
+    assert unmatched.resolved_mode == "fast"
+    assert unmatched.main_model_used is False
+    assert runtime.prompts == []

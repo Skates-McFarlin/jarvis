@@ -556,9 +556,29 @@ def _apply_decisions(
     forced_runtime: RuntimeMode | None,
     knowledge_matches: bool,
     decisions: Decisions | None,
+    parallel: int | None = None,
 ) -> RoutingDecision:
-    """Let the main model settle a message that no rule recognised. Without an answer the rules' choice stands."""
-    if decisions is None or decision.category != "quick_conversational" or decision.confidence >= CERTAIN:
+    """Let the main model settle a message that no rule recognised. Without an answer the rules' choice stands.
+
+    On single-slot backends (parallel == 1), never invoke main-model probes on the hot path because
+    Llama.choose() evicts the cached conversation KV prefix; fall back to deterministic knowledge-match rules.
+    """
+    if decision.category != "quick_conversational" or decision.confidence >= CERTAIN:
+        return decision
+
+    if parallel == 1:
+        if knowledge_matches:
+            return replace(
+                decision,
+                category="knowledge_grounded_qa",
+                reason="knowledge_match",
+                budget_profile="knowledge",
+                use_knowledge=True,
+                main_model_used=False,
+            )
+        return decision
+
+    if decisions is None:
         return decision
 
     # Documents are used only when a stored one matches, so there is nothing to decide without a match.
@@ -605,6 +625,7 @@ def classify_request(
     privacy: Any | None = None,
     knowledge_matches: bool | None = None,
     decisions: Decisions | None = None,
+    parallel: int | None = None,
 ) -> RoutingDecision:
     """Classify a request by rules. Only a message no rule recognises is put to the main model, if *decisions* is given.
 
@@ -795,10 +816,16 @@ def classify_request(
         tool_route=tool_route,
         confidence=default_conf,
     )
+    effective_knowledge_matches = (
+        bool(knowledge_matches)
+        if parallel == 1
+        else (knowledge_available if knowledge_matches is None else knowledge_matches)
+    )
     return _apply_decisions(
         decision,
         request,
         forced_runtime=forced_runtime,
-        knowledge_matches=knowledge_available if knowledge_matches is None else knowledge_matches,
-        decisions=decisions,
+        knowledge_matches=effective_knowledge_matches,
+        decisions=None if parallel == 1 else decisions,
+        parallel=parallel,
     )

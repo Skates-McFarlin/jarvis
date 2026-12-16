@@ -7,7 +7,15 @@ from types import SimpleNamespace
 
 from jarvis.config import JarvisError, Mode
 from jarvis.memory import MAX_PENDING, Memory, new_prompt_session
-from jarvis.memory_suggest import Facts, MemorySuggester, parse_facts, suggest, trivial
+from jarvis.memory_suggest import (
+    IDLE_FLUSH_SECONDS,
+    Facts,
+    MemorySuggester,
+    has_durable_fact_cue,
+    parse_facts,
+    suggest,
+    trivial,
+)
 from jarvis.runtime import Result
 from jarvis.state import State
 
@@ -226,15 +234,23 @@ class ExtractionTest(unittest.TestCase):
             return SimpleNamespace(config=config(**memory), state=self.state, runtime=runtime,
                                    last_turn_untrusted=untrusted)
 
-        suggester = MemorySuggester()
-        suggester.schedule(turns(True), 1, USER, reply).join()
+        suggester = MemorySuggester(idle_seconds=60.0)
+        self.assertIsNone(suggester.schedule(turns(True), 1, USER, reply))
+        # Deferred: nothing runs until flushed.
+        self.assertEqual(len(runtime.calls), 0)
+        suggester.flush().join(5)
         self.assertNotIn("assistant_reply", runtime.calls[-1]["messages"][1]["content"])
-        suggester.schedule(turns(False), 1, USER, reply).join()
+
+        self.assertIsNone(suggester.schedule(turns(False), 1, USER, reply))
+        suggester.flush().join(5)
         self.assertIn("assistant_reply", runtime.calls[-1]["messages"][1]["content"])
+
         self.assertIsNone(suggester.schedule(turns(False, suggestions=False), 1, USER, reply))
         self.assertIsNone(suggester.schedule(turns(False), 1, "thanks!", reply))
+        self.assertIsNone(suggester.schedule(turns(False), 1, "What is the capital of France?", reply))
         canceled = Result(text="partial", finish_reason="stop", canceled=True)
         self.assertIsNone(suggester.schedule(turns(False), 1, USER, canceled))
+        self.assertIsNone(suggester.flush())
         self.assertEqual(len(runtime.calls), 2)
 
     def test_new_turn_cancels_a_running_pass(self):
@@ -249,16 +265,36 @@ class ExtractionTest(unittest.TestCase):
                               finish_reason="stop", canceled=cancel.is_set())
 
         notified = []
-        suggester = MemorySuggester()
+        suggester = MemorySuggester(idle_seconds=60.0)
         suggester.listeners.append(notified.append)
         turns = SimpleNamespace(config=config(), state=self.state, runtime=SlowRuntime(),
                                 last_turn_untrusted=True)
-        thread = suggester.schedule(turns, 1, USER, Result(text="ok", finish_reason="stop"))
+        suggester.schedule(turns, 1, USER, Result(text="ok", finish_reason="stop"))
+        thread = suggester.flush()
         self.assertTrue(started.wait(5))
         suggester.cancel()
         release.set()
         thread.join(5)
         self.assertEqual((notified, Memory(self.state).pending()), ([], []))
+
+    def test_lexical_pre_gate_filters_non_fact_turns_and_allows_durable_cues(self):
+        self.assertEqual(IDLE_FLUSH_SECONDS, 300.0)
+        for text in (
+            USER,
+            "My name is Robin and I live in Springfield.",
+            "Remember that I work in Eastern time.",
+            "Always reply in plain text without tables.",
+            "Never include greetings in draft emails.",
+            "Our product deadline is next month and our budget is fixed.",
+        ):
+            self.assertTrue(has_durable_fact_cue(text), text)
+        for text in (
+            "What is the capital of France?",
+            "How does binary search work in Python?",
+            "Explain the difference between TCP and UDP.",
+            "Convert 100 kilometers to miles.",
+        ):
+            self.assertFalse(has_durable_fact_cue(text), text)
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ def test_a_memory_suggestion_pass_holds_the_switch(rig):
     # The pass starts while its chat turn is active and outlives it.
     chat = rig.governor.begin_turn()
     rig.controller.memory_suggester.schedule(turns, 1, USER, Result(text="ok", finish_reason="stop"))
+    rig.controller.memory_suggester.flush()
     assert rig.runtime.started.wait(10)
     assert rig.switcher.request_switch(MODEL_ID_QWEN_9B).status == "queued"
     rig.governor.end_turn(chat)
