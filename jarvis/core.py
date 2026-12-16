@@ -283,6 +283,7 @@ class Core:
             reserved_output_tokens=mode_cfg.max_tokens,
             max_prompt_bytes=effective_max_prompt_bytes,
             profile=budget_profile,
+            max_prefill_tokens=self.config.effective_max_prefill_tokens,
         )
 
         # Estimate raw demands per bucket.
@@ -320,6 +321,7 @@ class Core:
                 or byte_size(bare_system) + note_bytes + byte_size(current) > allocator.max_prompt_bytes):
             raise JarvisError("Current request and explicit task state exceed the local prompt budget. Shorten them.")
 
+        cached_buckets = ("system", "history") if history else ()
         buckets = allocator.allocate(
             {
                 "system": base_system_tokens + record_tokens,
@@ -329,6 +331,7 @@ class Core:
                 "attachments": attachment_demand,
             },
             reserved_user_tokens=user_tokens,
+            cached_buckets=cached_buckets,
         )
 
         truncated_buckets: list[str] = []

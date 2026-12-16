@@ -348,10 +348,14 @@ class ContextBudgetAllocator:
         max_prompt_bytes: int | None = None,
         profile: str = "standard",
         max_knowledge_ratio: float | None = None,
+        max_prefill_tokens: int | None = None,
     ) -> None:
         self.context_limit = max(256, int(context_limit))
         self.reserved_output_tokens = max(1, min(int(reserved_output_tokens), self.context_limit - 64))
         self.profile = profile if profile in BUDGET_PROFILES else "standard"
+        self.max_prefill_tokens: int | None = (
+            int(max_prefill_tokens) if max_prefill_tokens is not None and int(max_prefill_tokens) > 0 else None
+        )
         context_available = max(64, self.context_limit - self.reserved_output_tokens - REPLY_PRIMING_TOKENS)
         if max_prompt_bytes is not None and max_prompt_bytes > 0:
             self.max_prompt_bytes = int(max_prompt_bytes)
@@ -392,30 +396,29 @@ class ContextBudgetAllocator:
             return None
         return max(64, min(pool, int(self.available_input_tokens * self.max_knowledge_ratio)))
 
-    def allocate(
+    def _allocate_subset(
         self,
-        demands: Mapping[str, int] | None = None,
-        *,
-        reserved_user_tokens: int = 0,
+        names: Sequence[str],
+        pool: int,
+        demands: Mapping[str, int] | None,
+        knowledge_cap: int | None,
     ) -> dict[str, int]:
-        """Allocate integer token budgets across all 5 buckets, redistributing unused capacity deterministically."""
-        pool = max(0, self.available_input_tokens - max(0, reserved_user_tokens))
         weights = BUDGET_PROFILES[self.profile]
-        knowledge_cap = self._knowledge_cap(pool)
+        total_weight = sum(weights[name] for name in names) or 1.0
+        name_set = frozenset(names)
+        priority = [name for name in REDISTRIBUTION_PRIORITY if name in name_set]
 
-        # Baseline proportional split.
-        buckets = {name: int(pool * weights[name]) for name in BUCKET_NAMES}
-        if knowledge_cap is not None and buckets["knowledge"] > knowledge_cap:
+        buckets = {name: int(pool * (weights[name] / total_weight)) for name in names}
+        if "knowledge" in name_set and knowledge_cap is not None and buckets["knowledge"] > knowledge_cap:
             excess = buckets["knowledge"] - knowledge_cap
             buckets["knowledge"] = knowledge_cap
-            # Redistribute excess proportionally to non-knowledge buckets.
-            other_names = [n for n in REDISTRIBUTION_PRIORITY if n != "knowledge"]
+            other_names = [n for n in priority if n != "knowledge"]
             other_weight = sum(weights[n] for n in other_names) or 1.0
             for n in other_names:
                 share = int(excess * (weights[n] / other_weight))
                 buckets[n] += share
         remainder = pool - sum(buckets.values())
-        for name in REDISTRIBUTION_PRIORITY:
+        for name in priority:
             if remainder <= 0:
                 break
             if name == "knowledge" and knowledge_cap is not None and buckets[name] >= knowledge_cap:
@@ -426,10 +429,9 @@ class ContextBudgetAllocator:
         if demands is None:
             return buckets
 
-        # Redistribute unused tokens from buckets whose demand is below their baseline share.
         surplus = 0
         deficits: dict[str, int] = {}
-        for name in BUCKET_NAMES:
+        for name in names:
             demand = max(0, int(demands.get(name, 0)))
             if name == "knowledge" and knowledge_cap is not None:
                 demand = min(demand, knowledge_cap)
@@ -440,7 +442,7 @@ class ContextBudgetAllocator:
                 deficits[name] = demand - buckets[name]
 
         if surplus > 0 and deficits:
-            for name in REDISTRIBUTION_PRIORITY:
+            for name in priority:
                 if surplus <= 0:
                     break
                 need = deficits.get(name, 0)
@@ -450,6 +452,32 @@ class ContextBudgetAllocator:
                     grant = min(surplus, need)
                     buckets[name] += grant
                     surplus -= grant
+
+        return buckets
+
+    def allocate(
+        self,
+        demands: Mapping[str, int] | None = None,
+        *,
+        reserved_user_tokens: int = 0,
+        cached_buckets: Sequence[str] = (),
+    ) -> dict[str, int]:
+        """Allocate integer token budgets across all 5 buckets, redistributing unused capacity deterministically.
+
+        When max_prefill_tokens is set, only uncached buckets (those not in cached_buckets) are capped so
+        warm KV-cached multi-turn history is never truncated by the uncached-prefill guardrail.
+        """
+        pool = max(0, self.available_input_tokens - max(0, reserved_user_tokens))
+        knowledge_cap = self._knowledge_cap(pool)
+        buckets = self._allocate_subset(BUCKET_NAMES, pool, demands, knowledge_cap)
+
+        if self.max_prefill_tokens is not None:
+            cached = frozenset(cached_buckets)
+            uncached_names = tuple(name for name in BUCKET_NAMES if name not in cached)
+            uncached_pool = max(0, self.max_prefill_tokens - max(0, reserved_user_tokens))
+            if uncached_names and sum(buckets[name] for name in uncached_names) > uncached_pool:
+                uncached_cap = min(knowledge_cap, uncached_pool) if knowledge_cap is not None else None
+                buckets.update(self._allocate_subset(uncached_names, uncached_pool, demands, uncached_cap))
 
         return buckets
 

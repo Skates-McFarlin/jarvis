@@ -682,17 +682,29 @@ class Llama(Runtime):
         return "/v1/chat/completions", body
 
     def choose(self, prompt, letters, *, cancel=None):
-        """Read the probabilities of the first token. No recovery is tried: the caller can do without an answer."""
+        """Read the probabilities of the first token. No recovery is tried: the caller can do without an answer.
+
+        Constrains sampling with a GBNF grammar so the sampled token is always a valid option letter. Leaves
+        post_sampling_probs unset because temperature=0 greedy sampling collapses post-sampling probabilities to
+        1.0/0.0; callers explicitly renormalize the pre-grammar top_logprobs over *letters*.
+        """
         mode = Mode(max_tokens=1, temperature=0, top_p=1, top_k=0)
         path, body = self.request([{"role": "user", "content": prompt}], "fast", mode)
-        body |= {"logprobs": True, "top_logprobs": 20}
+        grammar = "root ::= " + " | ".join(f'"{letter}"' for letter in letters)
+        body |= {"logprobs": True, "top_logprobs": 20, "grammar": grammar}
         result = self._exchange(path, body, None, False, None, None, cancel, False)
         if result.canceled or not result.first_token_logprobs:
             return None
         shares = {}
         for token in result.first_token_logprobs:
-            if (letter := token["token"].strip()) and len(letter) == 1 and letter in letters:
-                shares[letter] = shares.get(letter, 0.0) + math.exp(token["logprob"])
+            if (letter := str(token.get("token", "")).strip()) and len(letter) == 1 and letter in letters:
+                if token.get("logprob") is not None:
+                    prob = math.exp(token["logprob"])
+                elif token.get("prob") is not None:
+                    prob = float(token["prob"])
+                else:
+                    continue
+                shares[letter] = shares.get(letter, 0.0) + prob
         return shares
 
     def events(self, response):

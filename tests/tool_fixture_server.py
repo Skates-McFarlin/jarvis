@@ -97,7 +97,7 @@ def tool_server():
                     finish("length" if case == "truncated" else "tool_calls")
                 else:
                     raw = '{"action":' + json.dumps(name) + ',"arguments":' + raw_args + '}'
-                    if case == "two_envelopes":
+                    if case in {"two_envelopes", "multiple"}:
                         raw += raw
                     emit({"content": raw[:12]})
                     time.sleep(0.02)

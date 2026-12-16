@@ -69,5 +69,7 @@ class Decisions:
                 shares = self.runtime.choose(prompt, "AB", cancel=self.cancel) or {}
         except (JarvisError, OSError):
             return None
-        total = sum(shares.values())
-        return shares.get("B", 0.0) / total if total >= MIN_OPTION_SHARE else None
+        a = max(0.0, float(shares.get("A", 0.0)))
+        b = max(0.0, float(shares.get("B", 0.0)))
+        total = a + b
+        return b / total if total >= MIN_OPTION_SHARE else None

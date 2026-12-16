@@ -9,6 +9,9 @@ class JarvisError(Exception):
     """An actionable error for the CLI."""
 
 
+DEFAULT_CPU_MOE_MAX_PREFILL_TOKENS = 16384
+
+
 ROLES = {
     "marketing": "Draft copy grounded in the supplied recipient, product claims and contact status. "
                  "Give a copy-ready subject and body when asked. Flag missing claims or contact data.",
@@ -64,6 +67,17 @@ class Config:
     overlay: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=dict)
     skills: dict = field(default_factory=dict)
+    max_prefill_tokens: int | None = None
+
+    @property
+    def effective_max_prefill_tokens(self) -> int | None:
+        """Uncached prefill token guardrail, defaulting to 16384 for CPU-offloaded MoE profiles."""
+        if self.max_prefill_tokens is not None:
+            return self.max_prefill_tokens
+        n_cpu_moe = self.hardware.get("n_cpu_moe", 0) if isinstance(self.hardware, dict) else 0
+        if type(n_cpu_moe) is int and n_cpu_moe > 0:
+            return DEFAULT_CPU_MOE_MAX_PREFILL_TOKENS
+        return None
 
     def with_context(self, context: int) -> "Config":
         """The same settings for a context window of this many tokens, with prompts and replies that fit it."""
@@ -106,11 +120,16 @@ class Config:
             local.get("overlay", {}),
             local.get("hooks", {}),
             local.get("skills", {}),
+            scope.get("max_prefill_tokens"),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
         if min(config.context, config.timeout_seconds, config.max_prompt_bytes) <= 0 or config.max_history_pairs < 0:
             raise JarvisError("Set positive request limits and a nonnegative history limit in TOML.")
+        if config.max_prefill_tokens is not None and (
+            type(config.max_prefill_tokens) is not int or config.max_prefill_tokens <= 0
+        ):
+            raise JarvisError("Set [local] max_prefill_tokens to a positive integer in TOML.")
         if not isinstance(config.diagnostics.get("dump_requests", False), bool):
             raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
         if not isinstance(config.memory.get("suggestions", True), bool):

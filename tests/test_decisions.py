@@ -141,6 +141,76 @@ def test_llama_reads_the_probabilities_of_the_letters(tmp_path):
         server.server_close()
     assert shares == pytest.approx({"A": 0.2, "B": 0.7})
     assert len(bodies) == 1 and bodies[0]["max_tokens"] == 1 and bodies[0]["logprobs"] is True
+    assert bodies[0]["grammar"] == 'root ::= "A" | "B"'
+
+
+def test_llama_choose_sends_grammar_and_renormalizes_pre_and_post_sampling_probs(tmp_path):
+    bodies = []
+    responses = [
+        # Pre-grammar top_logprobs: combined A+B mass is 0.70 (< 0.99), with 0.30 on non-option tokens.
+        [
+            {"token": "B", "logprob": math.log(0.56)},
+            {"token": "The", "logprob": math.log(0.20)},
+            {"token": "A", "logprob": math.log(0.14)},
+            {"token": "Yes", "logprob": math.log(0.10)},
+        ],
+        # post_sampling_probs-style response: only A and B have non-zero mass (others null/masked).
+        [
+            {"token": "B", "logprob": math.log(0.96)},
+            {"token": "A", "logprob": math.log(0.04)},
+            {"token": "The", "logprob": None},
+        ],
+        # Pre-grammar top_logprobs below MIN_OPTION_SHARE (0.40 < 0.50) -> Decisions returns None.
+        [
+            {"token": "The", "logprob": math.log(0.60)},
+            {"token": "B", "logprob": math.log(0.30)},
+            {"token": "A", "logprob": math.log(0.10)},
+        ],
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"model_alias": "fixture"}')
+
+        def do_POST(self):
+            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            top = responses.pop(0)
+            chunk = {"choices": [{"index": 0, "delta": {"content": "B"}, "finish_reason": None,
+                                  "logprobs": {"content": [{"token": "B", "logprob": top[0]["logprob"],
+                                                            "top_logprobs": top}]}}]}
+            end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for part in (json.dumps(chunk), json.dumps(end), "[DONE]"):
+                self.wfile.write(f"data: {part}\n\n".encode())
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        config = Config.load(fixture_config(tmp_path, f"http://127.0.0.1:{server.server_port}"))
+        runtime = make_runtime(config, "llama")
+        decisions = Decisions(runtime)
+        pre_grammar_prob = decisions.deep("Evaluate these two rollout plans.")
+        post_sampling_prob = decisions.deep("Evaluate these two rollout plans.")
+        low_mass_prob = decisions.deep("Evaluate these two rollout plans.")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(bodies) == 3
+    for body in bodies:
+        assert body["grammar"] == 'root ::= "A" | "B"'
+        assert body["logprobs"] is True
+        assert body["max_tokens"] == 1
+    assert pre_grammar_prob == pytest.approx(0.56 / (0.56 + 0.14))
+    assert post_sampling_prob == pytest.approx(0.96)
+    assert low_mass_prob is None
 
 
 def test_single_slot_parallel_skips_hot_path_decisions_and_uses_knowledge_match():
