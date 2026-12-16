@@ -9,7 +9,7 @@ import pytest
 from jarvis.config import JarvisError
 from jarvis.entities import Entities, alias_key, lookup
 from jarvis.ledger import Ledger
-from jarvis.memory import Memory, new_prompt_session
+from jarvis.memory import Memory
 from jarvis.qml_bridge.workspace_vm import merge_view
 from jarvis.state import State
 
@@ -41,7 +41,6 @@ def batch(organizations=(), contacts=()):
 
 @pytest.fixture
 def setup(tmp_path: Path):
-    new_prompt_session()
     state = State(tmp_path / "jarvis.sqlite3", "proj")
     return state, Memory(state)
 

@@ -175,7 +175,7 @@ def test_memory_is_added_changed_and_forgotten_by_hand(window, qapp):
 
     def stored():
         with window.ctx.state.transaction("BEGIN") as db:
-            return memory.prompt_facts(db, frozen=True)
+            return {key: {"value": record["value"]} for key, record in memory.prompt_records(db).items()}
 
     assert not workspace.saveMemory("product.name", "  ")
     assert workspace.saveMemory("product.name", "Examplia")

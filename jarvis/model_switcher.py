@@ -21,7 +21,6 @@ from .config import Config, JarvisError
 from .context_budget import ContextBudgetAllocator, ContextBudgetPlan
 from .errors import StructuredError, classify_error, classify_runtime_failure
 from .hardware_probe import HardwareProfile, probe_hardware
-from .memory import new_prompt_session
 from .model_registry import (
     MemoryFitEstimate,
     ModelCapabilities,
@@ -936,8 +935,6 @@ class ModelSwitcher:
         if self._governor is not None and hasattr(self._governor, "set_server_context"):
             self._governor.set_server_context(profile.tuning.context_length)
         self._running_profile = profile
-        # The reloaded model has an empty prompt cache, so memory accepted since the last load can join prompts.
-        new_prompt_session()
         if self._config is not None:
             self._config = profile.apply_to_config(self._config)
             if self._on_config_updated is not None:

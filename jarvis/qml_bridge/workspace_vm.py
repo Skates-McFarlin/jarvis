@@ -832,7 +832,7 @@ class WorkspaceVM(QObject):
             return
         try:
             Memory(self._context.state).accept(int(suggestion_id), value.strip() or None)
-            message, tone = "Saved to memory. Jarvis uses it from the next session.", "info"
+            message, tone = "Saved to memory. Jarvis uses it from your next message.", "info"
             self._compare_entities()
         except JarvisError as exc:
             message, tone = str(exc), "warning"

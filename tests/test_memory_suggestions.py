@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from jarvis.config import JarvisError, Mode
-from jarvis.memory import MAX_PENDING, Memory, capture_turn, new_prompt_session
+from jarvis.memory import MAX_PENDING, Memory, capture_turn
 from jarvis.memory_suggest import (
     IDLE_FLUSH_SECONDS,
     Facts,
@@ -59,16 +59,15 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         self.state = State(Path(self.temp.name) / "state.db", "demo")
         self.memory = Memory(self.state)
         self.chat = {number: chat_turn(self.state, f"Turn {number}: {USER}") for number in range(1, 4)}
-        new_prompt_session()
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def records(self, frozen=False):
+    def records(self):
         with self.state.transaction("BEGIN") as db:
-            return self.memory.prompt_records(db, frozen=frozen)
+            return self.memory.prompt_records(db)
 
-    def test_pending_suggestion_stays_out_of_prompts_until_next_session(self):
+    def test_pending_suggestion_stays_out_of_prompts_until_accepted(self):
         staged = self.memory.propose_fact("project.name", "The project is called Quillmoor.", self.chat[1],
                                           quote="Our project is called Quillmoor")
         self.assertEqual(staged["status"], "pending")
@@ -76,17 +75,9 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         self.assertEqual([row["key"] for row in self.memory.pending()], ["project.name"])
 
         accepted = self.memory.accept(staged["id"])
-        self.assertEqual(accepted["applies"], "next_session")
+        self.assertEqual(accepted["applies"], "next_turn")
         self.assertEqual(self.memory.pending(), [])
-        self.assertIn("project.name", self.records())
-        self.assertNotIn("project.name", self.records(frozen=True))
-
-        new_prompt_session()
-        self.assertEqual(self.records(frozen=True)["project.name"]["value"], "The project is called Quillmoor.")
-
-    def test_manual_edits_still_apply_at_once(self):
-        self.memory.edit("product.name", "Examplia", "user edit")
-        self.assertEqual(self.records(frozen=True)["product.name"]["value"], "Examplia")
+        self.assertEqual(self.records()["project.name"]["value"], "The project is called Quillmoor.")
 
     def test_edited_acceptance_and_dismissal(self):
         first = self.memory.propose_fact("preference.reply_style", "Prefers short replies.", self.chat[1])
@@ -128,10 +119,6 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         records = self.records()
         self.assertNotIn("project.name", records)
         self.assertEqual(records["project.title"]["value"], "Brackenfold")
-        # Both revisions wait for the next session, so this session's prompt keeps the old fact.
-        frozen = self.records(frozen=True)
-        self.assertEqual(frozen["project.name"]["value"], "Quillmoor")
-        self.assertNotIn("project.title", frozen)
 
     def test_queue_is_capped_and_stale_items_expire(self):
         for index in range(MAX_PENDING + 3):
@@ -167,11 +154,6 @@ class MemorySuggestionStoreTest(unittest.TestCase):
         memory.propose_fact("project.name", "Quillmoor", chat_turn(memory.state))
         self.assertEqual(memory.pending()[0]["conflicts"], [])
 
-    def test_prompt_facts_leave_out_source_and_revision(self):
-        self.memory.edit("project.name", "Quillmoor", "chat 4, 2026-12-11 09:30")
-        with self.state.transaction("BEGIN") as db:
-            self.assertEqual(self.memory.prompt_facts(db), {"project.name": {"value": "Quillmoor"}})
-
     def test_suggestions_are_kept_per_project(self):
         self.memory.propose_fact("project.name", "Quillmoor", self.chat[1])
         self.assertEqual(Memory(State(self.state.path, "other")).pending(), [])
@@ -183,7 +165,6 @@ class ExtractionTest(unittest.TestCase):
         self.state = State(Path(self.temp.name) / "state.db", "demo")
         for task_id in (1, 7):
             chat_turn(self.state, USER, task_id)
-        new_prompt_session()
 
     def tearDown(self):
         self.temp.cleanup()

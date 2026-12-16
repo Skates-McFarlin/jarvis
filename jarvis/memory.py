@@ -1,8 +1,7 @@
 """Sprint memory stores only explicitly staged objective facts, user edits and suggestions the user accepted.
 
-Suggested facts wait in memory_suggestions until the user accepts them. A fact accepted in this
-prompt session enters the durable memory block only in the next session, so the cached system
-prefix stays the same for the rest of this one.
+Suggested facts wait in memory_suggestions until the user accepts them. Saved facts reach a prompt only by the
+per-turn lookup in fact_search.py, after the user's message, so a fact applies from the next turn.
 
 Every assertion and suggestion points to the episode it came from: a chat turn, an email, a file or the
 user's own edit. An episode keeps a reference to the source and a hash of its content when it was captured,
@@ -18,7 +17,6 @@ import re
 from collections import defaultdict
 from datetime import date, datetime, time, timezone
 from pathlib import Path
-from uuid import uuid4
 
 from .config import JarvisError
 from .decisions import CONFLICT
@@ -31,7 +29,6 @@ MAX_COMPARED = 5  # Saved facts the main model compares with a new one.
 PENDING_DAYS = 14
 SOURCE_BYTES = 512
 EPISODE_KINDS = ("turn", "email", "file", "edit")
-_prompt_session = uuid4().hex
 # ref is a turn id, a Fastmail message id, a file path, or for an edit the user's note.
 EPISODES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS episodes (
@@ -279,17 +276,6 @@ def parse_when(text, *, end_of_day=False):
     return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def prompt_session():
-    return _prompt_session
-
-
-def new_prompt_session():
-    """Start a new prompt session, as after a model switch, so accepted facts enter the next prompt."""
-    global _prompt_session
-    _prompt_session = uuid4().hex
-    return _prompt_session
-
-
 def fact_words(key, value):
     return set(re.findall(r"[a-z0-9_]{2,}", f"{key} {value}".lower()))
 
@@ -482,7 +468,7 @@ class Memory:
         return rows
 
     def accept(self, suggestion_id, value=None):
-        """Save a pending suggestion, edited if *value* is given. It enters prompts from the next session."""
+        """Save a pending suggestion, edited if *value* is given. The next turn's lookup can find it."""
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             row = db.execute("SELECT * FROM memory_suggestions WHERE id=? AND project=?",
                              (suggestion_id, self.state.project)).fetchone()
@@ -494,10 +480,10 @@ class Memory:
             if row["replaces_key"] and row["replaces_key"] != row["key"]:
                 ids.append(self._insert(db, row["replaces_key"], None, row["episode_id"]))
             db.execute("""UPDATE memory_suggestions SET status='accepted',value=?,decided_at=CURRENT_TIMESTAMP,
-                          prompt_session=?,assertion_ids=? WHERE id=?""",
-                       (value, _prompt_session, json.dumps(ids), row["id"]))
+                          assertion_ids=? WHERE id=?""",
+                       (value, json.dumps(ids), row["id"]))
             return {"id": row["id"], "key": row["key"], "value": value, "revisions": ids,
-                    "replaces_key": row["replaces_key"], "applies": "next_session"}
+                    "replaces_key": row["replaces_key"], "applies": "next_turn"}
 
     def dismiss(self, suggestion_id):
         with self.state.transaction("BEGIN IMMEDIATE") as db:
@@ -552,15 +538,6 @@ class Memory:
             return {"revision": row_id, "key": key, "value": value, "source": source.strip(), "episode_id": episode,
                     "valid_from": since, "entity_id": entity_id, "entity": name}
 
-    def deferred_revisions(self, db):
-        """Assertion ids from suggestions accepted in this prompt session, kept out of its prompts."""
-        ids = set()
-        for (raw,) in db.execute("""SELECT assertion_ids FROM memory_suggestions
-                                    WHERE project=? AND status='accepted' AND prompt_session=?""",
-                                 (self.state.project, _prompt_session)):
-            ids.update(json.loads(raw))
-        return ids
-
     def resolve(self, db, *, history=False, exclude=(), as_of=None):
         """Each key's fact as of a moment, by default now: active, forgotten or in conflict.
 
@@ -607,15 +584,6 @@ class Memory:
             result[key] = current
         return result
 
-    def prompt_facts(self, db, *, frozen=False):
-        """prompt_records for the system prompt: each fact's value only, or its conflict status.
-
-        A source carries a date and time and a revision is a row id. Neither helps the model answer, and
-        both cost prompt tokens on every turn.
-        """
-        return {key: {"value": record["value"]} if "value" in record else record
-                for key, record in self.prompt_records(db, frozen=frozen).items()}
-
     def explain(self, key, *, as_of=None):
         """Why Jarvis holds *key*: each row in force for it, with its episode opened to the exact source.
 
@@ -634,10 +602,10 @@ class Memory:
                                 **open_episode(db, episode, key)})
         return {"key": key, "status": item["status"], "sources": sources}
 
-    def prompt_records(self, db, *, frozen=False):
-        """Active facts by key. *frozen* leaves out facts accepted in this prompt session."""
+    def prompt_records(self, db):
+        """Active facts by key, and keys in conflict."""
         records = {}
-        for key, item in self.resolve(db, exclude=self.deferred_revisions(db) if frozen else ()).items():
+        for key, item in self.resolve(db).items():
             if item["status"] == "active":
                 latest = item["sources"][-1]
                 records[key] = {"value": latest["value"], "source": latest["source"], "revision": latest["id"]}

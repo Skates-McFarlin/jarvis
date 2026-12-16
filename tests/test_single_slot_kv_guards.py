@@ -14,7 +14,7 @@ import pytest
 
 from jarvis.config import Config, Mode
 from jarvis.decisions import CONFLICT
-from jarvis.memory import Memory, new_prompt_session
+from jarvis.memory import Memory
 from jarvis.memory_suggest import IDLE_FLUSH_SECONDS, MemorySuggester
 from jarvis.runtime import Result, make_runtime
 from jarvis.runtime_controller import RuntimeController
@@ -142,7 +142,6 @@ class _RecordingLlamaServer:
 def test_twenty_non_fact_turns_zero_memory_calls_single_props_and_zero_hot_path_choose(tmp_path):
     """Across 20 non-fact Q&A turns: 0 memory_suggest LLM calls, <= 1 GET /props, 0 Llama.choose() calls."""
     assert len(NON_FACT_QA_TURNS) == 20
-    new_prompt_session()
     server = _RecordingLlamaServer(required_key="launch-key-1")
     try:
         cfg = Config.load(fixture_config(tmp_path, server.url))
@@ -256,7 +255,6 @@ def _suggest_cfg():
 
 def test_fact_turn_deferred_until_conversation_switch_and_keeps_conflict_check(tmp_path):
     """Eligible turns do not run immediately; conversation switch flushes them and preserves decisions.conflict()."""
-    new_prompt_session()
     state = State(tmp_path / "state.db", "demo")
     Memory(state).edit("preference.tone", "Prefers long detailed replies with bullet lists.", "user edit")
     runtime = _FakeSuggestRuntime(
@@ -284,7 +282,6 @@ def test_fact_turn_deferred_until_conversation_switch_and_keeps_conflict_check(t
 
 def test_fact_turn_flushes_on_idle_timeout_and_cancels_when_new_turn_starts(tmp_path):
     """Idle timer flushes queued turns after timeout, unless canceled by a new turn starting first."""
-    new_prompt_session()
     state = State(tmp_path / "state.db", "demo")
     runtime = _FakeSuggestRuntime(
         _facts_json(("project.name", "The project is called Quillmoor.", "Our project is called Quillmoor", None))
@@ -311,7 +308,6 @@ def test_fact_turn_flushes_on_idle_timeout_and_cancels_when_new_turn_starts(tmp_
 
 def test_fact_turn_flushes_on_clean_controller_shutdown(tmp_path):
     """RuntimeController.shutdown() flushes queued eligible turns cleanly."""
-    new_prompt_session()
     state = State(tmp_path / "state.db", "demo")
     runtime = _FakeSuggestRuntime(
         _facts_json(("project.name", "The project is called Quillmoor.", "Our project is called Quillmoor", None))

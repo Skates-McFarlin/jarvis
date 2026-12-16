@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from jarvis.config import JarvisError
-from jarvis.memory import Memory, capture, capture_turn, content_hash, new_prompt_session
+from jarvis.memory import Memory, capture, capture_turn, content_hash
 from jarvis.qml_bridge.workspace_vm import explanation_view
 from jarvis.state import State
 
@@ -17,7 +17,6 @@ USER = "Remember that our project is called Quillmoor."
 
 @pytest.fixture
 def setup(tmp_path: Path):
-    new_prompt_session()
     state = State(tmp_path / "jarvis.sqlite3", "proj")
     return state, Memory(state)
 

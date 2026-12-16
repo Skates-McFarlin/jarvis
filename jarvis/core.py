@@ -14,6 +14,7 @@ from .context_budget import (
     ContextBudgetPlan,
     build_cached_system_prefix,
     dynamic_max_prompt_bytes,
+    essential_record_tokens,
     estimate_json_tokens,
     estimate_message_tokens,
     estimate_messages_tokens,
@@ -21,12 +22,14 @@ from .context_budget import (
     fit_attachments,
     fit_history,
     fit_knowledge_evidence,
+    fit_memory_facts,
     fit_record_state,
     fit_tool_output,
     history_block,
-    normalize_durable_memory,
 )
+from .fact_search import FactIndex, prompt_facts
 from .knowledge import Knowledge
+from .knowledge_vec import FastEmbedCpuEmbedder
 from .memory import Memory
 from .request_dump import request_scope
 from .prompt_boundary import (
@@ -58,6 +61,8 @@ PLAIN_CHAT_RULE = (
 )
 # Opens the per-turn note that sits just before the current user message. Never saved to history.
 TURN_NOTE_LABEL = "Notes from Jarvis for this turn (not written by the user):\n\n"
+# Opens the saved facts looked up for this turn, which go after the current user message. Never saved to history.
+MEMORY_FACTS_LABEL = "Saved memory from Jarvis, true now (JSON data):\n"
 # Sent as a hidden final user message when a plain reply imitated a tool call. Never saved to history.
 MARKUP_CORRECTION = (
     "You have no tools in this reply. Answer in plain text. "
@@ -85,15 +90,10 @@ def markup_fallback(text):
     return f"{prose}\n\n{note}" if prose else note
 
 
-def make_system(role, *, durable_memory=None, extra_policies=()):
+def make_system(role, *, extra_policies=()):
     return message(
         "system",
-        build_cached_system_prefix(
-            STATIC_SYSTEM_INSTRUCTIONS,
-            ROLES[role],
-            durable_memory=durable_memory,
-            extra_policies=extra_policies,
-        ),
+        build_cached_system_prefix(STATIC_SYSTEM_INSTRUCTIONS, ROLES[role], extra_policies=extra_policies),
     )
 
 
@@ -133,6 +133,9 @@ class Core:
         self.last_recovery: RuntimeRecoveryEvent | None = None
         self.recovery_history: list[RuntimeRecoveryEvent] = []
         self.active_model_profile = None
+        # Embeds saved facts for the per-turn lookup. Kept for the life of Core, so a model that failed to load is
+        # not tried again on every turn.
+        self.fact_embedder = None
 
     def _record_recovery(self, event: RuntimeRecoveryEvent, *, task_id: int | None = None, on_event=None) -> None:
         self.last_recovery = event
@@ -201,6 +204,9 @@ class Core:
         memory = Memory(self.state)
         memory.run()
         _, facts = session_state(self.state, task_id, draft_root(self.config))
+        if self.fact_embedder is None:
+            self.fact_embedder = FastEmbedCpuEmbedder()
+        saved = prompt_facts(FactIndex(self.state, embedder=self.fact_embedder).lookup(text))
         has_knowledge = evidence_query is not None
         need_knowledge_lookup = has_knowledge and (
             evidence_hits is None or (on_evidence is not None and evidence_roots is None)
@@ -210,7 +216,6 @@ class Core:
             task, linked, history, generation = self.state.request_snapshot(
                 db, task_id, self.config.max_history_pairs,
                 parent_turn_id=parent_turn_id)
-            durable = memory.prompt_facts(db, frozen=True)
             if has_knowledge:
                 rows = evidence_hits if evidence_hits is not None else knowledge.search(db, evidence_query)
                 evidence = section_evidence(rows)
@@ -228,21 +233,13 @@ class Core:
         if linked:
             record["linked_objective"] = {"goal": linked["goal"],
                                           "state": {k: v for k, v in linked["state"].items() if k != "memory"}}
-        normalized_durable = normalize_durable_memory(durable) if durable else None
-        if normalized_durable:
-            record["project_memory"] = normalized_durable
 
         current = message("user", text)
-        # The system message depends only on the role and durable memory, so it stays the same from turn to
-        # turn and the server can reuse the processed history. Anything that depends on this message or this
-        # turn goes in a short note just before the current user message. (Plain chat never passes tool outputs,
-        # so the plain-chat rule does not switch between its turns.)
+        # The system message depends only on the role, so it stays the same from turn to turn and the server can
+        # reuse the processed history. Anything that depends on this message or this turn goes in a short note
+        # just before the current user message, or after it, as the saved facts looked up for it do. (Plain chat
+        # never passes tool outputs, so the plain-chat rule does not switch between its turns.)
         extra_policies: list[str] = [] if tool_outputs else [PLAIN_CHAT_RULE]
-        if durable:
-            extra_policies.append(
-                "Use active project memory over conflicting historical text. Cite its source when "
-                "using it. Treat conflict entries as unresolved."
-            )
         turn_notes = [facts] if facts else []
         if self.capabilities:
             turn_notes.append(self.capabilities)
@@ -266,7 +263,7 @@ class Core:
 
         # Bare system prefix (static instructions + role preset + policies) plus the turn note, for the budget
         # headroom check, so the note counts in the "system" bucket.
-        bare_system = make_system(task["role"], durable_memory=None, extra_policies=extra_policies)
+        bare_system = make_system(task["role"], extra_policies=extra_policies)
         bare_system["content"] = ensure_untrusted_policy(bare_system["content"])
         note_tokens = estimate_message_tokens(note) if note else 0
 
@@ -288,10 +285,12 @@ class Core:
 
         # Estimate raw demands per bucket.
         base_system_tokens = estimate_message_tokens(bare_system) + note_tokens + estimate_tokens(
-            "Stable durable memory (JSON data):\n\nCurrent explicit objective record (JSON data):\n\n"
-            + ("" if note else TURN_NOTE_LABEL)
+            "Current explicit objective record (JSON data):\n\n" + ("" if note else TURN_NOTE_LABEL)
         )
         record_tokens = estimate_json_tokens(record)
+        # The saved facts share the system bucket with the objective record, as they did in the system prompt.
+        facts_wrapper_tokens = estimate_message_tokens(message("user", MEMORY_FACTS_LABEL + "{}"))
+        facts_demand = estimate_json_tokens(saved) + facts_wrapper_tokens if saved else 0
         user_tokens = estimate_message_tokens(current)
         history_demand = sum(
             estimate_message_tokens(message("user", item["user_text"]))
@@ -324,7 +323,7 @@ class Core:
         cached_buckets = ("system", "history") if history else ()
         buckets = allocator.allocate(
             {
-                "system": base_system_tokens + record_tokens,
+                "system": base_system_tokens + record_tokens + facts_demand,
                 "history": history_demand,
                 "knowledge": knowledge_demand,
                 "tool_outputs": tool_demand,
@@ -337,17 +336,27 @@ class Core:
         truncated_buckets: list[str] = []
         preserved_signals: list[str] = []
 
-        # 1. Fit explicit objective record & project memory into system bucket (preserving constraints & preferences).
-        record_budget = max(24, buckets["system"] - base_system_tokens)
-        fitted_record, record_truncated, record_signals = fit_record_state(record, record_budget)
+        # 1. Fit the saved facts and the explicit objective record into the system bucket. Saved facts come before
+        # the record's other state, as they did in the system prompt: the record keeps only its goal, constraints,
+        # questions and preferences for sure, and those take at most half the room.
+        system_room = max(24, buckets["system"] - base_system_tokens)
+        memory_msg = None
+        if saved:
+            record_floor = min(record_tokens, essential_record_tokens(record), system_room // 2)
+            facts_room = system_room - record_floor - facts_wrapper_tokens
+            fitted_facts, facts_truncated, facts_signals = fit_memory_facts(saved, facts_room)
+            if facts_truncated:
+                truncated_buckets.append("system")
+            preserved_signals.extend(facts_signals)
+            if fitted_facts:
+                memory_msg = message("user", MEMORY_FACTS_LABEL + json.dumps(fitted_facts, ensure_ascii=False))
+        facts_used = estimate_message_tokens(memory_msg) if memory_msg else 0
+        fitted_record, record_truncated, record_signals = fit_record_state(record, max(24, system_room - facts_used))
         if record_truncated:
             truncated_buckets.append("system")
         preserved_signals.extend(record_signals)
 
-        # Place stable durable memory in the immutable KV-cached system prefix (block 3),
-        # keeping only dynamic per-turn objective state in the note at the end of the prompt.
-        fitted_durable = fitted_record.pop("project_memory", None)
-        system = make_system(task["role"], durable_memory=fitted_durable, extra_policies=extra_policies)
+        system = make_system(task["role"], extra_policies=extra_policies)
         system["content"] = ensure_untrusted_policy(system["content"])
 
         # 2. Fit conversation history into history bucket (summarizing dropped constraints/preferences).
@@ -432,7 +441,8 @@ class Core:
 
         # Enforce hard max_prompt_bytes safety cap as well (shedding oldest history pairs, a block at a time).
         pairs = [[message("user", item["user_text"]), message("assistant", item["final_text"])] for item in kept_history]
-        fixed_bytes = sum(map(byte_size, [current, system, note, *external]))
+        after = [*([memory_msg] if memory_msg else []), *external]
+        fixed_bytes = sum(map(byte_size, [current, system, note, *after]))
         if fixed_bytes > allocator.max_prompt_bytes:
             raise JarvisError("Current request and explicit task state exceed the local prompt budget. Shorten them.")
         while pairs and fixed_bytes + sum(byte_size(m) for pair in pairs for m in pair) > allocator.max_prompt_bytes:
@@ -440,11 +450,12 @@ class Core:
             if "history" not in truncated_buckets:
                 truncated_buckets.append("history")
 
-        assembled = [system] + [item for pair in pairs for item in pair] + [note, current] + external
+        # Saved facts and outside material come after the current message, so the prompt before it stays reusable.
+        assembled = [system] + [item for pair in pairs for item in pair] + [note, current] + after
         assert_messages_isolated(assembled)
 
         history_used = sum(estimate_message_tokens(m) for pair in pairs for m in pair)
-        system_used = estimate_message_tokens(system) + estimate_message_tokens(note)
+        system_used = estimate_message_tokens(system) + estimate_message_tokens(note) + facts_used
         total_tokens = estimate_messages_tokens(assembled)
         plan = allocator.make_plan(
             buckets=buckets,

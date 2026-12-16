@@ -11,7 +11,7 @@ import pytest
 
 from jarvis.config import Config, JarvisError
 from jarvis.decisions import CONFLICT, DEEP, DOCUMENTS, Decisions
-from jarvis.memory import Memory, capture, new_prompt_session
+from jarvis.memory import Memory, capture
 from jarvis.routing import _apply_decisions, classify_request
 from jarvis.runtime import make_runtime
 from jarvis.state import State
@@ -92,7 +92,6 @@ def test_settings_and_backends_without_probabilities_turn_decisions_off():
 
 
 def test_contradicted_facts_are_flagged_and_a_stopped_model_is_asked_once(tmp_path):
-    new_prompt_session()
     memory = Memory(State(tmp_path / "state.db", "demo"))
     memory.edit("preference.tone", "Prefers a formal tone.", "user edit")
     memory.edit("preference.length", "Prefers short replies.", "user edit")

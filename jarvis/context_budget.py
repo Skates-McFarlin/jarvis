@@ -797,6 +797,57 @@ def fit_knowledge_evidence(
     return fitted, truncated
 
 
+def essential_record_tokens(record: Mapping[str, Any]) -> int:
+    """Size of what fit_record_state keeps last: the goal and the state's constraints, questions and preferences."""
+    state = record.get("state")
+    kept = {k: v for k, v in state.items() if k in _PRESERVED_STATE_KEYS} if isinstance(state, Mapping) else {}
+    return estimate_json_tokens({"goal": record.get("goal", ""), "state": kept})
+
+
+def fit_memory_facts(
+    facts: Mapping[str, Any],
+    max_tokens: int,
+) -> tuple[dict[str, Any], bool, tuple[str, ...]]:
+    """Fit looked-up memory facts, given most needed first, into max_tokens.
+
+    A fact is a value, or a mapping with a "value". Facts that fit whole are placed first, in order, so a large one
+    never crowds out smaller ones below it. Each one left over is then condensed into the room that remains, marked
+    "[truncated]" as fit_record_state marks condensed memory, or left out if even that does not fit. The result
+    keeps the given order. Returns the facts kept, whether any was cut or left out, and the signals the kept ones
+    carry (preferences and constraints, as fit_record_state names them).
+    """
+    fitted: dict[str, Any] = {}
+    for key, fact in facts.items():
+        if estimate_json_tokens({**fitted, key: fact}) <= max_tokens:
+            fitted[key] = fact
+    truncated = len(fitted) < len(facts)
+    for key, fact in facts.items():
+        if key in fitted:
+            continue
+        text = str(fact.get("value", "") if isinstance(fact, Mapping) else fact)
+        room = max_tokens - estimate_json_tokens({**fitted, key: {**fact, "value": ""} if isinstance(fact, Mapping)
+                                                  else ""})
+        if room < 8:
+            continue
+
+        def wrap(short: str, key: str = key, fact: Any = fact) -> dict[str, Any]:
+            return {**fitted, key: {**fact, "value": short} if isinstance(fact, Mapping) else short}
+
+        entry, tokens = _fit_text(text, room, max_tokens, wrap, query="")
+        short = entry[key]["value"] if isinstance(fact, Mapping) else entry[key]
+        if tokens <= max_tokens and short.replace("[truncated]", "").strip():
+            fitted = entry
+    fitted = {key: fitted[key] for key in facts if key in fitted}
+    signals = []
+    for key in fitted:
+        key_l = key.lower()
+        if "preference" in key_l or "tone" in key_l or "style" in key_l:
+            signals.append("user_preferences")
+        if "constraint" in key_l:
+            signals.append("unresolved_constraints")
+    return fitted, truncated, tuple(dict.fromkeys(signals))
+
+
 def fit_tool_output(
     source_dict: Mapping[str, Any],
     max_tokens: int,
