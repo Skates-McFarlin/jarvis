@@ -125,8 +125,17 @@ class WorkspaceList(Strict):
 
 
 class WorkspaceSearch(Strict):
-    query: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+    query: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     path: Location = "."
+    regex: bool = False
+    glob: Annotated[str, StringConstraints(min_length=1, max_length=120)] | None = None
+    limit: int = Field(default=9, ge=1, le=30)
+
+
+class WorkspaceFind(Strict):
+    pattern: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    path: Location = "."
+    limit: int = Field(default=40, ge=1, le=100)
 
 
 class WorkspaceRead(Strict):
@@ -139,29 +148,115 @@ class WorkspaceDiff(Strict):
     path: Location
 
 
-class WorkspaceHunk(Strict):
-    path: Location
-    before: Annotated[str, StringConstraints(min_length=1, max_length=1800)]
-    after: Annotated[str, StringConstraints(max_length=1800)]
+# Estimated tokens per character of text in a JSON-encoded plan. estimate_tokens of 1,452 JSON-encoded pieces of
+# 1,800 characters of this project's Python and Markdown came to 0.34 per character at the median, 0.52 at the
+# 99th percentile and 0.61 at most. Text denser than this, such as long runs of digits or emoji, can still overrun.
+PLAN_TOKENS_PER_CHAR = 0.55
 
 
-class WorkspaceCreate(Strict):
-    path: Location
-    content: Annotated[str, StringConstraints(max_length=16384)]
+@dataclass(frozen=True)
+class PlanLimits:
+    """The largest workspace_plan for one context size. reply_tokens is what a plan at every limit can need."""
+    summary: int
+    edits: int
+    edit_chars: int  # Each of before and after.
+    creates: int
+    create_chars: int
+    deletes: int
+    checks: int  # Commands in each of run_checks and manual_checks.
+    check_args: int
+    arg_chars: int
+    path_chars: int = 160
+
+    def maximum(self, text=lambda size: "x" * size):
+        """A plan at every limit. text(size) gives each string."""
+        command = [text(self.arg_chars) for _ in range(self.check_args)]
+        return {
+            "summary": text(self.summary),
+            "edits": [{"path": text(self.path_chars), "before": text(self.edit_chars), "after": text(self.edit_chars)}
+                      for _ in range(self.edits)],
+            "creates": [{"path": text(self.path_chars), "content": text(self.create_chars)}
+                        for _ in range(self.creates)],
+            "deletes": [text(self.path_chars) for _ in range(self.deletes)],
+            "python_source_check": False,
+            "run_checks": [list(command) for _ in range(self.checks)],
+            "manual_checks": [list(command) for _ in range(self.checks)],
+        }
+
+    @property
+    def reply_tokens(self):
+        from .context_budget import estimate_tokens
+
+        def envelope(plan):
+            return json.dumps({"action": "workspace_plan", "arguments": plan}, ensure_ascii=False,
+                              separators=(",", ":"))
+        chars = len(envelope(self.maximum())) - len(envelope(self.maximum(lambda _: "")))
+        return estimate_tokens(envelope(self.maximum(lambda _: ""))) + int(chars * PLAN_TOKENS_PER_CHAR + 0.999)
+
+    def describe(self):
+        return (f"at most {self.edits} edits with before and after of up to {self.edit_chars:,} characters each, "
+                f"{self.creates} new files of up to {self.create_chars:,} characters, {self.deletes} deletes, "
+                f"paths of up to {self.path_chars} characters and {self.checks} commands in each check list")
+
+    @property
+    def schema(self):
+        return _plan_schema(self)
 
 
-class WorkspacePlan(Strict):
-    summary: Annotated[str, StringConstraints(min_length=1, max_length=400)]
-    edits: list[WorkspaceHunk] = Field(default_factory=list, max_length=8)
-    creates: list[WorkspaceCreate] = Field(default_factory=list, max_length=6)
-    deletes: list[Location] = Field(default_factory=list, max_length=6)
-    python_source_check: bool = False
-    run_checks: list[list[Annotated[str, StringConstraints(min_length=1, max_length=180)]]] = Field(
-        default_factory=list, max_length=3
-    )
-    manual_checks: list[list[Annotated[str, StringConstraints(min_length=1, max_length=180)]]] = Field(
-        default_factory=list, max_length=3
-    )
+# Smallest context first. Each tier's plan, with a prompt fitted to leave room for it, fits its context.
+PLAN_TIERS = (
+    (0, PlanLimits(summary=160, edits=2, edit_chars=250, creates=1, create_chars=300, deletes=1,
+                   checks=1, check_args=6, arg_chars=50, path_chars=120)),
+    (8192, PlanLimits(summary=300, edits=3, edit_chars=500, creates=1, create_chars=1000, deletes=2,
+                      checks=2, check_args=6, arg_chars=60)),
+    (16384, PlanLimits(summary=400, edits=6, edit_chars=600, creates=2, create_chars=1200, deletes=4,
+                       checks=3, check_args=8, arg_chars=60)),
+    (24576, PlanLimits(summary=400, edits=6, edit_chars=1000, creates=2, create_chars=3000, deletes=6,
+                       checks=3, check_args=8, arg_chars=60)),
+    (49152, PlanLimits(summary=400, edits=8, edit_chars=1800, creates=4, create_chars=6000, deletes=6,
+                       checks=3, check_args=12, arg_chars=120, path_chars=240)),
+)
+
+
+def plan_limits(context):
+    """The workspace_plan limits for a model context of *context* tokens."""
+    return next(limits for floor, limits in reversed(PLAN_TIERS) if (context or 0) >= floor)
+
+
+_PLAN_SCHEMAS = {}
+
+
+def _plan_schema(limits):
+    if limits in _PLAN_SCHEMAS:
+        return _PLAN_SCHEMAS[limits]
+    place = Annotated[str, StringConstraints(min_length=1, max_length=limits.path_chars)]
+    argument = Annotated[str, StringConstraints(min_length=1, max_length=limits.arg_chars)]
+    command = Annotated[list[argument], Field(min_length=1, max_length=limits.check_args)]
+
+    class WorkspaceHunk(Strict):
+        path: place
+        before: Annotated[str, StringConstraints(min_length=1, max_length=limits.edit_chars)]
+        after: Annotated[str, StringConstraints(max_length=limits.edit_chars)]
+
+    class WorkspaceCreate(Strict):
+        path: place
+        content: Annotated[str, StringConstraints(max_length=limits.create_chars)]
+
+    class WorkspacePlan(Strict):
+        summary: Annotated[str, StringConstraints(min_length=1, max_length=limits.summary)]
+        edits: list[WorkspaceHunk] = Field(default_factory=list, max_length=limits.edits)
+        creates: list[WorkspaceCreate] = Field(default_factory=list, max_length=limits.creates)
+        deletes: list[place] = Field(default_factory=list, max_length=limits.deletes)
+        python_source_check: bool = False
+        run_checks: list[command] = Field(default_factory=list, max_length=limits.checks)
+        manual_checks: list[command] = Field(default_factory=list, max_length=limits.checks)
+
+    _PLAN_SCHEMAS[limits] = WorkspacePlan
+    return WorkspacePlan
+
+
+# The tool schema allows the largest tier. The workspace checks a plan against the tier of its context.
+WorkspacePlan = _plan_schema(PLAN_TIERS[-1][1])
 
 
 @dataclass(frozen=True)
@@ -176,7 +271,7 @@ class ToolSpec:
 # Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
 READ_ONLY_TOOLS = frozenset({
     "file_read", "draft_read", "clipboard_read", "mcp_read", "email_search", "email_read", "web_search",
-    "workspace_list", "workspace_search", "workspace_read", "workspace_status", "workspace_diff",
+    "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
 })
 
 MAIL_QUERY_HELP = (
@@ -262,7 +357,11 @@ TOOLS = {
     ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
-    "workspace_search": ToolSpec(WorkspaceSearch, "Find a literal string in project source.", managed=True),
+    "workspace_search": ToolSpec(WorkspaceSearch, "Find text in project source, ignoring case. query is literal "
+                                 "unless regex is true (Python re, matched per line). glob limits file names, "
+                                 "such as *.py or src/**/*.ts.", managed=True),
+    "workspace_find": ToolSpec(WorkspaceFind, "Find project files whose path matches a glob, such as "
+                               "**/test_*.py.", managed=True),
     "workspace_read": ToolSpec(WorkspaceRead, "Inspect a short source range, with line numbers.", managed=True),
     "workspace_status": ToolSpec(ClipboardRead, "Inspect the selected Git root's staged and working changes.", managed=True),
     "workspace_diff": ToolSpec(WorkspaceDiff, "Inspect staged and working Git diffs for one file.", managed=True),

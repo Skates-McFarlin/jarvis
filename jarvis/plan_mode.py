@@ -8,6 +8,7 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 """
 
 import json
+import re
 from dataclasses import replace
 from typing import Annotated
 
@@ -17,12 +18,13 @@ from . import artifacts, stop_hooks
 from .batch_flow import check_script
 from .cancellation import check_turn
 from .config import JarvisError
+from .context_budget import estimate_messages_tokens, output_room
 from .core import message
 from .lists import emails_file
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .request_dump import request_scope
 from .run_store import LocalSteps, ScopedSteps
-from .runtime import batch_limit, fit_config, needs_shorter_prompt, pause_turn_limit
+from .runtime import batch_limit, fit_config, merge_consecutive_user, needs_shorter_prompt, pause_turn_limit
 from .session_state import session_state
 from .taint import Approval, ConfirmRequest, preview
 from .tool_flow import Receipt, provided_intent
@@ -32,6 +34,7 @@ from .web_search import resolve_provider
 
 MAX_STEPS = 8
 MAX_READS = 8
+PLAN_ACTION = re.compile(r'^\s*\{\s*"action"\s*:\s*"plan"')
 RESULT_CHARS = 4000
 # The plan shows everything these save, so approving it approves them.
 SHOWN_IN_FULL = {"draft_create", "email_draft_create"}
@@ -118,10 +121,17 @@ class PlanRun:
                         message("user", self.context(history, budget - len(history), len(system.encode("utf-8"))))]
             self.run.put("plan_taint", sorted(self.attempt.taint.sources))
             assert_messages_isolated(messages)
+            room = output_room(config.context, estimate_messages_tokens(merge_consecutive_user(messages)))
             try:
                 with request_scope("plan"):
                     reply = self.flow.runtime.generate(messages, "fast", mode, envelope=schema,
                                                        **({"cancel": self.cancel} if self.cancel is not None else {}))
+                    # A plan needs more than a read. Write it again with the room the prompt leaves.
+                    if reply.cut_off and room > mode.max_tokens and PLAN_ACTION.match(reply.text):
+                        mode = replace(mode, max_tokens=room)
+                        reply = self.flow.runtime.generate(
+                            messages, "fast", mode, envelope=schema,
+                            **({"cancel": self.cancel} if self.cancel is not None else {}))
             except JarvisError as exc:
                 if needs_shorter_prompt(exc):
                     continue
@@ -131,6 +141,10 @@ class PlanRun:
             name, arguments = "invalid", {}
             try:
                 if not reply.usable:
+                    if reply.cut_off and PLAN_ACTION.match(reply.text):
+                        raise ToolError("unfinished_proposal", f"The plan was cut off at the {mode.max_tokens:,}-token "
+                                        "reply limit. Plan fewer steps, with shorter arguments, and leave the rest "
+                                        "for a later plan.")
                     raise ToolError("unfinished_proposal", "Return one complete, shorter JSON action.")
                 action = load(reply.text)
                 if not isinstance(action, dict) or set(action) != {"action", "arguments"}:

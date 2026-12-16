@@ -15,10 +15,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from jarvis.config import Config
-from jarvis.runtime import make_runtime
+from jarvis.context_budget import estimate_tokens
+from jarvis.runtime import Result, make_runtime
 from jarvis.state import State
-from jarvis.tool_schema import ToolError
-from jarvis.workspace import Workspace, _resolve_run_check
+from jarvis import workspace_files
+from jarvis.tool_schema import PLAN_TIERS, ToolError, plan_limits, validate_arguments
+from jarvis.workspace import INSPECT_REPLY_TOKENS, Workspace, _resolve_run_check
+from jarvis.workspace_files import Folder, glob_matcher
 from jarvis.workspace_git import GitView
 from jarvis.workspace_process import capture_process, readable_output
 from tests.baseline import ROOT, fixture_config
@@ -57,6 +60,30 @@ def make_project(folder):
 def model(actions):
     queue = iter(actions)
     return lambda _messages: json.dumps(next(queue))
+
+
+def source_text():
+    """Pieces of this project's own source, for plans of realistic text at a given size."""
+    text = "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "jarvis").glob("workspace*.py")))
+    offset = 0
+
+    def take(size):
+        nonlocal offset
+        if offset + size > len(text):
+            offset = 0
+        offset += size
+        return text[offset - size:offset]
+    return take
+
+
+class CutOffRuntime:
+    """Returns the start of a plan, stopped at the reply limit, and records each limit it was given."""
+    def __init__(self, context, text='{"action":"workspace_plan","arguments":{"summary":"Add a module","creates":[{'):
+        self.context, self.text, self.limits = context, text, []
+
+    def generate(self, messages, mode_name, mode, *, envelope=None, cancel=None):
+        self.limits.append(mode.max_tokens)
+        return Result(text=self.text, finish_reason="length")
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
@@ -426,9 +453,219 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(text.endswith("red\n100%\nsame\n[previous line repeated 49 more times]\nLAST LINE\n"), text[-200:])
 
     def test_budget_scales_with_context_window(self):
-        agent_4k = Workspace(replace(self.config, context=4096), self.state, None, self.project, GOAL)
-        agent_8k = Workspace(replace(self.config, context=8192), self.state, None, self.project, GOAL)
-        agent_16k = Workspace(replace(self.config, context=16384), self.state, None, self.project, GOAL)
-        self.assertEqual(agent_4k._budgets(), (10, 4400, 850, 150))
-        self.assertEqual(agent_8k._budgets(), (15, 9000, 1400, 200))
-        self.assertEqual(agent_16k._budgets(), (18, 16000, 2048, 240))
+        agents = {size: Workspace(replace(self.config, context=size), self.state, None, self.project, GOAL)
+                  for size in (4096, 8192, 16384, 24576)}
+        self.assertEqual(agents[4096]._budgets(), (10, 4400, INSPECT_REPLY_TOKENS, 150))
+        self.assertEqual(agents[8192]._budgets(), (15, 7000, INSPECT_REPLY_TOKENS, 200))
+        self.assertEqual(agents[16384]._budgets(), (18, 16000, INSPECT_REPLY_TOKENS, 240))
+        self.assertEqual(agents[24576]._budgets(), (18, 22000, INSPECT_REPLY_TOKENS, 240))
+
+    def test_maximum_plan_fits_the_reply_limit_after_the_largest_prompt(self):
+        take = source_text()
+        goal = ("Split the settings module and add tests. " * 40)[:1200]
+        for size in (4096, 8192, 16384, 24576, 49152):
+            with self.subTest(context=size):
+                agent = Workspace(replace(self.config, context=size), self.state, None, self.project, goal)
+                limits = plan_limits(size)
+                history = [{"action": "workspace_read", "arguments": {"path": f"part{index}.py"},
+                            "result": {"path": f"part{index}.py", "text": take(1500)}} for index in range(40)]
+                _, history_bytes, inspect_tokens, _ = agent._budgets()
+                failure = {"round": 1, "landed_files": ["settings.py"],
+                           "failed_checks": [{"name": "pytest", "output": take(1200)}]}
+                _, room = agent._prompt(history, failure, history_bytes, limits)
+                plan = limits.maximum(take)
+                limits.schema.model_validate(plan)
+                reply = json.dumps({"action": "workspace_plan", "arguments": plan}, ensure_ascii=False,
+                                   separators=(",", ":"))
+                self.assertLessEqual(estimate_tokens(reply), limits.reply_tokens)
+                self.assertGreaterEqual(room, limits.reply_tokens)
+                self.assertLess(inspect_tokens, room)
+                # One character more than a limit is refused.
+                plan["creates"][0]["content"] += "x"
+                with self.assertRaises(ValueError):
+                    limits.schema.model_validate(plan)
+        self.assertIs(plan_limits(24576), PLAN_TIERS[3][1])
+        self.assertIs(plan_limits(32768), PLAN_TIERS[3][1])
+
+    def test_cut_off_plan_is_written_again_with_the_room_left_then_reports_the_limit(self):
+        runtime = CutOffRuntime(24576)
+        agent = Workspace(replace(self.config, context=24576), self.state, runtime, self.project, GOAL)
+        with self.assertRaises(ToolError) as caught:
+            agent.propose()
+        self.assertEqual(caught.exception.code, "no_plan")
+        detail = str(caught.exception)
+        self.assertIn("Split the change", detail)
+        self.assertIn("create smaller files", detail)
+        self.assertIn("2 new files of up to 3,000 characters", detail)
+        self.assertEqual(agent.history[-1]["result"]["error"], "unfinished_proposal")
+        self.assertEqual(agent.history[-1]["result"]["detail"], detail)
+        # Each step asks for an inspection-sized reply, then for the room its prompt leaves.
+        self.assertEqual(len(runtime.limits), 2 * 18)
+        self.assertEqual(runtime.limits[::2], [INSPECT_REPLY_TOKENS] * 18)
+        self.assertGreaterEqual(min(runtime.limits[1::2]), plan_limits(24576).reply_tokens)
+        self.assertIn(f"{runtime.limits[-1]:,}-token reply limit", detail)
+
+    def test_cut_off_inspection_reply_is_not_written_again(self):
+        runtime = CutOffRuntime(24576, '{"action":"workspace_search","arguments":{"query":"')
+        agent = Workspace(replace(self.config, context=24576), self.state, runtime, self.project, GOAL)
+        with self.assertRaises(ToolError) as caught:
+            agent.propose()
+        self.assertEqual(str(caught.exception), "Return a complete, smaller JSON action.")
+        self.assertEqual(runtime.limits, [INSPECT_REPLY_TOKENS] * 18)
+
+    def test_plan_over_the_context_limits_names_them(self):
+        hunk = {"path": "settings.py", "before": "x" * 400, "after": "y"}
+        reply = {"action": "workspace_plan", "arguments": {"summary": "Change", "edits": [hunk]}}
+        server = self.enterContext(fixture_server(model([reply] * 10)))
+        endpoint = replace(self.config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
+        config = replace(self.config, context=4096, endpoints=self.config.endpoints | {"llama": endpoint})
+        agent = Workspace(config, self.state, make_runtime(config, "llama"), self.project, GOAL)
+        with self.assertRaises(ToolError) as caught:
+            agent.propose()
+        self.assertEqual(agent.history[0]["result"]["error"], "plan_too_large")
+        self.assertIn("before and after of up to 250 characters", str(caught.exception))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
+class WorkspaceSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        self.cancel = threading.Event()
+
+    def write(self, name, text="x\n"):
+        target = self.root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def test_search_covers_more_than_the_old_total_and_walks_breadth_first(self):
+        for index in range(400):
+            self.write(f"a_src/pkg{index // 50}/module{index}.py", f"value = {index}\n")
+        self.write("z_docs/guide.md", "Only the guide holds this sentence.\n")
+        self.write("z_fixtures/deep/er/data.json", '{"marker": "fixture-only marker"}\n')
+        folder = Folder(self.root)
+        for needle, path in (("guide holds this", "z_docs/guide.md"), ("fixture-only", "z_fixtures/deep/er/data.json")):
+            result = folder.search(needle, ".", self.cancel)
+            self.assertEqual([hit[0] for hit in result["matches"]], [path])
+            self.assertFalse(result["truncated"])
+            self.assertEqual(result["files_searched"], 402)
+        walk = folder.walk(".", self.cancel)
+        names = list(walk)
+        # Each level is finished before the next: the shallow guide comes before any file two folders down.
+        self.assertLess(names.index("z_docs/guide.md"), names.index("a_src/pkg0/module0.py"))
+        self.assertEqual(names[-1], "z_fixtures/deep/er/data.json")
+
+    def test_a_stopped_search_names_the_folders_it_did_not_reach(self):
+        for name in ("a/one.py", "b/two.py", "c/three.py", "d/inner/four.py", "top.py"):
+            self.write(name, "needle\n")
+        folder = Folder(self.root)
+        with patch.object(workspace_files, "FILE_LIMIT", 2):
+            result = folder.search("needle", ".", self.cancel, limit=30)
+        self.assertEqual(result["stopped"], "file_limit")
+        self.assertTrue(result["truncated"])
+        self.assertEqual([hit[0] for hit in result["matches"]], ["top.py", "a/one.py"])
+        self.assertEqual(result["folders_not_reached"], ["c", "d"])
+        self.assertEqual(result["partly_searched"], "b")
+        with patch.object(workspace_files, "BYTE_LIMIT", 1):
+            result = folder.search("needle", ".", self.cancel)
+        self.assertEqual((result["stopped"], result["files_searched"]), ("byte_limit", 1))
+        self.assertEqual((result["partly_searched"], result["folders_not_reached"]), ("a", ["b", "c", "d"]))
+        result = folder.search("needle", ".", self.cancel, limit=3)
+        # The fourth match, in c, ends the search, so only d was not reached.
+        self.assertEqual((len(result["matches"]), result["stopped"]), (3, "match_limit"))
+        self.assertEqual(result["folders_not_reached"], ["d"])
+        complete = folder.search("needle", ".", self.cancel, limit=5)
+        self.assertEqual((len(complete["matches"]), complete["truncated"]), (5, False))
+        self.assertNotIn("folders_not_reached", complete)
+
+    def test_regex_glob_and_limit(self):
+        self.write("src/app.py", "def load_config():\n    return LoadConfig()\n")
+        self.write("src/app.ts", "function loadConfig() {}\n")
+        self.write("src/deep/more.ts", "const loadConfig = 1\n")
+        self.write("slow.txt", "a" * 40 + "b\n")
+        folder = Folder(self.root)
+        result = folder.search(r"load_?config\(", ".", self.cancel, regex=True)
+        self.assertEqual([hit[:2] for hit in result["matches"]], [["src/app.py", 1], ["src/app.py", 2],
+                                                                   ["src/app.ts", 1]])
+        result = folder.search("loadconfig", ".", self.cancel, glob="*.ts")
+        self.assertEqual([hit[0] for hit in result["matches"]], ["src/app.ts", "src/deep/more.ts"])
+        result = folder.search("loadconfig", "src", self.cancel, glob="deep/**/*.ts")
+        self.assertEqual([hit[0] for hit in result["matches"]], ["src/deep/more.ts"])
+        with self.assertRaisesRegex(ToolError, "compile"):
+            folder.search("(", ".", self.cancel, regex=True)
+        # A pattern that backtracks for minutes is stopped for that file and the search goes on.
+        with patch.object(workspace_files, "REGEX_SECONDS", 0.5):
+            result = folder.search(r"(a+)+$|const", ".", self.cancel, regex=True)
+        self.assertEqual(result["regex_timed_out"], ["slow.txt"])
+        self.assertEqual([hit[0] for hit in result["matches"]], ["src/deep/more.ts"])
+        self.assertEqual(validate_arguments("workspace_search", '{"query":"x"}').limit, 9)
+        self.assertEqual(validate_arguments("workspace_search", '{"query":"x","limit":30}').limit, 30)
+        for raw in ('{"query":"x","limit":31}', json.dumps({"query": "x" * 201, "regex": True})):
+            with self.assertRaises(ToolError):
+                validate_arguments("workspace_search", raw)
+
+    def test_globs(self):
+        self.assertTrue(glob_matcher("*.PY")("tests/deep/test_a.py"))
+        self.assertTrue(glob_matcher("**/test_*.py")("test_a.py"))
+        self.assertTrue(glob_matcher("**/test_*.py")("tests/deep/test_a.py"))
+        self.assertFalse(glob_matcher("src/*.ts")("src/deep/a.ts"))
+        self.assertTrue(glob_matcher("src/**/*.ts")("src/a.ts"))
+        self.assertTrue(glob_matcher("file[0-9].md")("docs/file3.md"))
+        self.assertFalse(glob_matcher("file[!0-9].md")("file3.md"))
+        self.assertTrue(glob_matcher(None)("anything"))
+
+    def test_find_list_and_refused_paths(self):
+        for name in ("tests/test_workspace.py", "tests/unit/test_workspace_more.py", "tests/test_other.py",
+                     ".venv/Lib/test_workspace_venv.py", "node_modules/pkg/test_workspace_dep.py",
+                     "app/.env", "app/secret.key", "outside/test_workspace_out.py"):
+            self.write(name, "hidden needle\n")
+        outside = self.root / "outside"
+        shutil.move(outside, self.root.parent / "outside")
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(outside), str(self.root.parent / "outside")],
+                       check=True, capture_output=True)
+        try:
+            os.symlink(self.root / "tests" / "test_other.py", self.root / "tests" / "test_workspace_link.py")
+        except OSError:
+            pass  # Creating a file symlink needs Developer Mode; the junction covers links here.
+        folder = Folder(self.root)
+        found = folder.find("**/test_workspace*.py", ".", self.cancel)
+        self.assertEqual(found, {"files": ["tests/test_workspace.py", "tests/unit/test_workspace_more.py"],
+                                 "truncated": False})
+        self.assertEqual(folder.find("*.py", ".", self.cancel, limit=1)["stopped"], "match_limit")
+        hits = folder.search("hidden needle", ".", self.cancel)["matches"]
+        self.assertEqual(sorted(hit[0] for hit in hits),
+                         ["tests/test_other.py", "tests/test_workspace.py", "tests/unit/test_workspace_more.py"])
+        for path in (".venv/Lib/test_workspace_venv.py", "node_modules/pkg/test_workspace_dep.py", "app/.env",
+                     "app/secret.key"):
+            with self.assertRaises(ToolError):
+                folder.excerpt(path, 1, 5)
+            with self.assertRaises(ToolError):
+                folder.search("needle", path, self.cancel)
+        for path in ("outside/test_workspace_out.py", "tests/test_workspace_link.py"):
+            with self.assertRaises((ToolError, OSError)):
+                folder.excerpt(path, 1, 5)
+
+    def test_workspace_list_reports_entries_left_out(self):
+        for index in range(160):
+            self.write(f"many/file{index:03}.py")
+        config = replace(Config.load(ROOT / "jarvis.toml"), state_dir=self.root.parent / "state")
+        state = State(config.state_dir / "jarvis.sqlite3", config.project)
+        agent = Workspace(config, state, None, self.root, GOAL)
+        result = agent.dispatch("workspace_list", validate_arguments("workspace_list", '{"path":"many"}'))
+        self.assertEqual((len(result["entries"]), result["entries_left_out"], result["truncated"]), (150, 10, True))
+        found = agent.dispatch("workspace_find", validate_arguments("workspace_find", '{"pattern":"file15*"}'))
+        self.assertEqual(len(found["files"]), 10)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows workspace file scope")
+class RepositorySearchTests(unittest.TestCase):
+    def test_search_from_the_root_reaches_docs_and_fixtures(self):
+        folder, cancel = Folder(ROOT), threading.Event()
+        # Joined here so that this file does not hold the sentence too.
+        for needle, path in ((" ".join(["disposable", "two-file", "fixture"]), "docs/Reference.md"),
+                             (" ".join(["coordinator", "will", "confirm", "the", "room"]),
+                              "fixtures/tool-inputs/pilot-notes.md")):
+            result = folder.search(needle, ".", cancel)
+            self.assertEqual([hit[0] for hit in result["matches"]], [path])
+            self.assertFalse(result["truncated"])
+        found = folder.find("**/test_workspace*.py", ".", cancel)["files"]
+        self.assertIn("tests/test_workspace.py", found)

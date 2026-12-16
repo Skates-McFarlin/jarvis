@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .config import Config, Endpoint, JarvisError, Mode
-from .context_budget import estimate_json_tokens, estimate_messages_tokens
+from .context_budget import estimate_json_tokens, estimate_messages_tokens, output_room
 from .errors import RuntimeFailureError, classify_runtime_failure, make_runtime_failure_error
 from .request_dump import RequestDumper, build_record, dump_dir, dump_enabled
 from .server_key import ServerKey
@@ -316,7 +316,7 @@ class Runtime:
         if ceiling <= mode.max_tokens:
             return mode.max_tokens
         used = estimate_messages_tokens(messages) + (estimate_json_tokens(tools) if tools else 0)
-        room = int(self.context) - used - max(64, int(self.context) // 16)
+        room = output_room(self.context, used)
         return max(mode.max_tokens, min(ceiling, room))
 
     def auth_headers(self):

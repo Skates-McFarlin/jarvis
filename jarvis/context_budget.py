@@ -80,6 +80,11 @@ def dynamic_max_prompt_bytes(context_limit: int, reserved_output_tokens: int = 0
     return max(4096, usable_tokens * PROMPT_BYTES_PER_TOKEN)
 
 
+def output_room(context_limit: int, prompt_tokens: int) -> int:
+    """Reply tokens a prompt of *prompt_tokens* leaves in the context, less a margin for token-estimate error."""
+    return int(context_limit) - int(prompt_tokens) - max(64, int(context_limit) // 16)
+
+
 def strip_volatile_prefix_strings(text: str) -> str:
     """Remove timestamps, turn counters, and random IDs so KV prefix caching stays stable."""
     cleaned = text

@@ -212,6 +212,33 @@ def test_the_planner_gives_up_after_its_reads(planning):
     assert caught.value.code == "no_plan" and drafts(planning) == []
 
 
+class CutOffModel(Model):
+    """Starts a plan and stops at the reply limit, and records each limit it was given."""
+
+    def __init__(self):
+        super().__init__('{"action":"plan","arguments":{"summary":"Write')
+        self.limits = []
+
+    def generate(self, messages, mode_name=None, mode=None, *args, **options):
+        from jarvis.runtime import Result
+        if "Jarvis's planner" not in messages[0]["content"]:
+            return super().generate(messages, mode_name, mode, *args, **options)
+        self.seen.append(messages)
+        self.limits.append(mode.max_tokens)
+        return Result(text=self.planner[0], finish_reason="length")
+
+
+def test_a_cut_off_plan_is_written_again_with_the_room_left(planning):
+    model = CutOffModel()
+    with pytest.raises(ToolError) as caught:
+        Turns(planning.config, planning.state, model).ask(
+            planning.task, "Do the work", "fast", run=LocalSteps(), confirm=lambda _request: True)
+    assert caught.value.code == "no_plan"
+    short, long = model.limits[0::2], model.limits[1::2]
+    assert len(set(short)) == 1 and min(long) > short[0]
+    assert "Plan fewer steps" in model.seen[-1][-1]["content"]
+
+
 def test_web_search_is_off_once_private_content_was_read(planning):
     transport = FixtureWeb(WEB)
     planning.root.mkdir(parents=True, exist_ok=True)

@@ -147,7 +147,7 @@ def coerce(expected, value):
         return value
     if origin is list:
         item = get_args(expected)[0]
-        if get_origin(item) is list:
+        if get_origin(get_args(item)[0] if get_origin(item) is Annotated else item) is list:
             return value  # Wrapping would guess where one command ends and the next begins.
         if isinstance(value, str):
             text = value.strip()

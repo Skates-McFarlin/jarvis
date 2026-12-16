@@ -4,7 +4,15 @@ import codecs
 import difflib
 import hashlib
 import os
+import queue
+import re
 import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,10 +20,17 @@ from pathlib import Path
 from .cancellation import check_turn
 from .tool_io import pinned_directory, relative_parts, win_open
 from .tool_schema import ToolError
+from .win_job import KillOnCloseJob
 
 
 SOURCE_LIMIT = 128 * 1024
-SCAN_LIMIT = 300
+# A search stops after FILE_LIMIT files or BYTE_LIMIT bytes read, so a project of a few thousand source files is
+# covered in full. Each folder listing stops at ENTRY_LIMIT entries, and a walk at FOLDER_LIMIT folders.
+FILE_LIMIT = 6000
+BYTE_LIMIT = 64 * 1024 * 1024
+ENTRY_LIMIT = 5000
+FOLDER_LIMIT = 3000
+REGEX_SECONDS = 1.0
 HIDDEN_DIRS = {"node_modules", "vendor", "__pycache__", "dist", "build"}
 HIDDEN_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx", ".env"}
 
@@ -117,7 +132,7 @@ class Folder:
         with self.pinned(), pinned_directory(target), os.scandir(target) as listing:
             for index, entry in enumerate(listing):
                 check_turn(cancel)
-                if index >= SCAN_LIMIT:
+                if index >= ENTRY_LIMIT:
                     return sorted(entries), True
                 if not source_name(entry.name):
                     continue
@@ -133,44 +148,77 @@ class Folder:
         return sorted(entries), False
 
     def walk(self, path, cancel):
-        pending = [path]
-        count = 0
-        while pending:
-            parent = pending.pop()
-            children, clipped = self.children(parent, cancel)
-            for child in children:
-                count += 1
-                if count > SCAN_LIMIT:
-                    yield None
-                    return
-                name = child.rstrip("/") if parent == "." else f"{parent}/{child.rstrip('/')}"
-                if child.endswith("/"):
-                    pending.append(name)
-                else:
-                    yield name
-            if clipped:
-                yield None
-                return
+        return Walk(self, "." if path == "." else rel(path), cancel)
 
-    def search(self, query, path, cancel):
-        hits = []
-        needle = query.casefold()
-        for name in self.walk(path, cancel):
-            if name is None:
-                return {"matches": hits, "truncated": True}
-            check_turn(cancel)
+    def search(self, query, path, cancel, *, regex=False, glob=None, limit=9):
+        matcher = glob_matcher(glob)
+        walk = self.walk(path, cancel)
+        hits, timed_out, files, read = [], [], 0, 0
+        stopped = None
+        if regex:
             try:
-                content = decode(self.read(name))
-            except (ToolError, OSError):
-                continue
-            for index, line in enumerate(content.splitlines(), 1):
-                offset = line.casefold().find(needle)
-                if offset >= 0:
+                re.compile(query, re.IGNORECASE)
+            except (re.error, RecursionError, OverflowError) as error:
+                raise ToolError("invalid_arguments", f"The regex does not compile: {error}") from None
+            finder = PatternWorker(query, cancel)
+        else:
+            needle = query.casefold()
+            finder = None
+        try:
+            for name in walk:
+                if not matcher(walk.inner(name)):
+                    continue
+                if files >= FILE_LIMIT or read >= BYTE_LIMIT:
+                    stopped = "file_limit" if files >= FILE_LIMIT else "byte_limit"
+                    walk.stop(name)
+                    break
+                check_turn(cancel)
+                try:
+                    raw = self.read(name)
+                    files += 1
+                    read += len(raw)
+                    content = decode(raw)
+                except (ToolError, OSError):
+                    continue
+                lines = content.splitlines()
+                if finder is None:
+                    found = [(index, offset) for index, line in enumerate(lines)
+                             if (offset := line.casefold().find(needle)) >= 0][:limit + 1]
+                else:
+                    found = finder.find(content, limit + 1)
+                    if found is None:
+                        timed_out.append(name)
+                        continue
+                for index, offset in found:
+                    if len(hits) == limit:
+                        stopped = "match_limit"
+                        break
+                    line = lines[index]
                     start = max(0, offset - 55)
-                    hits.append([name, index, line[start:start + 180]])
-                    if len(hits) == 9:
-                        return {"matches": hits, "truncated": True}
-        return {"matches": hits, "truncated": False}
+                    hits.append([name, index + 1, line[start:start + 180]])
+                if stopped:
+                    break
+        finally:
+            if finder is not None:
+                finder.close()
+        result = {"matches": hits, "truncated": bool(stopped or walk.stopped), "files_searched": files}
+        if timed_out:
+            result["regex_timed_out"] = timed_out[:5]
+        result.update(walk.report(stopped))
+        return result
+
+    def find(self, pattern, path, cancel, *, limit=40):
+        matcher = glob_matcher(pattern)
+        walk = self.walk(path, cancel)
+        found, stopped = [], None
+        for name in walk:
+            if matcher(walk.inner(name)):
+                if len(found) == limit:
+                    stopped = "match_limit"
+                    walk.stop(name)
+                    break
+                found.append(name)
+        return {"files": found, "truncated": bool(stopped or walk.stopped), **walk.report(stopped)}
 
     def excerpt(self, path, start, count):
         name = rel(path)
@@ -274,3 +322,205 @@ class Folder:
             seen.add(key)
             removed.append(Delete(name, raw))
         return tuple(removed)
+
+
+def glob_matcher(pattern):
+    """Match a path below the searched folder against a glob, ignoring case. A glob without a slash matches the
+    file name. * and ? stay within one folder name, **/ matches any number of folders, and [abc] one character."""
+    if not pattern:
+        return lambda _: True
+    parts, index = [], 0
+    while index < len(pattern):
+        char = pattern[index]
+        if pattern.startswith("**/", index):
+            parts.append("(?:.*/)?")
+            index += 3
+            continue
+        if pattern.startswith("**", index):
+            parts.append(".*")
+            index += 2
+            continue
+        if char == "*":
+            parts.append("[^/]*")
+        elif char == "?":
+            parts.append("[^/]")
+        elif char == "[" and (close := pattern.find("]", index + 2)) > 0:
+            body = pattern[index + 1:close]
+            negate = body.startswith("!")
+            body = re.escape(body[1:] if negate else body).replace("\\-", "-")
+            parts.append(f"[{'^' if negate else ''}{body}]")
+            index = close + 1
+            continue
+        else:
+            parts.append(re.escape(char))
+        index += 1
+    compiled = re.compile("".join(parts), re.IGNORECASE | re.DOTALL)
+    if "/" in pattern.strip("/"):
+        return lambda name: compiled.fullmatch(name) is not None
+    return lambda name: compiled.fullmatch(name.rpartition("/")[2]) is not None
+
+
+class Walk:
+    """List source files breadth-first in sorted order, and say which folders a stopped walk did not reach."""
+
+    def __init__(self, folder, path, cancel):
+        self.folder, self.path, self.cancel = folder, path, cancel
+        self.pending = deque([path])
+        self.current = None
+        self.unread = []
+        self.clipped = []
+        self.folders = 0
+        self.stopped = None
+
+    def inner(self, name):
+        """The file's path below the walked folder."""
+        return name if self.path == "." else name[len(self.path) + 1:]
+
+    def __iter__(self):
+        while self.pending:
+            if self.folders >= FOLDER_LIMIT:
+                self.stopped = "folder_limit"
+                return
+            parent = self.pending.popleft()
+            self.current = parent
+            self.folders += 1
+            children, clipped = self.folder.children(parent, self.cancel)
+            if clipped:
+                self.clipped.append(parent)
+            folders = [child.rstrip("/") for child in children if child.endswith("/")]
+            # Queued before its files are yielded, so a walk that stops in this folder still names them.
+            self.pending.extend(name if parent == "." else f"{parent}/{name}" for name in folders)
+            self.unread = [child for child in children if not child.endswith("/")]
+            while self.unread:
+                child = self.unread.pop(0)
+                yield child if parent == "." else f"{parent}/{child}"
+            self.current = None
+
+    def stop(self, name):
+        """The caller stopped at name, which it did not handle."""
+        self.unread.insert(0, name.rpartition("/")[2])
+
+    def report(self, stopped=None):
+        result = {}
+        reason = stopped or self.stopped
+        if reason:
+            result["stopped"] = reason
+        if self.current is not None and self.unread:
+            result["partly_searched"] = self.current
+            result["files_not_reached_there"] = len(self.unread)
+        if self.pending:
+            result["folders_not_reached"] = list(self.pending)[:12]
+            if len(self.pending) > 12:
+                result["more_folders_not_reached"] = len(self.pending) - 12
+        if self.clipped:
+            result["folders_listed_in_part"] = self.clipped[:6]
+        return result
+
+
+# Runs in a separate isolated Python, because a regex can backtrack for a very long time and Python's re cannot
+# be interrupted. Messages are a 4-byte length and UTF-8. It answers each file with "line,offset" pairs.
+REGEX_WORKER = r"""
+import re, struct, sys
+src, out = sys.stdin.buffer, sys.stdout.buffer
+def take():
+    head = src.read(4)
+    if len(head) < 4:
+        raise SystemExit
+    return src.read(struct.unpack("<I", head)[0]).decode("utf-8")
+pattern = re.compile(take(), re.IGNORECASE)
+def send(text):
+    data = text.encode("utf-8")
+    out.write(struct.pack("<I", len(data)) + data)
+    out.flush()
+send("ready")
+while True:
+    limit, text = take().split("\n", 1)
+    found = []
+    for index, line in enumerate(text.splitlines()):
+        match = pattern.search(line)
+        if match:
+            found.append(f"{index},{match.start()}")
+            if len(found) >= int(limit):
+                break
+    send(";".join(found))
+"""
+
+
+class PatternWorker:
+    """Search files line by line with a regex in a child Python that is stopped when one file takes too long."""
+
+    def __init__(self, pattern, cancel, seconds=REGEX_SECONDS):
+        self.pattern, self.cancel, self.seconds = pattern, cancel, seconds
+        self.child = None
+
+    def _start(self):
+        self.job = KillOnCloseJob()
+        try:
+            self.child = subprocess.Popen(
+                [sys.executable, "-I", "-X", "utf8", "-c", REGEX_WORKER], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except BaseException:
+            self.job.close()
+            raise
+        self.job.assign(self.child)
+        self.answers = queue.Queue()
+        threading.Thread(target=self._collect, args=(self.child, self.answers), daemon=True).start()
+        self._send(self.pattern)
+        if self._answer(15) != "ready":
+            self.close()
+            raise ToolError("search_unavailable", "The regex search could not start.")
+
+    @staticmethod
+    def _collect(child, answers):
+        stream = child.stdout
+        try:
+            while len(head := stream.read(4)) == 4:
+                answers.put(stream.read(struct.unpack("<I", head)[0]).decode("utf-8"))
+        except (OSError, ValueError):
+            pass
+        answers.put(None)
+
+    def _send(self, text):
+        data = text.encode("utf-8")
+        self.child.stdin.write(struct.pack("<I", len(data)) + data)
+        self.child.stdin.flush()
+
+    def _answer(self, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            check_turn(self.cancel)
+            try:
+                return self.answers.get(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    return None
+
+    def find(self, content, limit):
+        """[(line index, offset)] for up to limit lines, or None when the file took too long."""
+        if self.child is None:
+            self._start()
+        try:
+            self._send(f"{limit}\n{content}")
+        except OSError:
+            self.close()
+            return None
+        answer = self._answer(self.seconds)
+        if answer is None:
+            self.close()
+            return None
+        return [tuple(map(int, pair.split(","))) for pair in answer.split(";") if pair]
+
+    def close(self):
+        if self.child is None:
+            return
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+        for stream in (self.child.stdin, self.child.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        self.job.close()
+        self.child = None
