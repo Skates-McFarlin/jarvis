@@ -14,6 +14,7 @@ from .model_registry import ModelRegistry
 from .model_switcher import BackendLifecycleAdapter, ModelSwitcher
 from .resource_governor import ResourceGovernor
 from .runtime import Runtime, make_runtime
+from .sleep_cycle import SleepScheduler, sleep_enabled
 from .state import State
 from .turns import Turns
 
@@ -45,6 +46,7 @@ class ShellContext:
     model_switcher: ModelSwitcher | None = None
     model_downloader: ModelDownloadManager | None = None
     voice: Any | None = None
+    sleep_scheduler: SleepScheduler | None = None
 
     def attach_voice(self, voice: Any) -> Any:
         """Bind a single shared Voice instance to ShellContext and QtRuntimeAdapter."""
@@ -136,6 +138,17 @@ class ShellContext:
                 on_completed=lambda mid, gguf, mm: resolved_registry.attach_downloaded_files(mid, gguf, mm),
             )
         )
+        resolved_sleep_scheduler = (
+            SleepScheduler(
+                config,
+                resolved_state,
+                resolved_runtime,
+                governor=resolved_governor,
+            )
+            if sleep_enabled(config) and resolved_runtime is not None
+            else None
+        )
+        resolved_adapter.controller.sleep_scheduler = resolved_sleep_scheduler
         ctx = cls(
             config=config,
             state=resolved_state,
@@ -148,6 +161,7 @@ class ShellContext:
             model_switcher=model_switcher,
             model_downloader=resolved_downloader,
             voice=voice,
+            sleep_scheduler=resolved_sleep_scheduler,
         )
         if voice is not None:
             ctx.attach_voice(voice)

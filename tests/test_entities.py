@@ -245,3 +245,33 @@ def test_you_stay_the_entity_others_merge_into(setup):
 def test_alias_matching_ignores_case_spacing_and_underscores():
     assert alias_key("  Acme_Corp ") == alias_key("acme  corp") == "acme corp"
     assert alias_key("Jane@Birch.example") == "jane@birch.example"
+
+
+def test_subject_to_object_entity_edges_and_merges(setup):
+    state, memory = setup
+    Ledger(state).import_json(batch([("birch.example", "Birchwood", "import")],
+                                    [("jane@birch.example", "birch.example", "Jane Doe", "CTO", "import")]))
+    employer = memory.edit("user.employer", "Works at Birchwood", "user edit", object_entity="Birchwood")
+    leader = memory.edit("birchwood.leader", "Jane Doe", "user edit", entity="Birchwood", object_entity="Jane Doe")
+    memory.edit("birchwood.rumor", "Cedar Labs", "web import", entity="Birchwood", object_entity="Cedar Labs",
+                taint_level="untrusted", confidence=0.4)
+
+    edges = memory.edges("Birchwood")
+    assert {(edge["key"], edge["direction"], edge["entity"], edge["object_entity"]) for edge in edges} == {
+        ("user.employer", "incoming", "You", "Birchwood"),
+        ("birchwood.leader", "outgoing", "Birchwood", "Jane Doe"),
+    }
+    assert [edge["key"] for edge in memory.edges("Birchwood", direction="outgoing")] == ["birchwood.leader"]
+    assert [edge["key"] for edge in memory.edges("Birchwood", direction="incoming")] == ["user.employer"]
+    assert len(memory.edges("Birchwood", include_untrusted=True)) == 3
+    assert memory.edges("Unknown Corp") == []
+    assert not any(e["name"] == "Unknown Corp" for e in Entities(state).list())
+    assert employer["object_entity_id"] == leader["entity_id"]
+
+    # An edge pointing to an entity that later merges into Birchwood still resolves to Birchwood.
+    memory.edit("project.vendor", "Birchwood Labs", "user edit", object_entity="Birchwood Labs")
+    Entities(state, embedder=FakeEmbedder()).compare_new()
+    [merge] = Entities(state).pending()
+    Entities(state).accept(merge["id"])
+    incoming_keys = {edge["key"] for edge in memory.edges("Birchwood", direction="incoming")}
+    assert incoming_keys == {"user.employer", "project.vendor"}

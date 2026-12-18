@@ -330,8 +330,8 @@ class FastmailMcpClient:
         return "\n".join(_headers(email)) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip()
                                                      else "(no text)")
 
-    def read(self, query: str = "") -> str:
-        """Return the newest matching email as text."""
+    def read_with_id(self, query: str = "") -> tuple[str, str]:
+        """Return (email_id, formatted text) for the newest matching email."""
         session = self._connect()
         results, more = self._search(session, query, 1)
         if not results:
@@ -349,7 +349,13 @@ class FastmailMcpClient:
         if more:
             rows.append("Note: other emails also match. This is the newest.")
         body = email.get("bodyText")
-        return "\n".join(rows) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip() else "(no text)")
+        text = "\n".join(rows) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip() else "(no text)")
+        return email_id, text
+
+    def read(self, query: str = "") -> str:
+        """Return the newest matching email as text."""
+        _, text = self.read_with_id(query)
+        return text
 
     def create_draft(
         self,

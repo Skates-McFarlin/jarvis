@@ -78,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     context.adapter.recover_on_startup()
 
     def _cleanup_on_quit() -> None:
+        if context.sleep_scheduler is not None:
+            context.sleep_scheduler.stop(timeout=2.0)
         if context.model_downloader is not None:
             context.model_downloader.cancel_all()
         if context.model_switcher is not None:
@@ -95,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
 
         context.adapter.remote_event.connect(after_other_process)
         app_state.load_active_model()
+        if context.sleep_scheduler is not None:
+            context.sleep_scheduler.start()
 
     context.adapter.follow_events()
 

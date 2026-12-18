@@ -70,6 +70,7 @@ class Config:
     skills: dict = field(default_factory=dict)
     max_prefill_tokens: int | None = None
     workspace: dict = field(default_factory=dict)
+    sleep: dict = field(default_factory=dict)
 
     @property
     def effective_max_prefill_tokens(self) -> int | None:
@@ -124,6 +125,7 @@ class Config:
             local.get("skills", {}),
             scope.get("max_prefill_tokens"),
             local.get("workspace", {}),
+            local.get("sleep", {}),
         )
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
@@ -137,6 +139,8 @@ class Config:
             raise JarvisError("Set [diagnostics] dump_requests to true or false in TOML.")
         if not isinstance(config.memory.get("suggestions", True), bool):
             raise JarvisError("Set [memory] suggestions to true or false in TOML.")
+        if config.memory.get("extraction_schedule", "idle") not in {"idle", "sleep_only"}:
+            raise JarvisError('Set [memory] extraction_schedule to "idle" or "sleep_only" in TOML.')
         if not isinstance(config.endpoints["llama"].allow_unidentified_server, bool):
             raise JarvisError("Set [llama] allow_unidentified_server to true or false in TOML.")
         if any(not isinstance(value, bool) for value in config.decisions.values()):
@@ -163,6 +167,30 @@ class Config:
             raise JarvisError("Set [workspace] seconds to a positive number in TOML.")
         if "mode" in config.workspace and config.workspace["mode"] not in {"fast", "thinking"}:
             raise JarvisError('Set [workspace] mode to "fast" or "thinking" in TOML.')
+        if not isinstance(config.sleep, dict):
+            raise JarvisError("Set [sleep] to a TOML table.")
+        unknown_sleep = set(config.sleep) - {
+            "enabled", "idle_seconds", "require_ac", "stale_days", "poll_seconds", "max_items", "max_threads"
+        }
+        if unknown_sleep:
+            raise JarvisError(
+                "Use only enabled, idle_seconds, require_ac, stale_days, poll_seconds, max_items and max_threads under [sleep] in TOML."
+            )
+        if "enabled" in config.sleep and not isinstance(config.sleep["enabled"], bool):
+            raise JarvisError("Set [sleep] enabled to true or false in TOML.")
+        if "require_ac" in config.sleep and not isinstance(config.sleep["require_ac"], bool):
+            raise JarvisError("Set [sleep] require_ac to true or false in TOML.")
+        for key in ("idle_seconds", "poll_seconds"):
+            if key in config.sleep and (
+                isinstance(config.sleep[key], bool)
+                or not isinstance(config.sleep[key], (int, float))
+                or not math.isfinite(config.sleep[key])
+                or config.sleep[key] < 0
+            ):
+                raise JarvisError(f"Set [sleep] {key} to a nonnegative number in TOML.")
+        for key in ("stale_days", "max_items", "max_threads"):
+            if key in config.sleep and (type(config.sleep[key]) is not int or config.sleep[key] <= 0):
+                raise JarvisError(f"Set [sleep] {key} to a positive integer in TOML.")
         validate_config(config.hooks)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")

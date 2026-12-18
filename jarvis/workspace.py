@@ -30,6 +30,8 @@ from .knowledge import workspace_candidates
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_payload
 from .run_store import LocalSteps
 from .stop_hooks import CodeChecks
+from .memory import content_hash
+from .sleep_queue import enqueue_episode
 from .tool_io import pinned_directory, win_open
 from .tool_repair import heal_arguments, load
 from .tool_schema import PLAN_TOKENS_PER_CHAR, TOOLS, ToolError, plan_limits
@@ -1219,6 +1221,10 @@ class Workspace:
                     self._write(handle, edit.base)
                     raise
                 landed.append(edit)
+                enqueue_episode(
+                    self.state, "file", str(self.folder.target(edit.path)), content_hash(edit.patched),
+                    task_id=self.task, extra={"source": "workspace", "relative_path": edit.path},
+                )
                 self._record(f"Applied {edit.path}.", (item.path for item in landed))
             for item, target in create_targets:
                 check_turn(self.cancel)
@@ -1239,6 +1245,10 @@ class Workspace:
                             pass
                         raise
                 landed.append(item)
+                enqueue_episode(
+                    self.state, "file", str(target), content_hash(item.content),
+                    task_id=self.task, extra={"source": "workspace", "relative_path": item.path},
+                )
                 self._record(f"Created {item.path}.", (entry.path for entry in landed))
             for item, target in delete_targets:
                 check_turn(self.cancel)

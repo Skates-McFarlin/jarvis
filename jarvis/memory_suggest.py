@@ -9,14 +9,15 @@ pass is canceled immediately when a new turn starts.
 import json
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Annotated
 
 from pydantic import Field, StringConstraints, ValidationError
 
 from .config import JarvisError
 from .decisions import Decisions
-from .memory import Memory, capture_turn, find_turn, same_fact, validate_entry
+from .memory import Memory, capture_turn, content_hash, find_turn, same_fact, validate_entry
+from .sleep_queue import SleepQueue
 from .tool_schema import Strict, ToolError, strict_json
 
 
@@ -200,26 +201,26 @@ def enabled(config):
     return bool(getattr(config, "memory", {}).get("suggestions", True))
 
 
-@dataclass(frozen=True)
-class _QueuedTurn:
-    config: object
-    state: object
-    runtime: object
-    governor: object
-    task_id: int
-    user_text: str
-    assistant_text: str | None
-    turn_id: int | None = None
+EXTRACTION_SCHEDULES = ("idle", "sleep_only")
+
+
+def extraction_schedule(config) -> str:
+    """Return 'idle' (flush on switch/idle/shutdown) or 'sleep_only' (queue only; zero daytime LLM calls)."""
+    value = getattr(config, "memory", {}).get("extraction_schedule", "idle")
+    return value if value in EXTRACTION_SCHEDULES else "idle"
 
 
 class MemorySuggester:
-    """Queue eligible turns and flush them on conversation switch, idle timeout, or clean shutdown."""
+    """Append eligible turns to the durable SQLite sleep_queue and flush according to memory.extraction_schedule."""
 
-    def __init__(self, *, idle_seconds: float = IDLE_FLUSH_SECONDS):
+    def __init__(self, *, idle_seconds: float = IDLE_FLUSH_SECONDS, state=None):
         self.idle_seconds = float(idle_seconds)
         self._lock = threading.Lock()
         self._cancel: threading.Event | None = None
-        self._queue: list[_QueuedTurn] = []
+        self._state = state
+        self._config = None
+        self._runtime = None
+        self._governor = None
         self._idle_timer: threading.Timer | None = None
         self._worker: threading.Thread | None = None
         self.listeners = []
@@ -228,7 +229,10 @@ class MemorySuggester:
     @property
     def pending_count(self) -> int:
         with self._lock:
-            return len(self._queue)
+            state = self._state
+        if state is None:
+            return 0
+        return SleepQueue(state).pending_count(kinds=("turn",))
 
     def _cancel_timer_locked(self):
         if self._idle_timer is not None:
@@ -237,7 +241,7 @@ class MemorySuggester:
 
     def _arm_idle_timer_locked(self):
         self._cancel_timer_locked()
-        if not self._queue or self.idle_seconds < 0:
+        if self.idle_seconds < 0:
             return
         timer = threading.Timer(self.idle_seconds, self._on_idle_timeout)
         timer.daemon = True
@@ -255,14 +259,21 @@ class MemorySuggester:
                 self._cancel.set()
 
     def schedule(self, turns, task_id, user_text, result):
-        """Queue an eligible finished turn for deferred extraction. Does not start an LLM call immediately."""
+        """Append an eligible finished turn to sleep_queue. Never starts an LLM call immediately."""
         if (task_id is None or getattr(turns, "state", None) is None or not enabled(turns.config)
                 or not getattr(result, "usable", False) or getattr(result, "canceled", False)):
             return None
+        schedule_mode = extraction_schedule(turns.config)
+        with self._lock:
+            self._state = turns.state
+            self._config = turns.config
+            self._runtime = turns.runtime
+            self._governor = getattr(turns, "governor", None)
         if trivial(user_text) or not has_durable_fact_cue(user_text):
-            with self._lock:
-                if self._queue and (self._worker is None or not self._worker.is_alive()):
-                    self._arm_idle_timer_locked()
+            if schedule_mode == "idle" and SleepQueue(turns.state).pending_count(kinds=("turn",)) > 0:
+                with self._lock:
+                    if self._worker is None or not self._worker.is_alive():
+                        self._arm_idle_timer_locked()
             return None
         # Tool, web and document turns, and turns that continue them, hold untrusted text, so the extractor
         # sees only the user's words.
@@ -274,54 +285,57 @@ class MemorySuggester:
                 turn_id = find_turn(db, task_id, user_text)
         except Exception:
             turn_id = None
-        item = _QueuedTurn(
-            config=turns.config,
-            state=turns.state,
-            runtime=turns.runtime,
-            governor=getattr(turns, "governor", None),
-            task_id=task_id,
-            user_text=user_text,
-            assistant_text=assistant_text,
-            turn_id=turn_id,
-        )
+        ref = str(turn_id) if turn_id is not None else f"task:{task_id}:{content_hash(user_text)[:16]}"
+        payload = {
+            "user_text": user_text,
+            "assistant_text": assistant_text,
+            "turn_id": turn_id,
+            "untrusted": bool(untrusted),
+        }
+        SleepQueue(turns.state).enqueue("turn", ref, task_id=task_id, payload=payload)
         with self._lock:
-            self._queue.append(item)
-            self._arm_idle_timer_locked()
+            if schedule_mode == "idle":
+                self._arm_idle_timer_locked()
+            else:
+                self._cancel_timer_locked()
         return None
 
     def on_conversation_switch(self, new_task_id=None):
-        """Flush queued turns when switching away from the active conversation."""
+        """Flush queued turns when switching away from the active conversation (no-op in sleep_only mode)."""
         del new_task_id
         return self.flush()
 
-    def flush(self):
-        """Start a background extraction pass for all queued turns. Returns its thread, or None when idle."""
+    def flush(self, *, config=None, state=None, runtime=None, governor=None, force: bool = False):
+        """Start a background extraction pass for pending turn rows. Returns its thread, or None when idle."""
         with self._lock:
             self._cancel_timer_locked()
-            if not self._queue:
-                if self._worker is not None and self._worker.is_alive() and (
-                        self._cancel is None or not self._cancel.is_set()):
-                    return self._worker
+            active_state = state if state is not None else self._state
+            active_config = config if config is not None else self._config
+            active_runtime = runtime if runtime is not None else self._runtime
+            active_governor = governor if governor is not None else self._governor
+            if active_state is None or active_config is None or active_runtime is None:
+                return None
+            if not force and extraction_schedule(active_config) == "sleep_only":
                 return None
             if (self._worker is not None and self._worker.is_alive()
                     and self._cancel is not None and not self._cancel.is_set()):
                 return self._worker
-            batch = list(self._queue)
-            self._queue.clear()
+            batch = SleepQueue(active_state).claim_pending(kinds=("turn",))
+            if not batch:
+                return None
             cancel = threading.Event()
             if self._cancel is not None:
                 self._cancel.set()
             self._cancel = cancel
             # Hold the governor before starting the thread so a waiting model switch cannot stop the server mid-pass.
-            governor = next((item.governor for item in batch if item.governor is not None), None)
-            hold = governor.begin_turn() if governor is not None else None
+            hold = active_governor.begin_turn() if active_governor is not None else None
 
             def run():
                 try:
-                    self._run_batch(batch, cancel)
+                    self._run_batch(active_config, active_state, active_runtime, batch, cancel)
                 finally:
-                    if governor is not None:
-                        governor.end_turn(hold)
+                    if active_governor is not None:
+                        active_governor.end_turn(hold)
                     with self._lock:
                         if self._cancel is cancel:
                             self._cancel = None
@@ -334,7 +348,7 @@ class MemorySuggester:
             return thread
 
     def shutdown(self, timeout: float = 5.0):
-        """Flush queued turns on clean shutdown, waiting up to *timeout* seconds."""
+        """Flush queued turns on clean shutdown (no-op in sleep_only mode), waiting up to *timeout* seconds."""
         thread = self.flush()
         if thread is None:
             return
@@ -343,20 +357,42 @@ class MemorySuggester:
             self.cancel()
             thread.join(timeout=0.5)
 
-    def _run_batch(self, batch, cancel):
-        for item in batch:
-            if cancel.is_set():
-                break
-            try:
-                staged = suggest(item.config, item.state, item.runtime, item.task_id,
-                                 item.user_text, item.assistant_text, cancel=cancel, turn_id=item.turn_id)
-                self.last_error = None
-            except Exception as exc:  # A failed suggestion pass must never affect the chat.
-                self.last_error = f"{type(exc).__name__}: {exc}"
-                staged = []
-            if staged and not cancel.is_set():
-                for listener in list(self.listeners):
-                    try:
-                        listener(staged)
-                    except Exception:
-                        pass
+    def _run_batch(self, config, state, runtime, batch, cancel):
+        queue = SleepQueue(state)
+        remaining_ids: list[int | None] = [int(row["id"]) for row in batch]
+        try:
+            for index, row in enumerate(batch):
+                if cancel.is_set():
+                    break
+                payload = row.get("payload") or {}
+                user_text = payload.get("user_text", "")
+                assistant_text = payload.get("assistant_text")
+                turn_id = payload.get("turn_id")
+                task_id = row.get("task_id")
+                try:
+                    staged = suggest(
+                        config, state, runtime, task_id,
+                        user_text, assistant_text, cancel=cancel, turn_id=turn_id,
+                    )
+                    self.last_error = None
+                except Exception as exc:  # A failed suggestion pass must never affect the chat.
+                    if cancel.is_set():
+                        break
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    queue.mark_failed(row["id"], self.last_error)
+                    remaining_ids[index] = None
+                    continue
+                if cancel.is_set():
+                    break
+                queue.mark_done(row["id"])
+                remaining_ids[index] = None
+                if staged:
+                    for listener in list(self.listeners):
+                        try:
+                            listener(staged)
+                        except Exception:
+                            pass
+        finally:
+            unfinished = [row_id for row_id in remaining_ids if row_id is not None]
+            if unfinished:
+                queue.release_to_pending(unfinished)

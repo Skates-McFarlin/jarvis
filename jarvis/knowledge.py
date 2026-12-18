@@ -28,6 +28,7 @@ from .knowledge_vec import (
     serialize_float32,
     use_vector_model,
 )
+from .sleep_queue import enqueue_row
 from .tool_io import pinned_directory, relative_parts, win_open
 from .tool_schema import ToolError
 
@@ -986,6 +987,10 @@ class Knowledge:
                     if path in existing:
                         self._delete(db, path)
                     db.execute("INSERT INTO knowledge_files VALUES(?,?,?,?)", (project, path, digest, parser))
+                    enqueue_row(
+                        db, project, "file", path,
+                        payload={"content_hash": digest, "source": "knowledge_sync"},
+                    )
                     if path in issues:
                         db.execute("INSERT INTO knowledge_file_warnings VALUES(?,?,?,?)", (project, path, *issues[path][:2]))
                     for heading, first, last, part, body, location in db.execute(

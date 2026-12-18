@@ -9,6 +9,8 @@ from .entities import ensure_entities
 from .knowledge_vec import load_sqlite_vec
 from .memory import (SUGGESTIONS_SCHEMA, ensure_assertion_columns, ensure_episodes, ensure_suggestion_columns,
                      validate_staged)
+from .sleep_cycle import ensure_sleep_schema
+from .sleep_queue import SLEEP_QUEUE_SCHEMA
 from .persistence import (
     CURRENT_SQLITE_SCHEMA_VERSION,
     mark_earlier_turns,
@@ -121,6 +123,8 @@ class State:
             db.executescript(_MODEL_REGISTRY_SCHEMA)
             db.execute("DROP TABLE IF EXISTS system_one_audit")  # The log of a removed feature.
             db.executescript(SUGGESTIONS_SCHEMA)
+            db.executescript(SLEEP_QUEUE_SCHEMA)
+            ensure_sleep_schema(db)
             ensure_suggestion_columns(db)
             ensure_assertion_columns(db)
             ensure_episodes(db)

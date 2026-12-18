@@ -32,6 +32,7 @@ from .context_budget import (
 from .fastmail_mcp import FastmailMcpClient, save_exclusions
 from .ledger import Ledger
 from .mcp_read import McpResource
+from .memory import content_hash
 from .prompt_boundary import (assert_messages_isolated, ensure_untrusted_policy, sanitize_untrusted_text,
                               untrusted_message)
 from .request_dump import request_scope
@@ -39,6 +40,7 @@ from .run_store import LocalSteps
 from .routing import MAIL_TOOLS, lexical_route, normalize_interaction_mode
 from .runtime import Llama, fit_config, needs_shorter_prompt, pause_turn_limit
 from .session_state import CSV_COUNT_BYTES, ADDRESS, draft_files, draft_root, session_state, short_target
+from .sleep_queue import enqueue_episode
 from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
 from .taint import Approval, ConfirmRequest, Taint, describe, preview
@@ -834,7 +836,16 @@ class ToolFlow:
             if name == "email_search":
                 return Receipt("read", name, "Fastmail search", self.fastmail.search(args.query, args.limit))
             if name == "email_read":
-                return Receipt("read", name, "Fastmail email", self.fastmail.read(args.query))
+                if hasattr(self.fastmail, "read_with_id"):
+                    email_id, text = self.fastmail.read_with_id(args.query)
+                    if self.state is not None:
+                        enqueue_episode(
+                            self.state, "email", email_id, content_hash(text),
+                            task_id=attempt.task["id"], extra={"source": "email_read"},
+                        )
+                else:
+                    text = self.fastmail.read(args.query)
+                return Receipt("read", name, "Fastmail email", text)
             if name == "email_exclusions":
                 return self.build_exclusions(attempt, args, cancel)
             if name.startswith("list_"):

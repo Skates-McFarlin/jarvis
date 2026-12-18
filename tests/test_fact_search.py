@@ -143,6 +143,26 @@ class FactIndexTests(unittest.TestCase):
         self.assertEqual(self.keys(index.lookup("Springfield")), ["user.city"])
         self.assertEqual(index.last_search_telemetry.mode, "fts")
 
+    def test_untrusted_facts_are_excluded_from_lookup_until_promoted(self):
+        self.memory.edit("user.city", "Lives in Springfield.", "user edit")
+        self.memory.edit("user.city", "Lives in Untrustedville.", "web import",
+                         taint_level="untrusted", confidence=0.3)
+        untrusted = self.memory.edit("partner.note", "Oakridge warehouse is open.", "web import",
+                                     taint_level="untrusted", confidence=0.5)
+        index = self.index(enable_vectors=False)
+        self.assertEqual(index.lookup("Oakridge"), [])
+        self.assertNotIn(untrusted["revision"], self.indexed())
+        city_hits = index.lookup("Springfield")
+        self.assertEqual([hit["value"] for hit in city_hits], ["Lives in Springfield."])
+        self.assertEqual(index.lookup("Untrustedville"), [])
+
+        promoted = self.memory.promote(untrusted["revision"], "user confirmed")
+        hits = index.lookup("Oakridge")
+        self.assertEqual([(hit["id"], hit["key"], hit["value"]) for hit in hits],
+                         [(promoted["revision"], "partner.note", "Oakridge warehouse is open.")])
+        self.assertNotIn(untrusted["revision"], self.indexed())
+        self.assertIn(promoted["revision"], self.indexed())
+
 
 class FitMemoryFactsTests(unittest.TestCase):
     def test_keeps_whole_facts_in_rank_order_and_skips_one_too_large(self):

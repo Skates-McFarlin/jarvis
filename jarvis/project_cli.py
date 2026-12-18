@@ -9,11 +9,13 @@ from .knowledge import Knowledge
 from .ledger import Ledger, OutreachDraft, outreach_key
 from .memory import Memory, parse_when
 from .outreach import Outreach
+from .resource_governor import ResourceGovernor
 from .runtime import make_runtime
+from .sleep_cycle import SleepCycle, sleep_status
 from .tool_flow import ToolFlow
 
 
-COMMANDS = {"knowledge", "memory", "outreach"}
+COMMANDS = {"knowledge", "memory", "outreach", "sleep"}
 
 
 def register(commands):
@@ -59,6 +61,12 @@ def register(commands):
     draft.add_argument("--save-draft", action="store_true", help="Also save the generated email to Fastmail Drafts via MCP")
     draft.add_argument("--intent-id", help="Optional write idempotency ID when using --save-draft")
 
+    sleep = commands.add_parser("sleep", help="Run or inspect the Tier A Sleep-Cycle consolidation worker")
+    sleep = sleep.add_subparsers(dest="action", required=True)
+    sleep_run = sleep.add_parser("run", help="Replay sleep_queue, check entity merges, and compact stale threads")
+    sleep_run.add_argument("--force", action="store_true", help="Bypass AC power and idle time gates")
+    sleep.add_parser("status", help="Show sleep-cycle gate state, pending queue counts, and recent runs")
+
 
 def run(args, config, state, backend, output, *, confirm=None):
     """confirm asks the user to approve a draft written from outside content."""
@@ -102,6 +110,15 @@ def run(args, config, state, backend, output, *, confirm=None):
                                  entity=entity)
             # A new name may be someone Jarvis already knows: `memory merges` lists what to decide.
             result["merge_suggestions"] = len(Entities(state).compare_new())
+            output(result)
+        return
+    if args.command == "sleep":
+        if args.action == "status":
+            output(sleep_status(config, state))
+        else:
+            runtime = make_runtime(config, backend)
+            governor = ResourceGovernor()
+            result = SleepCycle(config, state, runtime, governor=governor).run(force=bool(args.force))
             output(result)
         return
     if args.action == "draft":

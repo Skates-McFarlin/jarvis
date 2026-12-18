@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from jarvis.config import JarvisError
-from jarvis.memory import Memory, ensure_assertion_columns, parse_when
+from jarvis.memory import Memory, capture, ensure_assertion_columns, ensure_suggestion_columns, parse_when
 from jarvis.state import State
 
 
@@ -153,3 +153,99 @@ def test_an_older_database_gets_the_columns_dated_from_when_each_fact_was_saved(
     ensure_assertion_columns(db)  # Running it again on every start changes nothing.
     assert db.execute("SELECT valid_from FROM memory_assertions ORDER BY id").fetchall() == [
         ("2025-01-01 10:00:01",), ("2025-01-01 10:00:01",), ("2025-02-01 09:00:00",)]
+    assert db.execute("SELECT taint_level,confidence,object_entity_id FROM memory_assertions ORDER BY id").fetchall() == [
+        ("trusted", 1.0, None), ("trusted", 1.0, None), ("trusted", 1.0, None)]
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source,created_at,"
+                   "taint_level) VALUES('p','user.city','York','explicit',NULL,1,'s','2025-03-01 00:00:00','bad')")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO memory_assertions(project,key,value,authority,task_id,generation,source,created_at,"
+                   "confidence) VALUES('p','user.city','York','explicit',NULL,1,'s','2025-03-01 00:00:00',1.5)")
+
+
+def test_suggestion_migration_adds_taint_confidence_and_object_entity():
+    db = sqlite3.connect(":memory:")
+    db.execute("""CREATE TABLE memory_suggestions (id INTEGER PRIMARY KEY, project TEXT, key TEXT, value TEXT,
+                  quote TEXT, status TEXT DEFAULT 'pending', episode_id INTEGER)""")
+    db.execute("INSERT INTO memory_suggestions(project,key,value,quote,episode_id) VALUES('p','user.city','York','York',1)")
+    ensure_suggestion_columns(db)
+    ensure_suggestion_columns(db)  # Idempotent.
+    assert db.execute("SELECT conflicts,taint_level,confidence,object_entity_id FROM memory_suggestions").fetchall() == [
+        ("[]", "trusted", 1.0, None)]
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO memory_suggestions(project,key,value,quote,episode_id,taint_level) "
+                   "VALUES('p','user.city','Leeds','Leeds',1,'invalid')")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO memory_suggestions(project,key,value,quote,episode_id,confidence) "
+                   "VALUES('p','user.city','Leeds','Leeds',1,-0.1)")
+
+
+def test_untrusted_facts_are_hidden_from_hot_path_and_promoted_append_only(setup):
+    state, memory = setup
+    trusted = memory.edit("user.city", "Leeds", "user edit", valid_from="2025-01-01")
+    untrusted_override = memory.edit("user.city", "Mars", "web import", valid_from="2025-06-01",
+                                     taint_level="untrusted", confidence=0.4)
+    untrusted_only = memory.edit("partner.location", "Oakridge", "email import", object_entity="Birchwood",
+                                 taint_level="untrusted", confidence=0.65)
+
+    # Default resolve() and prompt_records() exclude untrusted facts and keep the prior trusted value.
+    with state.transaction("BEGIN") as db:
+        assert memory.prompt_records(db)["user.city"]["value"] == "Leeds"
+        assert "partner.location" not in memory.prompt_records(db)
+        assert "partner.location" not in memory.resolve(db)
+        audit = memory.resolve(db, include_untrusted=True, history=True)
+        assert audit["user.city"]["sources"][0]["value"] == "Mars"
+        assert audit["user.city"]["sources"][0]["taint_level"] == "untrusted"
+        assert audit["partner.location"]["sources"][0]["confidence"] == 0.65
+        assert audit["partner.location"]["sources"][0]["object_entity"] == "Birchwood"
+
+    # explain() includes untrusted facts for audit/review.
+    explained = memory.explain("partner.location")
+    assert explained["status"] == "active"
+    assert explained["sources"][0]["taint_level"] == "untrusted"
+    assert explained["sources"][0]["confidence"] == 0.65
+    assert explained["sources"][0]["object_entity"] == "Birchwood"
+
+    # Promoting creates a new trusted revision rather than mutating the old untrusted row.
+    promoted = memory.promote(untrusted_only["revision"], "user verified", confidence=0.95)
+    assert promoted["revision"] != untrusted_only["revision"]
+    assert promoted["promoted_from"] == untrusted_only["revision"]
+    assert (promoted["taint_level"], promoted["confidence"], promoted["object_entity"]) == ("trusted", 0.95, "Birchwood")
+    with state.transaction("BEGIN") as db:
+        old_row = dict(db.execute("SELECT * FROM memory_assertions WHERE id=?",
+                                  (untrusted_only["revision"],)).fetchone())
+        assert (old_row["taint_level"], old_row["confidence"]) == ("untrusted", 0.65)
+        assert memory.prompt_records(db)["partner.location"]["value"] == "Oakridge"
+        assert memory.prompt_records(db)["partner.location"]["revision"] == promoted["revision"]
+
+    with pytest.raises(JarvisError, match="already trusted"):
+        memory.promote(trusted["revision"])
+    with pytest.raises(JarvisError, match="Taint level"):
+        memory.edit("user.note", "hello", "edit", taint_level="unknown")
+    with pytest.raises(JarvisError, match="Confidence"):
+        memory.edit("user.note", "hello", "edit", confidence=1.2)
+    with pytest.raises(JarvisError, match="Confidence"):
+        memory.edit("user.note", "hello", "edit", confidence=True)
+    assert untrusted_override["taint_level"] == "untrusted"
+
+
+def test_propose_fact_stores_taint_confidence_and_object_entity_and_accept_trusts_it(setup):
+    state, memory = setup
+    with state.transaction("BEGIN IMMEDIATE") as db:
+        episode = capture(db, "email", "msg-1", "Partner works with Birchwood.")
+    staged = memory.propose_fact("partner.client", "Works with Birchwood", episode,
+                                 taint_level="untrusted", confidence=0.75, object_entity="Birchwood")
+    assert staged["status"] == "pending"
+    assert (staged["taint_level"], staged["confidence"]) == ("untrusted", 0.75)
+    assert isinstance(staged["object_entity_id"], int)
+    [pending] = memory.pending()
+    assert (pending["taint_level"], pending["confidence"], pending["object_entity_id"]) == (
+        "untrusted", 0.75, staged["object_entity_id"])
+
+    accepted = memory.accept(staged["id"])
+    with state.transaction("BEGIN") as db:
+        assert memory.prompt_records(db)["partner.client"]["value"] == "Works with Birchwood"
+        resolved = memory.resolve(db)["partner.client"]["sources"][0]
+        assert (resolved["taint_level"], resolved["confidence"], resolved["object_entity"]) == (
+            "trusted", 0.75, "Birchwood")
+        assert accepted["revisions"] == [resolved["id"]]

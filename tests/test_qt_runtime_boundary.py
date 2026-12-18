@@ -50,6 +50,9 @@ RUNTIME_MODULES = (
     "recovery.py",
     "run_store.py",
     "mail_triage.py",
+    "memory_suggest.py",
+    "sleep_queue.py",
+    "sleep_cycle.py",
     "model_server.py",
     "exec_cli.py",
 )

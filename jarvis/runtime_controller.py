@@ -120,7 +120,8 @@ class RuntimeController:
         self._shutting_down = False
         self._shutdown_report: ShutdownReport | None = None
         self._last_recovery_report: RecoveryReport | None = None
-        self.memory_suggester = MemorySuggester()
+        self.memory_suggester = MemorySuggester(state=state)
+        self.sleep_scheduler: Any | None = None
         # Called when shutdown has canceled the runs, before it waits for them, to end what they may be waiting for.
         self.on_closing: Callable[[], None] | None = None
 
@@ -743,9 +744,14 @@ class RuntimeController:
         # Wrap DesktopTurn in a lightweight supervisor so we can track and join its thread cleanly.
         supervisor = threading.Thread(target=work, name="jarvis-worker-turn", daemon=True)
         self._register_run(handle, supervisor)
-        # A memory suggestion pass from the last turn must not hold the model while this turn waits. This turn
+        # A memory suggestion or sleep pass must not hold the model while this turn waits. This turn
         # is registered first, so a model switch that waited for the pass does not start in front of it.
         self.memory_suggester.cancel()
+        if self.sleep_scheduler is not None:
+            try:
+                self.sleep_scheduler.preempt()
+            except Exception:
+                pass
         # Storing the run can wait for the database, so do not wait for it on the caller's thread.
         supervisor.start()
         return handle
@@ -1268,6 +1274,11 @@ class RuntimeController:
             self.memory_suggester.shutdown(timeout=max(0.0, deadline - time.monotonic()))
         except Exception:
             pass
+        if self.sleep_scheduler is not None:
+            try:
+                self.sleep_scheduler.stop(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                pass
 
         dispatcher_remaining = max(0.1, deadline - time.monotonic())
         dispatcher_closed = self.dispatcher.close(drain=True, timeout=dispatcher_remaining)

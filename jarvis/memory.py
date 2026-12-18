@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .config import JarvisError
 from .decisions import CONFLICT
-from .entities import canonical, resolve_name, subject_of
+from .entities import canonical, lookup as entity_lookup, resolve_name, subject_of
 
 
 KEY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\Z")
@@ -29,6 +29,8 @@ MAX_COMPARED = 5  # Saved facts the main model compares with a new one.
 PENDING_DAYS = 14
 SOURCE_BYTES = 512
 EPISODE_KINDS = ("turn", "email", "file", "edit")
+TAINT_LEVELS = ("trusted", "untrusted")
+EDGE_DIRECTIONS = ("both", "outgoing", "incoming")
 # ref is a turn id, a Fastmail message id, a file path, or for an edit the user's note.
 EPISODES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS episodes (
@@ -49,6 +51,9 @@ CREATE TABLE IF NOT EXISTS memory_assertions (
     task_id INTEGER REFERENCES tasks(id), generation INTEGER NOT NULL,
     episode_id INTEGER NOT NULL REFERENCES episodes(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     valid_from TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, entity_id INTEGER REFERENCES entities(id),
+    object_entity_id INTEGER REFERENCES entities(id),
+    taint_level TEXT NOT NULL DEFAULT 'trusted' CHECK(taint_level IN ('trusted','untrusted')),
+    confidence REAL NOT NULL DEFAULT 1.0 CHECK(confidence >= 0.0 AND confidence <= 1.0),
     UNIQUE(project,key,task_id),
     CHECK((authority='objective' AND task_id IS NOT NULL AND value IS NOT NULL)
         OR (authority='explicit' AND task_id IS NULL))
@@ -65,7 +70,10 @@ CREATE TABLE IF NOT EXISTS memory_suggestions (
     task_id INTEGER, episode_id INTEGER NOT NULL REFERENCES episodes(id),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     decided_at TEXT, prompt_session TEXT, assertion_ids TEXT NOT NULL DEFAULT '[]',
-    conflicts TEXT NOT NULL DEFAULT '[]'
+    conflicts TEXT NOT NULL DEFAULT '[]',
+    taint_level TEXT NOT NULL DEFAULT 'trusted' CHECK(taint_level IN ('trusted','untrusted')),
+    confidence REAL NOT NULL DEFAULT 1.0 CHECK(confidence >= 0.0 AND confidence <= 1.0),
+    object_entity_id INTEGER REFERENCES entities(id)
 );
 CREATE INDEX IF NOT EXISTS memory_suggestion_status ON memory_suggestions(project,status,id);
 """
@@ -76,12 +84,21 @@ def ensure_suggestion_columns(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(memory_suggestions)")}
     if "conflicts" not in columns:
         db.execute("ALTER TABLE memory_suggestions ADD COLUMN conflicts TEXT NOT NULL DEFAULT '[]'")
+    if "taint_level" not in columns:
+        db.execute("ALTER TABLE memory_suggestions ADD COLUMN taint_level TEXT NOT NULL DEFAULT 'trusted' "
+                   "CHECK(taint_level IN ('trusted','untrusted'))")
+    if "confidence" not in columns:
+        db.execute("ALTER TABLE memory_suggestions ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0 "
+                   "CHECK(confidence >= 0.0 AND confidence <= 1.0)")
+    if "object_entity_id" not in columns:
+        db.execute("ALTER TABLE memory_suggestions ADD COLUMN object_entity_id INTEGER REFERENCES entities(id)")
 
 
 def ensure_assertion_columns(db):
-    """Add the validity columns to databases made before them, dating each old fact from when it was saved.
+    """Add validity, taint, confidence and object-entity columns to databases made before them.
 
-    The facts one sprint job saved share one date, the latest of them, so they still compare as one set.
+    Existing rows are backfilled with valid_from (from when saved; a sprint job's facts share their latest date),
+    taint_level='trusted', and confidence=1.0 without mutating existing fact values.
     """
     columns = {row[1] for row in db.execute("PRAGMA table_info(memory_assertions)")}
     if "valid_from" not in columns:
@@ -90,7 +107,16 @@ def ensure_assertion_columns(db):
                           (SELECT MAX(o.created_at) FROM memory_assertions AS o WHERE o.authority='objective'
                            AND o.project=memory_assertions.project AND o.generation=memory_assertions.generation)
                       ELSE created_at END""")
+    if "taint_level" not in columns:
+        db.execute("ALTER TABLE memory_assertions ADD COLUMN taint_level TEXT NOT NULL DEFAULT 'trusted' "
+                   "CHECK(taint_level IN ('trusted','untrusted'))")
+    if "confidence" not in columns:
+        db.execute("ALTER TABLE memory_assertions ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0 "
+                   "CHECK(confidence >= 0.0 AND confidence <= 1.0)")
+    if "object_entity_id" not in columns:
+        db.execute("ALTER TABLE memory_assertions ADD COLUMN object_entity_id INTEGER REFERENCES entities(id)")
     db.execute("CREATE INDEX IF NOT EXISTS memory_valid ON memory_assertions(project,key,valid_from,id)")
+    db.execute("CREATE INDEX IF NOT EXISTS memory_object_entity ON memory_assertions(project,object_entity_id)")
 
 
 def content_hash(content):
@@ -320,6 +346,27 @@ def validate_staged(values):
         validate_entry(key, value)
 
 
+def _validate_taint(taint_level):
+    if taint_level not in TAINT_LEVELS:
+        raise JarvisError("Taint level must be 'trusted' or 'untrusted'.")
+    return taint_level
+
+
+def _validate_confidence(confidence):
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise JarvisError("Confidence must be a number between 0.0 and 1.0.")
+    value = float(confidence)
+    if not (0.0 <= value <= 1.0):
+        raise JarvisError("Confidence must be a number between 0.0 and 1.0.")
+    return value
+
+
+def _validate_entity_arg(entity):
+    if entity is not None and not (isinstance(entity, int) and not isinstance(entity, bool)) and (
+            not isinstance(entity, str) or not entity.strip() or len(entity) > 128):
+        raise JarvisError("An entity is an entity ID or a name of at most 128 characters.")
+
+
 def with_ends(entries):
     """Copies of a key's rows, in timeline order, with valid_until: the date the next row of the same kind ended it.
 
@@ -397,7 +444,8 @@ class Memory:
                 found.append(name)
         return found
 
-    def propose_fact(self, key, value, episode_id, *, quote=None, task_id=None, replaces=None, decisions=None):
+    def propose_fact(self, key, value, episode_id, *, quote=None, task_id=None, replaces=None, decisions=None,
+                     taint_level="trusted", confidence=1.0, object_entity=None):
         """Stage a suggested fact for the user to accept or dismiss. Nothing reaches a prompt from here.
 
         *episode_id* is the episode the fact came from (see capture_turn).
@@ -406,9 +454,13 @@ class Memory:
         for the same key, or "duplicate" / "dismissed" when it repeats a known or dismissed fact.
         """
         validate_entry(key, value)
+        taint_level = _validate_taint(taint_level)
+        confidence = _validate_confidence(confidence)
+        _validate_entity_arg(object_entity)
         quote = " ".join(str(quote or value).split())[:SOURCE_BYTES]
         flagged = self.check_conflicts(key, value, decisions)
-        result = {"key": key, "value": value, "episode_id": episode_id}
+        result = {"key": key, "value": value, "episode_id": episode_id,
+                  "taint_level": taint_level, "confidence": confidence}
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             project = self.state.project
             if db.execute("SELECT 1 FROM episodes WHERE id=?", (episode_id,)).fetchone() is None:
@@ -424,6 +476,8 @@ class Memory:
                                    (project, key)).fetchall()
             if any(same_fact(row["value"], value) for row in dismissed):
                 return result | {"status": "dismissed"}
+            object_entity_id = None if object_entity is None else self._entity(db, object_entity)
+            result["object_entity_id"] = object_entity_id
             # Conflicts the model names stay a note: accepting a replacement forgets the old key, so only the
             # same key or the extractor's explicit choice may name it.
             replaces_key = key if key in active else replaces if replaces in active else None
@@ -432,15 +486,18 @@ class Memory:
             conflicts = possible_conflicts(key, value, active, flagged, exclude=replaces_key)
             result["possible_conflicts"] = conflicts
             same_key = next((row["id"] for row in pending if row["key"] == key), None)
-            fields = (value, quote, replaces_key, replaces_value, task_id, episode_id, json.dumps(conflicts))
+            fields = (value, quote, replaces_key, replaces_value, task_id, episode_id, json.dumps(conflicts),
+                      taint_level, confidence, object_entity_id)
             if same_key is not None:
                 db.execute("""UPDATE memory_suggestions SET value=?,quote=?,replaces_key=?,replaces_value=?,task_id=?,
-                              episode_id=?,conflicts=?,created_at=CURRENT_TIMESTAMP WHERE id=?""",
+                              episode_id=?,conflicts=?,taint_level=?,confidence=?,object_entity_id=?,
+                              created_at=CURRENT_TIMESTAMP WHERE id=?""",
                            (*fields, same_key))
                 return result | {"status": "updated", "id": same_key, "replaces_key": replaces_key,
                                  "replaces_value": replaces_value}
             row_id = db.execute("""INSERT INTO memory_suggestions(value,quote,replaces_key,replaces_value,task_id,
-                                   episode_id,conflicts,project,key) VALUES(?,?,?,?,?,?,?,?,?)""",
+                                   episode_id,conflicts,taint_level,confidence,object_entity_id,project,key)
+                                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                                 (*fields, project, key)).lastrowid
             db.execute("""UPDATE memory_suggestions SET status='expired',decided_at=CURRENT_TIMESTAMP
                           WHERE id IN (SELECT id FROM memory_suggestions WHERE project=? AND status='pending'
@@ -459,7 +516,7 @@ class Memory:
             self._expire(db)
             rows = [dict(row) for row in db.execute(
                 """SELECT s.id,key,value,quote,replaces_key,replaces_value,task_id,episode_id,created_at,conflicts,
-                          e.kind,e.ref,e.captured_at
+                          s.taint_level,s.confidence,s.object_entity_id,e.kind,e.ref,e.captured_at
                    FROM memory_suggestions AS s JOIN episodes AS e ON e.id=s.episode_id WHERE project=? AND status='pending' ORDER BY created_at DESC,s.id DESC""",
                 (self.state.project,))]
         for row in rows:
@@ -476,7 +533,9 @@ class Memory:
                 raise JarvisError("This memory suggestion was already handled or has expired.")
             value = row["value"] if value is None else " ".join(str(value).split())
             validate_entry(row["key"], value)
-            ids = [self._insert(db, row["key"], value, row["episode_id"])]
+            ids = [self._insert(db, row["key"], value, row["episode_id"],
+                                object_entity_id=row["object_entity_id"],
+                                taint_level="trusted", confidence=row["confidence"])]
             if row["replaces_key"] and row["replaces_key"] != row["key"]:
                 ids.append(self._insert(db, row["replaces_key"], None, row["episode_id"]))
             db.execute("""UPDATE memory_suggestions SET status='accepted',value=?,decided_at=CURRENT_TIMESTAMP,
@@ -494,14 +553,18 @@ class Memory:
             raise JarvisError("This memory suggestion was already handled or has expired.")
         return {"id": suggestion_id, "status": "dismissed"}
 
-    def _insert(self, db, key, value, episode_id, *, valid_from=None, entity_id=None):
+    def _insert(self, db, key, value, episode_id, *, valid_from=None, entity_id=None,
+                object_entity_id=None, taint_level="trusted", confidence=1.0):
+        taint_level = _validate_taint(taint_level)
+        confidence = _validate_confidence(confidence)
         generation = self.state._sprint(db)["generation"]
         if entity_id is None:
             entity_id = subject_of(db, self.state.project, key)
         return db.execute("""INSERT INTO memory_assertions(project,key,value,authority,generation,episode_id,valid_from,
-                             entity_id) VALUES(?,?,?,'explicit',?,?,?,?)""",
+                             entity_id,object_entity_id,taint_level,confidence)
+                             VALUES(?,?,?,'explicit',?,?,?,?,?,?,?)""",
                           (self.state.project, key, value, generation, episode_id, valid_from or utc_now(),
-                           entity_id)).lastrowid
+                           entity_id, object_entity_id, taint_level, confidence)).lastrowid
 
     def _entity(self, db, entity):
         """The entity id for *entity*: an id, or a name matched exactly against aliases, else a new entity."""
@@ -513,32 +576,82 @@ class Memory:
             return found
         return resolve_name(db, self.state.project, entity)
 
-    def edit(self, key, value, source, *, valid_from=None, entity=None):
+    def _find_entity(self, db, entity):
+        """Resolve an existing entity id or alias without creating a new entity, or None if not found."""
+        if isinstance(entity, int) and not isinstance(entity, bool):
+            found = canonical(db, entity)
+            row = None if found is None else db.execute("SELECT project FROM entities WHERE id=?", (found,)).fetchone()
+            return found if row is not None and row[0] == self.state.project else None
+        if not isinstance(entity, str) or not entity.strip():
+            return None
+        return entity_lookup(db, self.state.project, entity)
+
+    def edit(self, key, value, source, *, valid_from=None, entity=None, object_entity=None,
+             taint_level="trusted", confidence=1.0):
         """Save a revision of *key*, or forget it when *value* is None. Rows are only ever added.
 
         *valid_from* backdates it ("I moved in March"): it holds from that date until the next row for the key.
         *entity* says who or what it is about, as an entity id or a name; by default the first part of the key.
+        *object_entity* optionally links the fact to a target entity (forming a subject -> object edge).
         A name that matches no alias becomes a new entity, which Entities.compare_new() may suggest merging.
         """
         validate_entry(key, value if value is not None else "Forget")
         validate_entry(key, source)
+        taint_level = _validate_taint(taint_level)
+        confidence = _validate_confidence(confidence)
         since = parse_when(valid_from) if valid_from is not None else utc_now()
         if since > utc_now():
             raise JarvisError("A fact cannot start in the future.")
-        if entity is not None and not (isinstance(entity, int) and not isinstance(entity, bool)) and (
-                not isinstance(entity, str) or not entity.strip() or len(entity) > 128):
-            raise JarvisError("An entity is an entity ID or a name of at most 128 characters.")
+        _validate_entity_arg(entity)
+        _validate_entity_arg(object_entity)
         with self.state.transaction("BEGIN IMMEDIATE") as db:
             episode = capture_edit(db, source.strip(), key, value)
             entity_id = None if entity is None else self._entity(db, entity)
-            row_id = self._insert(db, key, value, episode, valid_from=since, entity_id=entity_id)
+            object_entity_id = None if object_entity is None else self._entity(db, object_entity)
+            row_id = self._insert(db, key, value, episode, valid_from=since, entity_id=entity_id,
+                                  object_entity_id=object_entity_id, taint_level=taint_level, confidence=confidence)
             entity_id = canonical(db, db.execute("SELECT entity_id FROM memory_assertions WHERE id=?",
                                                  (row_id,)).fetchone()[0])
             name = db.execute("SELECT name FROM entities WHERE id=?", (entity_id,)).fetchone()[0]
+            obj_id = canonical(db, object_entity_id) if object_entity_id is not None else None
+            obj_name = (None if obj_id is None else
+                        db.execute("SELECT name FROM entities WHERE id=?", (obj_id,)).fetchone()[0])
             return {"revision": row_id, "key": key, "value": value, "source": source.strip(), "episode_id": episode,
-                    "valid_from": since, "entity_id": entity_id, "entity": name}
+                    "valid_from": since, "entity_id": entity_id, "entity": name,
+                    "object_entity_id": obj_id, "object_entity": obj_name,
+                    "taint_level": taint_level, "confidence": confidence}
 
-    def resolve(self, db, *, history=False, exclude=(), as_of=None):
+    def promote(self, assertion_id, source="promoted to trusted", *, confidence=None, valid_from=None):
+        """Promote an untrusted assertion by appending a new trusted revision rather than mutating the old row."""
+        if confidence is not None:
+            confidence = _validate_confidence(confidence)
+        since = parse_when(valid_from) if valid_from is not None else utc_now()
+        if since > utc_now():
+            raise JarvisError("A fact cannot start in the future.")
+        with self.state.transaction("BEGIN IMMEDIATE") as db:
+            row = db.execute("SELECT * FROM memory_assertions WHERE id=? AND project=?",
+                             (assertion_id, self.state.project)).fetchone()
+            if row is None:
+                raise JarvisError(f"Memory assertion {assertion_id} was not found.")
+            if row["taint_level"] == "trusted":
+                raise JarvisError(f"Memory assertion {assertion_id} is already trusted.")
+            validate_entry(row["key"], source)
+            new_confidence = row["confidence"] if confidence is None else confidence
+            episode = capture_edit(db, source.strip(), row["key"], row["value"])
+            entity_id = canonical(db, row["entity_id"])
+            obj_id = canonical(db, row["object_entity_id"]) if row["object_entity_id"] is not None else None
+            row_id = self._insert(db, row["key"], row["value"], episode, valid_from=since, entity_id=entity_id,
+                                  object_entity_id=obj_id, taint_level="trusted", confidence=new_confidence)
+            name = None if entity_id is None else db.execute("SELECT name FROM entities WHERE id=?",
+                                                            (entity_id,)).fetchone()[0]
+            obj_name = None if obj_id is None else db.execute("SELECT name FROM entities WHERE id=?",
+                                                              (obj_id,)).fetchone()[0]
+            return {"revision": row_id, "promoted_from": assertion_id, "key": row["key"], "value": row["value"],
+                    "source": source.strip(), "episode_id": episode, "valid_from": since,
+                    "entity_id": entity_id, "entity": name, "object_entity_id": obj_id, "object_entity": obj_name,
+                    "taint_level": "trusted", "confidence": new_confidence}
+
+    def resolve(self, db, *, history=False, exclude=(), as_of=None, include_untrusted=False):
         """Each key's fact as of a moment, by default now: active, forgotten or in conflict.
 
         A row holds from its valid_from until the valid_from of the next row for the key, so rows are never
@@ -546,22 +659,32 @@ class Memory:
         true". Explicit rows (the user's) outrank objective ones (sprint jobs) once any is in force. A sprint
         job's rows share a date; if they disagree the key is in conflict until a later row settles it. A key
         with no row in force yet is left out. *as_of* is a stored timestamp (see parse_when).
+        By default only rows with taint_level='trusted' are considered; pass *include_untrusted=True* for audit.
         """
         at = as_of or utc_now()
         grouped = defaultdict(list)
         names = {}
-        for row in db.execute("""SELECT a.*,e.kind AS episode_kind,e.ref AS episode_ref FROM memory_assertions AS a
-                                 JOIN episodes AS e ON e.id=a.episode_id WHERE a.project=?
+
+        def entity_info(eid):
+            if eid is None:
+                return None, None
+            if eid not in names:
+                found = canonical(db, eid)
+                found_name = None if found is None else db.execute(
+                    "SELECT name FROM entities WHERE id=?", (found,)).fetchone()
+                names[eid] = (found, found_name[0] if found_name else None)
+            return names[eid]
+
+        taint_filter = "" if include_untrusted else " AND a.taint_level='trusted'"
+        for row in db.execute(f"""SELECT a.*,e.kind AS episode_kind,e.ref AS episode_ref FROM memory_assertions AS a
+                                 JOIN episodes AS e ON e.id=a.episode_id WHERE a.project=?{taint_filter}
                                  ORDER BY key,COALESCE(valid_from,created_at),a.id""", (self.state.project,)):
             entry = dict(row)
             if entry["id"] in exclude:
                 continue
             # A merged entity reads as the one it joined.
-            if entry["entity_id"] not in names:
-                found = canonical(db, entry["entity_id"])
-                name = None if found is None else db.execute("SELECT name FROM entities WHERE id=?", (found,)).fetchone()
-                names[entry["entity_id"]] = (found, name[0] if name else None)
-            entry["entity_id"], entry["entity"] = names[entry["entity_id"]]
+            entry["entity_id"], entry["entity"] = entity_info(entry["entity_id"])
+            entry["object_entity_id"], entry["object_entity"] = entity_info(entry.get("object_entity_id"))
             entry["source"] = episode_label({"kind": entry.pop("episode_kind"), "ref": entry.pop("episode_ref")})
             entry["valid_from"] = entry["valid_from"] or entry["created_at"]
             grouped[entry.pop("key")].append(entry)
@@ -584,30 +707,68 @@ class Memory:
             result[key] = current
         return result
 
-    def explain(self, key, *, as_of=None):
+    def edges(self, entity, *, include_untrusted=False, as_of=None, direction="both"):
+        """Active facts connected to *entity* as subject (outgoing), object (incoming), or both."""
+        if direction not in EDGE_DIRECTIONS:
+            raise JarvisError("Direction must be 'both', 'outgoing', or 'incoming'.")
+        with self.state.transaction("BEGIN") as db:
+            target_id = self._find_entity(db, entity)
+            if target_id is None:
+                return []
+            resolved = self.resolve(db, as_of=as_of, include_untrusted=include_untrusted)
+        found = []
+        for key, item in resolved.items():
+            if item["status"] != "active":
+                continue
+            row = item["sources"][-1]
+            is_subject = row["entity_id"] == target_id
+            is_object = row["object_entity_id"] == target_id
+            if direction == "outgoing" and not is_subject:
+                continue
+            if direction == "incoming" and not is_object:
+                continue
+            if direction == "both" and not (is_subject or is_object):
+                continue
+            edge_dir = "self" if (is_subject and is_object) else "outgoing" if is_subject else "incoming"
+            found.append({
+                "revision": row["id"], "key": key, "value": row["value"],
+                "entity_id": row["entity_id"], "entity": row["entity"],
+                "object_entity_id": row["object_entity_id"], "object_entity": row["object_entity"],
+                "direction": edge_dir, "taint_level": row["taint_level"], "confidence": row["confidence"],
+                "valid_from": row["valid_from"], "source": row["source"],
+            })
+        return found
+
+    def explain(self, key, *, as_of=None, include_untrusted=True):
         """Why Jarvis holds *key*: each row in force for it, with its episode opened to the exact source.
 
         A chat turn gives the saved message and its chat, a file its path, an email its Fastmail message id and an
         edit the user's note. "check" compares the source now with the hash taken when it was captured: unchanged,
         changed, missing, or not_checked for an email, which is not fetched here.
+        Includes untrusted facts by default for audit/review.
         """
         with self.state.transaction("BEGIN") as db:
-            item = self.resolve(db, as_of=as_of).get(key)
+            item = self.resolve(db, as_of=as_of, include_untrusted=include_untrusted).get(key)
             if item is None:
                 raise JarvisError(f"Nothing is saved under {key}.")
             sources = []
             for row in item["sources"]:
                 episode = dict(db.execute("SELECT * FROM episodes WHERE id=?", (row["episode_id"],)).fetchone())
                 sources.append({"revision": row["id"], "value": row["value"], "valid_from": row["valid_from"],
+                                "taint_level": row["taint_level"], "confidence": row["confidence"],
+                                "entity_id": row["entity_id"], "entity": row["entity"],
+                                "object_entity_id": row["object_entity_id"], "object_entity": row["object_entity"],
                                 **open_episode(db, episode, key)})
         return {"key": key, "status": item["status"], "sources": sources}
 
     def prompt_records(self, db):
-        """Active facts by key, and keys in conflict."""
+        """Active trusted facts by key, and trusted keys in conflict."""
         records = {}
-        for key, item in self.resolve(db).items():
+        for key, item in self.resolve(db, include_untrusted=False).items():
             if item["status"] == "active":
                 latest = item["sources"][-1]
+                if latest.get("taint_level", "trusted") != "trusted":
+                    continue
                 records[key] = {"value": latest["value"], "source": latest["source"], "revision": latest["id"]}
             elif item["status"] == "conflict":
                 records[key] = {"status": "conflict"}

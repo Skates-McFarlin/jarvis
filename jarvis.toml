@@ -69,6 +69,13 @@ sha256 = "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"
 
 [memory]
 suggestions = true  # Suggest facts after chat turns. Nothing is saved until you approve it in the Memory panel.
+extraction_schedule = "idle"  # "idle" flushes on chat switch/idle/shutdown; "sleep_only" queues for overnight sleep only.
+
+[sleep]
+enabled = false  # Opt-in background Tier A sleep consolidation when plugged in and idle.
+idle_seconds = 900  # 15 minutes of Windows idle time before running automatically.
+require_ac = true  # Only run automatically while plugged into AC power.
+stale_days = 7  # Compact inactive threads older than this many days.
 
 [overlay]
 hotkey = "Ctrl+Alt+J"  # Opens the quick overlay from any app. "off" turns the shortcut off.

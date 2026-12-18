@@ -98,14 +98,17 @@ class FactIndex:
         return bool(self._vec_enabled and self._embedder is not None and self._embedder.is_available())
 
     def current(self, db):
-        """The facts true right now, by assertion id: active keys only, so forgotten and conflicting ones are left out.
+        """The trusted facts true right now, by assertion id: active keys only, so untrusted, forgotten and
+        conflicting ones are left out.
 
         "named" is True when the fact is about another entity than the one the first part of its key names.
         """
         facts = {}
-        for key, item in Memory(self.state).resolve(db).items():
+        for key, item in Memory(self.state).resolve(db, include_untrusted=False).items():
             if item["status"] == "active":
                 row = item["sources"][-1]
+                if row.get("taint_level", "trusted") != "trusted":
+                    continue
                 named = row["entity_id"] is not None and row["entity_id"] != entity_named(
                     db, self.state.project, key.split(".", 1)[0])
                 facts[row["id"]] = {"id": row["id"], "key": key, "value": row["value"], "entity": row["entity"] or "",

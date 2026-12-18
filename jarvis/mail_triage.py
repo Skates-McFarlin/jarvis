@@ -19,8 +19,10 @@ from . import artifacts
 from .cancellation import check_turn
 from .ledger import ContactBlocked, Ledger
 from .list_flow import left_out_note
+from .memory import content_hash
 from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, untrusted_message
 from .request_dump import request_scope
+from .sleep_queue import enqueue_episode
 from .taint import preview
 from .tool_flow import ToolFlow, provided_intent
 from .tool_io import utf8_bytes
@@ -129,6 +131,10 @@ class MailTriage:
 
     def sort(self, email_id):
         text = self.flow.fastmail.message(email_id)
+        enqueue_episode(
+            self.state, "email", email_id, content_hash(text),
+            task_id=self.task, extra={"source": "mail_triage"},
+        )
         messages = [{"role": "system", "content": ensure_untrusted_policy(INSTRUCTIONS)},
                     untrusted_message(preview(text, EMAIL_CHARS), source="external", label="Email:")]
         assert_messages_isolated(messages)
