@@ -10,6 +10,7 @@ import unicodedata
 from contextlib import contextmanager
 from ctypes import wintypes as w
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit, urlunsplit
 
 from .public_http import check_cancel
 from .screen_capture import Rect, physical_pixels, windows_api
@@ -21,6 +22,7 @@ MAX_ELEMENTS = 1500
 MAX_NODES = 20_000
 MAX_TEXT = 4000  # Characters kept from one document, editor or terminal.
 MAX_SELECTION = 8000
+MAX_URL = 512
 MAX_TEXT_READS = 12
 MAX_PARENTS = 12  # How far out from the focused control to look for selected text.
 MIN_CONTROLS = 3
@@ -46,6 +48,8 @@ TEXT_ROLES = {"edit", "document", "text", "custom"}
 # These often hold one child that repeats their name, such as a list item around its link.
 WRAPPERS = {"list item", "data item", "tree item", "group", "pane", "custom", "header item"}
 ADDRESS = re.compile(r"[a-z][\w+.-]*:\S*", re.I)
+DOCUMENT_SCHEMES = {"http", "https"}
+_UNSAFE_URL_MARKERS = re.compile(r"<<<|>>>|<\|[^|]{1,40}\|>")
 
 NAME, CONTROL_TYPE, HAS_FOCUS, IS_ENABLED, IS_PASSWORD, IS_OFFSCREEN, BOUNDS = (
     30005, 30003, 30008, 30010, 30019, 30022, 30001)
@@ -77,6 +81,47 @@ class Control:
         return " ".join(parts) + (f" ({', '.join(states)})" if states else "")
 
 
+@dataclass(frozen=True)
+class DocumentURL:
+    """Sanitized URL metadata for an active browser document (credentials, query, and fragment stripped)."""
+
+    url: str
+    scheme: str
+    host: str
+    path: str = "/"
+
+
+def parse_document_url(raw: str) -> DocumentURL | None:
+    """Parse and sanitize a browser document URL, returning None for unsupported or unsafe addresses."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if (not text or not ADDRESS.fullmatch(text)
+            or any(unicodedata.category(ch).startswith("C") for ch in text)
+            or _UNSAFE_URL_MARKERS.search(text)):
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in DOCUMENT_SCHEMES or not host or any(ch.isspace() for ch in host):
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    prefix = f"{scheme}://{netloc}"
+    if len(prefix) >= MAX_URL:
+        return None
+    if len(prefix) + len(path) > MAX_URL:
+        path = path[:MAX_URL - len(prefix)]
+    safe_url = urlunsplit((scheme, netloc, path, "", ""))
+    return DocumentURL(url=safe_url, scheme=scheme, host=host, path=path)
+
+
 @dataclass
 class WindowTree:
     title: str
@@ -85,11 +130,24 @@ class WindowTree:
     truncated: bool = False
     elapsed_ms: float = 0
     selection: str = ""  # Text selected in the window's document, such as a web page.
+    document_url: str = ""  # Sanitized URL of the active browser document, if any.
+    document: DocumentURL | None = None  # Structured URL metadata (scheme, host, path, url).
+
+    def __post_init__(self):
+        raw = self.document.url if self.document is not None else self.document_url
+        if raw:
+            parsed = parse_document_url(raw)
+            self.document = parsed
+            self.document_url = parsed.url if parsed is not None else ""
+        else:
+            self.document = None
+            self.document_url = ""
 
     def within(self, region):
         """Keep the controls that lie mostly inside a crop."""
         kept = [c for c in self.controls if c.rect.intersection(region).area * 2 >= c.rect.area]
-        return WindowTree(self.title, region, kept, self.truncated, self.elapsed_ms)
+        return WindowTree(self.title, region, kept, self.truncated, self.elapsed_ms,
+                          document_url=self.document_url, document=self.document)
 
     def readable(self):
         return [c for c in self.controls if c.name or c.value]
@@ -287,6 +345,18 @@ class TreeReader:
         self.automation, self.bounds, self.deadline, self.stop = automation, bounds, deadline, stop
         self.controls, self.nodes, self.text_reads, self.truncated = [], 0, 0, False
         self.selection = ""
+        self.document: DocumentURL | None = None
+        self._document_rank: tuple[int, int] | None = None
+
+    def _record_document_url(self, element, rect, level):
+        raw = self.automation.value(element, VALUE) or ""
+        parsed = parse_document_url(raw) if isinstance(raw, str) else None
+        if parsed is None:
+            return
+        rank = (rect.intersection(self.bounds).area, -level)
+        if self._document_rank is None or rank > self._document_rank:
+            self._document_rank = rank
+            self.document = parsed
 
     def full(self):
         if (self.nodes >= MAX_NODES or len(self.controls) >= MAX_ELEMENTS or self.stop.is_set()
@@ -306,11 +376,13 @@ class TreeReader:
         rect = self.automation.rect(element)
         shown = rect.intersection(self.bounds).area > 0 and not get(element, IS_OFFSCREEN)
         name = clean(get(element, NAME) or "", 200)
-        if role == "document" and shown and not self.selection and get(element, TEXT_AVAILABLE):
-            try:
-                self.selection = self.automation.selection(element)
-            except OSError:
-                pass  # The document has no selection to report.
+        if role == "document" and shown and not get(element, IS_PASSWORD):
+            if not self.selection and get(element, TEXT_AVAILABLE):
+                try:
+                    self.selection = self.automation.selection(element)
+                except OSError:
+                    pass  # The document has no selection to report.
+            self._record_document_url(element, rect, level)
         start, index = len(self.controls), None
         if shown and level:
             # A label inside a button or link usually repeats its parent's name.
@@ -346,7 +418,7 @@ class TreeReader:
         if get(element, IS_PASSWORD):
             states.append("password, hidden")
         else:
-            # Links and web documents report their address here, which is not on screen.
+            # Links report their href here; web documents expose their sanitized URL via WindowTree.document.
             raw = "" if role == "link" else get(element, VALUE) or ""
             value = "" if role == "document" and ADDRESS.fullmatch(raw) else clean_lines(raw, MAX_TEXT)
         if get(element, TOGGLE_AVAILABLE):
@@ -382,7 +454,8 @@ def read_tree(handle, bounds, title, deadline, stop):
                 reader = TreeReader(automation, bounds, deadline, stop)
                 with held(automation.root(handle)) as root:
                     reader.walk(root)
-                tree = WindowTree(title, bounds, reader.controls, reader.truncated, selection=reader.selection)
+                tree = WindowTree(title, bounds, reader.controls, reader.truncated,
+                                  selection=reader.selection, document=reader.document)
                 if tree.usable() or stop.is_set() or time.monotonic() + 0.2 >= settle:
                     break
                 time.sleep(0.2)

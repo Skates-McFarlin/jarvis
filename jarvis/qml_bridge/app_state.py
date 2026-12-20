@@ -11,6 +11,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
 from ..app_context import ShellContext
+from ..config import VALID_HARNESS_OVERRIDES
 from ..model_registry import ModelTuningConfig, infer_model_source
 from ..model_server import autoload_active_model, shared_server_stopped
 from ..model_switcher import NoOpBackendLifecycle, SubprocessLlamaLifecycle
@@ -83,6 +84,7 @@ class AppState(QObject):
     bannerChanged = Signal()
     panelWidthsChanged = Signal()
     modelSwitchingChanged = Signal()
+    harnessTierChanged = Signal()
 
     # Internal thread-safe bridge for background model downloads
     _downloadStateUpdated = Signal(object)
@@ -126,6 +128,8 @@ class AppState(QObject):
         self._tokens_per_sec: float = 0.0
         self._stream_start_ts: float = 0.0
         self._stream_chars: int = 0
+        self._harness_tier: str = "compact"
+        self._harness_override: str = "auto"
 
         # Context Meter telemetry
         self._context_used_tokens: int = 0
@@ -196,6 +200,15 @@ class AppState(QObject):
                     running = active
                 self._context_max_tokens = int(getattr(running.tuning, "context_length", 8192) or 8192)
                 self._quantization = str(active.quant)
+                self._harness_override = str(
+                    getattr(registry, "harness_override", getattr(cfg, "harness_override", "auto")) or "auto"
+                )
+                if switcher is not None and getattr(switcher, "active_harness", None) is not None:
+                    self._harness_tier = str(switcher.active_harness.tier)
+                elif hasattr(registry, "active_harness_tier"):
+                    self._harness_tier = str(registry.active_harness_tier())
+                else:
+                    self._harness_tier = str(getattr(cfg, "active_harness_tier", "compact") or "compact")
                 self._active_model_tuning = self._build_tuning_dict(registry, active)
                 self._pending_model_id = str(switcher.pending_model_id or "") if switcher is not None else ""
                 ready_models: list[dict[str, Any]] = []
@@ -247,6 +260,7 @@ class AppState(QObject):
                         "downloading": downloading,
                         "downloadProgress": float(dl_state.progress) if downloading and dl_state is not None else 0.0,
                         "downloadDetail": dl_state.detail_text if dl_state is not None else "",
+                        "harnessTier": str(getattr(prof, "harness_tier", "compact") or "compact"),
                     }
                     if downloaded:
                         ready_models.append(item)
@@ -257,6 +271,8 @@ class AppState(QObject):
                 self._model_name = str(getattr(cfg, "model", "") or "")
         else:
             self._model_name = str(getattr(cfg, "model", "") or "")
+            self._harness_override = str(getattr(cfg, "harness_override", "auto") or "auto")
+            self._harness_tier = str(getattr(cfg, "active_harness_tier", "compact") or "compact")
 
         if gov is not None:
             profile = getattr(gov, "active_profile", None)
@@ -273,6 +289,7 @@ class AppState(QObject):
         self.telemetryChanged.emit()
         self.activeModelTuningChanged.emit()
         self.contextBudgetChanged.emit()
+        self.harnessTierChanged.emit()
 
     def _build_tuning_dict(self, registry: Any, profile: Any) -> dict[str, Any]:
         t = profile.tuning
@@ -319,6 +336,9 @@ class AppState(QObject):
             "fitStatus": fit_status,
             "estimatedVramMib": est_vram,
             "estimatedRamMib": est_ram,
+            "harnessTier": str(getattr(profile, "harness_tier", "compact") or "compact"),
+            "effectiveHarness": self._harness_tier,
+            "harnessOverride": self._harness_override,
         }
 
     def _tuning_from_map(self, base: ModelTuningConfig, raw: dict[str, Any]) -> ModelTuningConfig:
@@ -339,6 +359,7 @@ class AppState(QObject):
             cpu_threads=int(raw.get("cpuThreads", base.cpu_threads)),
             use_mmap=bool(raw.get("useMmap", base.use_mmap)),
             thinking_enabled=bool(raw.get("thinkingEnabled", base.thinking_enabled)),
+            harness_override=str(raw.get("harnessOverride", base.harness_override) or "auto"),
         )
 
     def _drain_pending_model_switch(self) -> None:
@@ -660,6 +681,24 @@ class AppState(QObject):
             parts.append(f"{self._tokens_per_sec:.1f} tok/s")
         return " · ".join(p for p in parts if p)
 
+    @Property(str, notify=harnessTierChanged)
+    def harnessTier(self) -> str:
+        return self._harness_tier
+
+    @Property(str, notify=harnessTierChanged)
+    def harnessTierLabel(self) -> str:
+        return "Expanded" if self._harness_tier == "expanded" else "Compact"
+
+    @Property(str, notify=harnessTierChanged)
+    def harnessOverride(self) -> str:
+        return self._harness_override
+
+    @Property(str, notify=harnessTierChanged)
+    def harnessBadgeText(self) -> str:
+        if self._harness_override == "auto":
+            return self.harnessTierLabel
+        return f"{self.harnessTierLabel} (Manual)"
+
     @Property(int, notify=contextBudgetChanged)
     def contextUsedTokens(self) -> int:
         return self._context_used_tokens
@@ -915,6 +954,50 @@ class AppState(QObject):
         if downloader is not None:
             downloader.cancel_download(cleaned)
             self._refresh_hardware_telemetry()
+
+    @Slot(str)
+    def setHarnessOverride(self, mode: str) -> None:
+        """Switch harness override ('auto' | 'compact' | 'expanded') immediately without reloading the model."""
+        normalized = str(mode or "auto").strip().lower()
+        if normalized not in VALID_HARNESS_OVERRIDES:
+            return
+        if self._context is None:
+            self._harness_override = normalized
+            if normalized in {"compact", "expanded"}:
+                self._harness_tier = normalized
+            self.harnessTierChanged.emit()
+            return
+        switcher = getattr(self._context, "model_switcher", None)
+        registry = getattr(self._context, "model_registry", None)
+        try:
+            if switcher is not None and hasattr(switcher, "set_harness_override"):
+                applied = switcher.set_harness_override(normalized)
+                self._harness_tier = str(applied.tier)
+                self._harness_override = normalized
+            elif registry is not None and hasattr(registry, "set_harness_override"):
+                registry.set_harness_override(normalized)
+                active = registry.active_profile
+                updated_cfg = active.apply_to_config(
+                    self._context.config,
+                    harness_override=normalized if normalized != "auto" else None,
+                )
+                self._context.config = updated_cfg
+                if getattr(self._context, "turns", None) is not None:
+                    self._context.turns.config = updated_cfg
+                self._harness_tier = str(updated_cfg.active_harness_tier)
+                self._harness_override = normalized
+            else:
+                self._harness_override = normalized
+                if normalized in {"compact", "expanded"}:
+                    self._harness_tier = normalized
+        except Exception as exc:
+            self.showBanner(f"Could not update harness tier: {exc}", "danger")
+            return
+        self._refresh_hardware_telemetry()
+        if normalized == "auto":
+            self.showBanner(f"Harness: Auto → {self.harnessTierLabel}", "info")
+        else:
+            self.showBanner(f"Harness override: {self.harnessTierLabel}", "info")
 
     @Slot(str)
     def selectModel(self, model_id: str) -> None:

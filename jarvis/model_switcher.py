@@ -17,7 +17,14 @@ import time
 from typing import Any, Callable, Protocol
 from uuid import uuid4
 
-from .config import Config, JarvisError
+from .config import (
+    COMPACT_HARNESS,
+    VALID_HARNESS_OVERRIDES,
+    Config,
+    HarnessSettings,
+    JarvisError,
+    harness_settings_for,
+)
 from .context_budget import ContextBudgetAllocator, ContextBudgetPlan
 from .errors import StructuredError, classify_error, classify_runtime_failure
 from .hardware_probe import HardwareProfile, probe_hardware
@@ -353,6 +360,7 @@ class SwitchDecision:
     timestamp_utc: str = ""
     # False when the switch ended with no model server running: the load and its rollback both failed.
     model_loaded: bool = True
+    harness_tier: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -368,6 +376,7 @@ class SwitchDecision:
             "error": self.error.as_dict() if self.error else None,
             "timestamp_utc": self.timestamp_utc,
             "model_loaded": self.model_loaded,
+            "harness_tier": self.harness_tier,
         }
 
 
@@ -449,6 +458,7 @@ class ModelSwitcher:
         self._model_unloaded = False
         # The settings the server was last loaded with. Recovery may have lowered them below the saved ones.
         self._running_profile: ModelProfile = self.registry.active_profile
+        self._active_harness: HarnessSettings = COMPACT_HARNESS
 
         # Register post-turn callback on ResourceGovernor if supported.
         if self._governor is not None and hasattr(self._governor, "add_turn_idle_listener"):
@@ -472,6 +482,32 @@ class ModelSwitcher:
     def running_profile(self) -> ModelProfile:
         """The active model with the settings its server runs. Recovery may have lowered them for now."""
         return self._running_profile
+
+    @property
+    def active_harness(self) -> HarnessSettings:
+        """The HarnessSettings currently applied to runtime services."""
+        return self._active_harness
+
+    def set_harness_override(self, mode: str) -> HarnessSettings:
+        """Set manual harness override ('auto' | 'compact' | 'expanded') and resync services atomically."""
+        normalized = str(mode or "auto").strip().lower()
+        if normalized not in VALID_HARNESS_OVERRIDES:
+            raise JarvisError("Harness override must be one of auto, compact, or expanded.")
+        with self._lock:
+            self.registry.set_harness_override(normalized)
+            active = self.registry.active_profile
+            if active.tuning.harness_override != "auto":
+                cleared_tuning = replace(active.tuning, harness_override="auto")
+                active = self.registry.update_tuning(active.id, cleared_tuning)
+            if self._running_profile.id == active.id and self._running_profile.tuning.harness_override != "auto":
+                self._running_profile = replace(
+                    self._running_profile,
+                    tuning=replace(self._running_profile.tuning, harness_override="auto"),
+                )
+            if self._config is not None:
+                self._config = replace(self._config, harness_override=normalized)  # type: ignore[arg-type]
+            self._sync_services_locked(self._running_profile)
+            return self._active_harness
 
     # These two read without the lock: a switch holds it for the whole model load, and the window
     # reads them while it runs. Reading one attribute is atomic, so the snapshot is safe.
@@ -570,6 +606,7 @@ class ModelSwitcher:
                     budget_plan=self._last_budget_plan,
                     capabilities=current.effective_capabilities(),
                     timestamp_utc=self._now_utc(),
+                    harness_tier=self._active_harness.tier,
                 )
 
             if self.is_turn_active:
@@ -589,6 +626,7 @@ class ModelSwitcher:
                     budget_plan=self._last_budget_plan,
                     capabilities=current.effective_capabilities(),
                     timestamp_utc=self._now_utc(),
+                    harness_tier=self._active_harness.tier,
                 )
                 self._history.append(decision)
                 return decision
@@ -807,6 +845,7 @@ class ModelSwitcher:
                 error=structured,
                 timestamp_utc=self._now_utc(),
                 model_loaded=rollback_ok,
+                harness_tier=self._active_harness.tier,
             )
             self._history.append(decision)
             if self._on_model_switched is not None:
@@ -832,6 +871,7 @@ class ModelSwitcher:
             budget_plan=budget,
             capabilities=target_profile.effective_capabilities(),
             timestamp_utc=self._now_utc(),
+            harness_tier=self._active_harness.tier,
         )
         self._history.append(decision)
         if self._on_model_switched is not None:
@@ -935,8 +975,14 @@ class ModelSwitcher:
         if self._governor is not None and hasattr(self._governor, "set_server_context"):
             self._governor.set_server_context(profile.tuning.context_length)
         self._running_profile = profile
+        reg_override = getattr(self.registry, "harness_override", "auto")
+        explicit_override = reg_override if reg_override != "auto" else None
+        effective_tier = profile.effective_harness(override=explicit_override)
+        self._active_harness = harness_settings_for(effective_tier)
         if self._config is not None:
-            self._config = profile.apply_to_config(self._config)
+            self._config = profile.apply_to_config(self._config, harness_override=explicit_override)
+            if self._config.harness is not None:
+                self._active_harness = self._config.harness
             if self._on_config_updated is not None:
                 try:
                     self._on_config_updated(self._config)
@@ -1032,6 +1078,7 @@ class ModelSwitcher:
             error=structured,
             timestamp_utc=self._now_utc(),
             model_loaded=not self._model_unloaded,
+            harness_tier=self._active_harness.tier,
         )
         self._history.append(decision)
         return decision

@@ -23,6 +23,8 @@ from .tool_schema import Strict, ToolError
 EXA_ENDPOINT = "https://mcp.exa.ai/mcp"
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain")
 REDIRECTS = {301, 302, 303, 307, 308}
+DEFAULT_PASSAGE_CHARS = 1050
+MAX_PASSAGE_CHARS = 4000
 STOP_WORDS = set("about after answer are can could current find for from has have how into latest look now official "
                  "please search should tell than that the their them then there these they this today verify was "
                  "were what when where which who will with would you".split())
@@ -32,12 +34,14 @@ class SearchSettings(Strict):
     provider: Literal["auto", "exa", "brave", "fixture", "off"] = "auto"
     automatic: bool = True
     privacy_check: bool = True
-    max_queries: int = Field(default=2, ge=1, le=2)
-    max_fetches: int = Field(default=5, ge=1, le=5)
+    max_queries: int = Field(default=2, ge=1, le=4)
+    max_fetches: int = Field(default=5, ge=1, le=8)
     timeout_seconds: float = Field(default=12, gt=0, le=60)
     request_seconds: float = Field(default=4, gt=0, le=20)
     page_bytes: int = Field(default=524288, ge=1024, le=2097152)
     results_per_query: int = Field(default=8, ge=1, le=20)
+    passage_chars: int | None = Field(default=None, ge=500, le=MAX_PASSAGE_CHARS)
+    grounded_summary: bool | None = None
     fixture_file: str = "web-search.json"
 
 
@@ -132,45 +136,272 @@ class BraveSearch:
 class ExaSearch:
     """Exa's hosted MCP search tool, which accepts rate-limited requests without an account or key."""
 
+    _PROTOCOL_VERSION = "2025-03-26"
+    _HEADER_LINE = re.compile(
+        r"^\s*(?:(?:#{1,6}\s+|\d+\.\s+))?(?:\*\*)?"
+        r"(Title|URL|Link|Published(?:\s+Date)?|Date|Author|Highlights|Text|Summary|Snippet|Excerpt|Content)"
+        r"(?:\*\*)?\s*:\s*(?:\*\*\s*)?(.*)$",
+        re.I,
+    )
+    _SNIPPET_KEYS = {"highlights", "text", "summary", "snippet", "excerpt", "content"}
+    _URL_KEYS = {"url", "link"}
+    _DATE_KEYS = {"published", "published date", "date"}
+    _MARKDOWN_LINK = re.compile(r"^\[[^\]]*\]\(([^)\s]+)\)$")
+    _SESSION_ERROR = re.compile(
+        r"\bsession\b|not\s+initializ|must\s+initializ|initializ(?:e|ation)\s+(?:required|first)", re.I
+    )
+
     def __init__(self, transport):
         self.transport = transport
+        self._session_id = None
 
-    def search(self, query, *, count, deadline, cancel):
+    def _headers(self, *, include_session=True):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if include_session and self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        return headers
+
+    @staticmethod
+    def _session_header(headers):
+        for key, value in (headers or {}).items():
+            if key.lower() == "mcp-session-id" and isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    @staticmethod
+    def _parse_rpc(body):
+        raw = body.decode("utf-8")
+        if raw.lstrip().startswith("{"):
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+            raise ValueError("JSON-RPC payload must be an object.")
+        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        for event in normalized.split("\n\n"):
+            data_lines = [line[6:] if line.startswith("data: ") else line[5:]
+                          for line in event.splitlines() if line.startswith("data:")]
+            if not data_lines:
+                continue
+            try:
+                candidate = json.loads("\n".join(data_lines))
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and ("result" in candidate or "error" in candidate):
+                return candidate
+        for line in normalized.splitlines():
+            if line.startswith("data:") and ('"result"' in line or '"error"' in line):
+                candidate = json.loads(line[5:].lstrip(" "))
+                if isinstance(candidate, dict):
+                    return candidate
+        raise ValueError("No JSON-RPC frame in SSE payload.")
+
+    @classmethod
+    def _is_session_error(cls, status, data):
+        if status in {400, 404}:
+            return True
+        if status == 200 and isinstance(data, dict):
+            result = data.get("result")
+            if data.get("error") or (isinstance(result, dict) and result.get("isError")):
+                blob = json.dumps(data)
+                if re.search(r"rate.?limit|\b429\b", blob, re.I):
+                    return False
+                return bool(cls._SESSION_ERROR.search(blob))
+        return False
+
+    def _initialize(self, deadline, cancel):
+        self._session_id = None
+        init_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": self._PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "jarvis", "version": "1.0"},
+            },
+        }).encode()
         response = self.transport.request(
-            EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=524288, method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "web_search_exa",
-                "arguments": {"query": query, "objective": query, "numResults": count}}}).encode(),
+            EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=65536, method="POST",
+            headers=self._headers(include_session=False), body=init_body,
             media=("application/json", "text/event-stream"),
         )
+        if response.status != 200:
+            return False
+        session_id = self._session_header(response.headers)
+        try:
+            data = self._parse_rpc(response.body)
+        except (RecursionError, TypeError, ValueError):
+            return False
+        result = data.get("result")
+        if data.get("error") or not isinstance(result, dict) or result.get("isError"):
+            return False
+        if not session_id and isinstance(result.get("sessionId"), str) and result["sessionId"].strip():
+            session_id = result["sessionId"].strip()
+        self._session_id = session_id
+        # Notify the server that initialization completed; servers may reply 200, 202, or 204.
+        try:
+            self.transport.request(
+                EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=16384, method="POST",
+                headers=self._headers(),
+                body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode(),
+                media=("application/json", "text/event-stream"),
+            )
+        except ToolError as exc:
+            if exc.code == "canceled":
+                raise
+        return True
+
+    @classmethod
+    def _extract_url(cls, raw_url):
+        value = raw_url.strip()
+        if match := cls._MARKDOWN_LINK.match(value):
+            value = match.group(1)
+        if value.startswith("<") and value.endswith(">"):
+            value = value[1:-1].strip()
+        return value
+
+    @classmethod
+    def _hits_from_structured(cls, payload):
+        if isinstance(payload, dict):
+            rows = payload.get("results") or payload.get("items") or payload.get("data")
+        elif isinstance(payload, list):
+            rows = payload
+        else:
+            rows = None
+        if not isinstance(rows, list):
+            return []
+        hits = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_url = row.get("url") or row.get("URL") or row.get("link") or ""
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            url = cls._extract_url(raw_url)
+            title = row.get("title") or row.get("Title") or ""
+            highlights = (row.get("highlights") or row.get("text") or row.get("snippet")
+                          or row.get("summary") or "")
+            if isinstance(highlights, list):
+                highlights = " ".join(str(item) for item in highlights if isinstance(item, str))
+            published = (row.get("publishedDate") or row.get("published_date")
+                         or row.get("published") or row.get("date") or "")
+            hits.append(Hit(url, clean(str(title))[:180], clean(str(highlights))[:450],
+                            safe_date(str(published).strip())))
+        return hits
+
+    @classmethod
+    def _parse_text_hits(cls, text):
+        stripped = text.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                structured = cls._hits_from_structured(json.loads(stripped))
+                if structured:
+                    return structured
+            except (RecursionError, TypeError, ValueError):
+                pass
+        hits = []
+        current = None
+        in_snippet = False
+        saw_divider = False
+
+        def flush():
+            nonlocal current
+            if not current:
+                return
+            lines = list(current["snippet"])
+            while lines and (not lines[-1].strip() or re.fullmatch(r"-{3,}", lines[-1].strip())):
+                lines.pop()
+            url = cls._extract_url(current["url"])
+            if url:
+                hits.append(Hit(url, clean(current["title"])[:180], clean("\n".join(lines))[:450],
+                                safe_date(current["published"].strip())))
+            current = None
+
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        for line in normalized.splitlines():
+            if re.fullmatch(r"\s*-{3,}\s*", line):
+                saw_divider = True
+                if in_snippet and current is not None:
+                    current["snippet"].append(line)
+                continue
+            match = cls._HEADER_LINE.match(line)
+            if match:
+                key = re.sub(r"\s+", " ", match.group(1).strip().lower())
+                val = match.group(2).strip()
+                if key == "title":
+                    flush()
+                    current = {"title": val, "url": "", "published": "", "snippet": []}
+                    in_snippet = False
+                    saw_divider = False
+                    continue
+                if key in cls._URL_KEYS and (not in_snippet or saw_divider):
+                    if current is None or current["url"]:
+                        flush()
+                        current = {"title": "", "url": "", "published": "", "snippet": []}
+                    current["url"] = val
+                    in_snippet = False
+                    saw_divider = False
+                    continue
+                if not in_snippet:
+                    if current is None:
+                        current = {"title": "", "url": "", "published": "", "snippet": []}
+                    if key in cls._DATE_KEYS:
+                        current["published"] = val
+                    elif key in cls._SNIPPET_KEYS:
+                        in_snippet = True
+                        if val:
+                            current["snippet"].append(val)
+                    saw_divider = False
+                    continue
+            if line.strip():
+                saw_divider = False
+            if in_snippet and current is not None:
+                current["snippet"].append(line)
+        flush()
+        if not hits and re.search(r"(?:^|\n)\s*(?:\*\*)?(?:URL|Link)(?:\*\*)?\s*:", normalized, re.I):
+            raise ToolError("provider_response", "Exa returned an invalid response.")
+        return hits
+
+    def search(self, query, *, count, deadline, cancel):
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "web_search_exa",
+            "arguments": {"query": query, "objective": query, "numResults": count}}}).encode()
+        response = data = None
+        for attempt in range(2):
+            response = self.transport.request(
+                EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=524288, method="POST",
+                headers=self._headers(), body=payload,
+                media=("application/json", "text/event-stream"),
+            )
+            if sid := self._session_header(response.headers):
+                self._session_id = sid
+            data = None
+            if response.status == 200:
+                try:
+                    data = self._parse_rpc(response.body)
+                except (RecursionError, TypeError, ValueError):
+                    raise ToolError("provider_response", "Exa returned an invalid response.") from None
+            if attempt == 0 and self._is_session_error(response.status, data):
+                if self._initialize(deadline, cancel):
+                    continue
+            break
         if response.status != 200:
             code = {401: "provider_auth", 403: "provider_auth", 422: "provider_rejected",
                     429: "provider_rate_limit"}.get(response.status, "provider_failed")
             raise ToolError(code, "Exa did not return results.")
         try:
-            text = response.body.decode("utf-8")
-            if not text.lstrip().startswith("{"):
-                text = next(line[5:] for line in text.splitlines()
-                            if line.startswith("data:") and ('"result"' in line or '"error"' in line))
-            data = json.loads(text)
             result = data.get("result")
             if data.get("error") or result.get("isError"):
                 limited = re.search(r"rate.?limit|\b429\b", json.dumps(data), re.I)
                 raise ToolError("provider_rate_limit" if limited else "provider_failed", "Exa did not return results.")
+            if isinstance(result.get("structuredContent"), (dict, list)):
+                structured = self._hits_from_structured(result["structuredContent"])
+                if structured:
+                    return structured[:count]
             text = "\n".join(part["text"] for part in result["content"] if part.get("type") == "text")
         except (AttributeError, KeyError, RecursionError, StopIteration, TypeError, ValueError):
             raise ToolError("provider_response", "Exa returned an invalid response.") from None
-        hits = []
-        for block in re.split(r"\n---\n\s*(?=Title: )", text):
-            head, _, highlights = block.partition("\nHighlights:")
-            fields = dict(re.findall(r"^(Title|URL|Published): (.*)$", head, re.M))
-            if fields.get("URL"):
-                hits.append(Hit(fields["URL"].strip(), clean(fields.get("Title", ""))[:180], clean(highlights)[:450],
-                                safe_date(fields.get("Published", "").strip())))
-        if not hits and "URL: " in text:
-            raise ToolError("provider_response", "Exa returned an invalid response.")
-        return hits[:count]
+        return self._parse_text_hits(text)[:count]
 
 
 class FixtureWeb:
@@ -245,31 +476,88 @@ def terms(text):
     return {word for word in re.findall(r"\w{2,}", text.casefold()) if word not in STOP_WORDS}
 
 
-def relevant_passage(text, query_terms):
+def passage_char_limit(context: int | None, configured: int | None = None) -> int:
+    """Scale extracted passage length for larger contexts without changing small-context behavior."""
+    if configured is not None:
+        return configured
+    if not isinstance(context, int) or context <= 4096:
+        return DEFAULT_PASSAGE_CHARS
+    scaled = DEFAULT_PASSAGE_CHARS + ((context - 4096) * 450) // 4096
+    return min(MAX_PASSAGE_CHARS, max(DEFAULT_PASSAGE_CHARS, scaled))
+
+
+def _trim_passage(text, limit):
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    matches = list(re.finditer(r"[.!?](?:\s|$)", clipped))
+    if matches and matches[-1].start() + 1 >= limit // 2:
+        return clipped[:matches[-1].start() + 1].rstrip()
+    if " " in clipped:
+        head = clipped.rsplit(" ", 1)[0].rstrip()
+        if len(head) >= limit // 2:
+            return head
+    return clipped.rstrip()
+
+
+def relevant_passage(text, query_terms, max_chars=DEFAULT_PASSAGE_CHARS):
+    max_chars = max(120, int(max_chars))
+    block_limit = min(max_chars, max(720, min(1400, max_chars // 2)))
+    window_words = 90 if block_limit <= 720 else 170
+    step_words = 65 if block_limit <= 720 else 120
     blocks = []
+    order = 0
     for line in text.splitlines():
         line = clean(line)
         if len(line) < 24:
             continue
+        if len(line) <= block_limit:
+            score = len(terms(line) & query_terms)
+            blocks.append((score, order, line))
+            order += 1
+            continue
         words = line.split()
-        for index in range(0, len(words), 65):
-            passage = " ".join(words[index:index + 90])[:720]
+        for index in range(0, len(words), step_words):
+            passage = _trim_passage(" ".join(words[index:index + window_words]), block_limit)
             score = len(terms(passage) & query_terms)
-            blocks.append((score, passage))
+            blocks.append((score, order, passage))
+            order += 1
+            if index + window_words >= len(words):
+                break
     if not blocks:
         return ""
-    blocks.sort(key=lambda block: -block[0])
-    first_score, first = blocks[0]
-    extra = next((part for score, part in blocks[1:] if score >= max(1, first_score - 1)
-                  and not set(part.split()[:12]).issubset(first.split())), "")
-    return (first + ("\n" + extra if extra else ""))[:1050]
+    blocks.sort(key=lambda block: (-block[0], block[1]))
+    first_score, _, first = blocks[0]
+    chosen = [_trim_passage(first, max_chars)]
+    used = len(chosen[0])
+    seen_words = [set(chosen[0].split())]
+    if first_score > 0:
+        min_extra_score = max(1, first_score - 1) if max_chars <= DEFAULT_PASSAGE_CHARS else 1
+        for score, _, part in blocks[1:]:
+            if score < min_extra_score:
+                continue
+            head_words = set(part.split()[:12])
+            if any(part in existing or head_words.issubset(words) for existing, words in zip(chosen, seen_words)):
+                continue
+            remaining = max_chars - used - 1
+            if remaining < 60:
+                break
+            snippet = part if len(part) <= remaining else _trim_passage(part, remaining)
+            if len(snippet) < 60:
+                continue
+            chosen.append(snippet)
+            used += 1 + len(snippet)
+            seen_words.append(set(snippet.split()))
+            if max_chars - used - 1 < 60:
+                break
+    return "\n".join(chosen)[:max_chars]
 
 
 def source_id(url):
     return "W" + sha256(url.encode()).hexdigest()[:12]
 
 
-def extract_page(url, response, query_terms):
+def extract_page(url, response, query_terms, *, max_chars=DEFAULT_PASSAGE_CHARS):
     header = Message()
     header["Content-Type"] = response.headers["Content-Type"]
     if header.get_content_type() not in MEDIA:
@@ -283,7 +571,7 @@ def extract_page(url, response, query_terms):
         page.feed(text)
         page.close()
         text = "".join(page.body)
-    passage = relevant_passage(text, query_terms)
+    passage = relevant_passage(text, query_terms, max_chars=max_chars)
     if len(passage) < 55 or (query_terms and not terms(passage) & query_terms):
         raise ToolError("thin_page", "The document lacked enough relevant readable text.")
     canonical = page.meta.get("canonical")
@@ -352,6 +640,7 @@ class WebSearch:
             self.settings = SearchSettings.model_validate(config.search)
         except ValidationError:
             raise JarvisError("Check the [search] provider and budget settings in TOML.") from None
+        self.passage_chars = passage_char_limit(getattr(config, "context", None), self.settings.passage_chars)
         self.name = resolve_provider(self.settings.provider, config.credentials.source("brave") is not None)
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.transport = transport or PublicHTTP()
@@ -417,7 +706,9 @@ class WebSearch:
             fetched_url = url
             try:
                 fetched_url, response = budget.fetch(url, self.transport, cancel)
-                fetched_url, title, passage, dates = extract_page(fetched_url, response, query_terms)
+                fetched_url, title, passage, dates = extract_page(
+                    fetched_url, response, query_terms, max_chars=self.passage_chars
+                )
                 source = Source(source_id(fetched_url), fetched_url, title or hit.title, "page", self.clock(),
                                 passage, **dates)
             except ToolError as exc:

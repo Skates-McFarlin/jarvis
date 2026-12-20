@@ -200,6 +200,17 @@ ApplicationWindow {
                     onClicked: AppState.openWorkspaceTab("diagnostics")
                 }
 
+                // Active Harness Tier badge (Compact / Expanded)
+                PillBadge {
+                    objectName: "harnessTierBadge"
+                    visible: root.width >= 960
+                    text: AppState.harnessTierLabel
+                    tone: AppState.harnessTier === "expanded" ? "accent" : "neutral"
+                    clickable: true
+                    tooltipText: "Harness Tier: " + AppState.harnessBadgeText + " (click to configure)"
+                    onClicked: AppState.openWorkspaceTab("diagnostics")
+                }
+
                 // Command Palette button (Ctrl+K)
                 IconButton {
                     iconName: "command"

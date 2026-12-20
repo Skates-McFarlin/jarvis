@@ -8,6 +8,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -204,6 +205,9 @@ class FastmailMcpClient:
             raise JarvisError("Set tools.fastmail.timeout_seconds between 0 and 60.")
         self.timeout = float(timeout)
         self.credentials = credentials or Credentials({"fastmail": opts}, None)
+        self._session_lock = threading.Lock()
+        self._session: int | None = None
+        self._session_owner = None
 
     @classmethod
     def from_config(cls, config) -> FastmailMcpClient | None:
@@ -226,11 +230,47 @@ class FastmailMcpClient:
         """Open an MCP session and return its handle."""
         return self._ask("open", {})["session"]
 
-    def _call(self, session: int, tool: str, arguments: dict) -> dict:
-        return self._ask(tool, {"session": session, **arguments})
+    def _ensure_session(self, *, failed: int | None = None) -> int:
+        with self._session_lock:
+            owner = getattr(self.credentials, "_process", None)
+            if (self._session is None
+                    or (failed is not None and self._session == failed)
+                    or owner is not self._session_owner
+                    or getattr(owner, "closed", False)):
+                self._session = None
+                self._session_owner = None
+                self._session = self._connect()
+                self._session_owner = getattr(self.credentials, "_process", None)
+            return self._session
 
-    def _search(self, session, query: str, limit: int) -> tuple[list[dict], bool]:
-        found = _result_object(self._call(session, "search_email", {"query": query or INBOX_QUERY, "limit": limit}))
+    def _invalidate_session(self, session: int) -> None:
+        with self._session_lock:
+            if self._session == session:
+                self._session = None
+                self._session_owner = None
+
+    def _call(self, tool: str, arguments: dict) -> dict:
+        session = self._ensure_session()
+        try:
+            return self._ask(tool, {"session": session, **arguments})
+        except ToolError as exc:
+            if exc.code == "fastmail_auth":
+                self._invalidate_session(session)
+                raise
+            if exc.code != "mcp_session_expired":
+                raise
+        # Fastmail returned HTTP 404 (expired session) before executing the tool; re-open once.
+        # Ambiguous write failures (outcome_unknown / DRAFT_UNKNOWN) never take this path.
+        session = self._ensure_session(failed=session)
+        try:
+            return self._ask(tool, {"session": session, **arguments})
+        except ToolError as exc:
+            if exc.code in {"fastmail_auth", "mcp_session_expired"}:
+                self._invalidate_session(session)
+            raise
+
+    def _search(self, query: str, limit: int) -> tuple[list[dict], bool]:
+        found = _result_object(self._call("search_email", {"query": query or INBOX_QUERY, "limit": limit}))
         results = found.get("results")
         if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
             raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
@@ -238,7 +278,7 @@ class FastmailMcpClient:
 
     def search(self, query: str = "", limit: int = 10) -> str:
         """List matching emails as text. An empty query lists the latest inbox email."""
-        results, more = self._search(self._connect(), query, limit)
+        results, more = self._search(query, limit)
         if not results:
             return f"No emails match the search: {query or INBOX_QUERY}"
         count = f"{len(results)} emails shown" + (", and more match" if more else "")
@@ -269,7 +309,6 @@ class FastmailMcpClient:
         """
         if side not in {"recipients", "senders"}:
             raise ToolError("invalid_arguments", "Choose senders or recipients.")
-        session = self._connect()
         if side == "recipients":
             filters = " ".join(term for term in query.split() if term.lower() != SENT_QUERY)
             search = f"{SENT_QUERY} {filters}".strip()
@@ -285,7 +324,7 @@ class FastmailMcpClient:
             arguments = {"query": search, "limit": min(SENT_PAGE, max_emails - scanned)}
             if cursor:
                 arguments["cursor"] = cursor
-            found = _result_object(self._call(session, "search_email", arguments))
+            found = _result_object(self._call("search_email", arguments))
             results = found.get("results")
             if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
                 raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected mail result.")
@@ -314,7 +353,7 @@ class FastmailMcpClient:
 
     def messages(self, query: str = "", limit: int = 20) -> tuple[list[dict], bool]:
         """Find emails and return their ID, subject and sender, newest first, and whether more match."""
-        results, more = self._search(self._connect(), query, limit)
+        results, more = self._search(query, limit)
         found = []
         for email in results:
             name, address = next(iter(_addresses(email.get("from"))), ("", ""))
@@ -325,21 +364,20 @@ class FastmailMcpClient:
 
     def message(self, email_id: str) -> str:
         """Return one email as text."""
-        email = _result_object(self._call(self._connect(), "read_email", {"id": email_id}))
+        email = _result_object(self._call("read_email", {"id": email_id}))
         body = email.get("bodyText")
         return "\n".join(_headers(email)) + "\n\n" + (body.strip() if isinstance(body, str) and body.strip()
                                                      else "(no text)")
 
     def read_with_id(self, query: str = "") -> tuple[str, str]:
         """Return (email_id, formatted text) for the newest matching email."""
-        session = self._connect()
-        results, more = self._search(session, query, 1)
+        results, more = self._search(query, 1)
         if not results:
             raise ToolError("not_found", f"No emails match the search: {query or INBOX_QUERY}")
         email_id = results[0].get("id")
         if not isinstance(email_id, str) or not email_id:
             raise ToolError("mcp_protocol", "Fastmail MCP returned an email without an ID.")
-        email = _result_object(self._call(session, "read_email", {"id": email_id}))
+        email = _result_object(self._call("read_email", {"id": email_id}))
         rows = _headers(email)
         attachments = email.get("attachments")
         names = [_line(item.get("name")) or "(unnamed)" for item in attachments if isinstance(item, dict)] \
@@ -368,7 +406,7 @@ class FastmailMcpClient:
         fmt: str = "markdown",
     ) -> dict:
         """Create a draft email in Fastmail's Drafts folder (never sends)."""
-        call_result = self._call(self._connect(), "draft_email", {
+        call_result = self._call("draft_email", {
             "subject": subject, "body": body, "format": fmt, "to": list(to), "cc": list(cc), "bcc": list(bcc)})
         draft_id = _extract_draft_id(call_result)
         return {"draft_id": draft_id, "subject": subject, "to": list(to)}

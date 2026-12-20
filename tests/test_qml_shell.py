@@ -788,3 +788,29 @@ def test_tray_uses_the_shortcut_icon(qapp) -> None:
     assert not tray._build_tray_icon().isNull()
     tray.set_status("error", "boom")
     assert not tray._build_tray_icon().isNull()
+
+
+def test_harness_tier_badge_and_manual_override_in_qml(qml_session, qapp: QApplication) -> None:
+    app_state = qml_session.app_state
+    assert app_state.harnessOverride == "auto"
+    assert app_state.harnessTier == "compact"
+    assert app_state.harnessTierLabel == "Compact"
+
+    app_state.setHarnessOverride("expanded")
+    qapp.processEvents()
+    assert app_state.harnessOverride == "expanded"
+    assert app_state.harnessTier == "expanded"
+    assert app_state.harnessTierLabel == "Expanded"
+    assert qml_session.context.config.harness.tier == "expanded"
+
+    app_state.setHarnessOverride("compact")
+    qapp.processEvents()
+    assert app_state.harnessOverride == "compact"
+    assert app_state.harnessTier == "compact"
+    assert qml_session.context.config.harness.tier == "compact"
+
+    app_state.setHarnessOverride("auto")
+    qapp.processEvents()
+    assert app_state.harnessOverride == "auto"
+    assert app_state.harnessTier == "compact"
+    assert qml_session.warnings == []

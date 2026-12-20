@@ -15,6 +15,33 @@ timeout_seconds = 2.0
 clipboard_read = false
 clipboard_write = false
 
+[tools.mcp_servers.browser]
+enabled = false
+kind = "browser"
+allow_shims = true
+command = ["npx.cmd", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]
+read_only_tools = [
+  "browser_navigate",
+  "browser_navigate_back",
+  "browser_snapshot",
+  "browser_wait_for",
+  "browser_console_messages",
+  "browser_network_requests",
+  "browser_close",
+]
+tools = [
+  "browser_click",
+  "browser_type",
+  "browser_fill_form",
+  "browser_select_option",
+  "browser_press_key",
+  "browser_drag",
+  "browser_handle_dialog",
+]
+timeout_seconds = 30.0
+idle_seconds = 120.0
+allowed_origins = []  # Add strict local origins like "http://127.0.0.1:3000" only when needed.
+
 [search]
 provider = "auto"  # Brave if a key is set, otherwise Exa without a key.
 automatic = true

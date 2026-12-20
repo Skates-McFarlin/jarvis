@@ -396,6 +396,53 @@ def lexical_route(text, allowed):
     return route
 
 
+# Cues that a request may benefit from model-assisted tool choice in expanded mode when lexical_route missed.
+EXPANDED_TOOL_HINT = re.compile(
+    r"\b(?:read|open|check|inspect|look\s+(?:at|in|inside|through|up)|search|find|list|fetch|pull|get|"
+    r"draft|save|write|create|export|compare|cross[- ]?check|summarize|summarise)\b.{0,80}"
+    r"\b(?:files?|notes?|drafts?|folders?|documents?|memo|report|csv|lists?|e-?mails?|inbox|mail(?:box)?|"
+    r"sent|fastmail|mcp|tools?|servers?|resources?|sources?|contacts?)\b",
+    re.I,
+)
+
+
+def expanded_tool_candidates(allowed: Collection[str]) -> tuple[str, ...]:
+    """Return sorted non-explicit, non-workspace tools permitted for model-assisted tool routing."""
+    return tuple(
+        sorted(
+            name
+            for name in allowed
+            if name in TOOLS
+            and not TOOLS[name].explicit
+            and not name.startswith("workspace_")
+            and name != "web_search"
+        )
+    )
+
+
+def expanded_tool_route(text: str, allowed: Collection[str], base: Route | None = None) -> Route:
+    """In expanded harness mode, allow model-assisted tool choice on no-match or multi-tool requests.
+
+    Security invariant: never overrides denied, mail_unavailable, explicit_required, or target_required routes,
+    and never exposes explicit-only or unpermitted tools.
+    """
+    route = base if base is not None else lexical_route(text, allowed)
+    if route.decision in {"propose", "denied", "mail_unavailable", "explicit_required", "target_required"}:
+        return route
+    candidates = expanded_tool_candidates(allowed)
+    if not candidates:
+        return route
+    if route.decision == "ambiguous":
+        return Route(candidates, None, "model_choice")
+    if route.decision == "text":
+        first_line = text.strip().partition("\n")[0]
+        if capability_question(text) or MENTION_ONLY.search(first_line):
+            return route
+        if MULTI_STEP_WORKFLOW.search(text) or EXPANDED_TOOL_HINT.search(first_line):
+            return Route(candidates, None, "model_choice")
+    return route
+
+
 def _route_request(text, allowed):
     # Route on the request line only. Draft body text can contain file names or action words.
     request = text.partition("\n")[0]
@@ -455,7 +502,7 @@ def _route_request(text, allowed):
         return Route(names, decision="ambiguous")
     if TOOLS[names[0]].explicit:
         return Route(names, decision="explicit_required")
-    if names[0] == "email_draft_create" or names[0] in MAIL_TOOLS:
+    if names[0] in {"email_draft_create", "mcp_call", "mcp_list_tools"} or names[0] in MAIL_TOOLS:
         return Route(names, None, "propose")
     if not targets:
         return Route(names, decision="target_required")
@@ -631,6 +678,7 @@ def classify_request(
     knowledge_probe: Callable[[], tuple[bool, Sequence[Mapping[str, Any]]]] | None = None,
     decisions: Decisions | None = None,
     parallel: int | None = None,
+    harness_tier: str = "compact",
 ) -> RoutingDecision:
     """Classify a request by rules. Only a message no rule recognises is put to the main model, if *decisions* is given.
 
@@ -818,9 +866,15 @@ def classify_request(
 
     # 5. Multi-step tool workflows (reuses lexical_route over TOOLS registry)
     tool_route = lexical_route(text, allowed) if tool_mode != "off" else Route()
+    if tool_mode != "off" and harness_tier == "expanded":
+        tool_route = expanded_tool_route(text, allowed, tool_route)
     multi_step_cue = bool(MULTI_STEP_WORKFLOW.search(request))
     if tool_mode != "off" and (tool_route.decision != "text" or multi_step_cue):
-        default_runtime = "thinking" if (multi_step_cue or complex_cue or tool_route.decision == "ambiguous") else "fast"
+        default_runtime = (
+            "thinking"
+            if (multi_step_cue or complex_cue or tool_route.decision in {"ambiguous", "model_choice"})
+            else "fast"
+        )
         resolved = forced_runtime or default_runtime
         reason = f"tool_{tool_route.decision}" if tool_route.decision != "text" else "multi_step_cue"
         return RoutingDecision(

@@ -34,7 +34,7 @@ from .web_search import resolve_provider
 
 MAX_STEPS = 8
 MAX_READS = 8
-PLAN_ACTION = re.compile(r'^\s*\{\s*"action"\s*:\s*"plan"')
+PLAN_ACTION = re.compile(r'^\s*(?:(?is:<think>.*?</think>\s*))?\{\s*"action"\s*:\s*"plan"')
 RESULT_CHARS = 4000
 # The plan shows everything these save, so approving it approves them.
 SHOWN_IN_FULL = {"draft_create", "email_draft_create"}
@@ -69,13 +69,77 @@ If user_instructions is present, follow them for how to do the work. The request
 If user_updates is present, the user sent those directions while you worked. Follow them over the request, newest first."""
 
 
+def research_schema(reads, steps):
+    """Discriminated JSON schema for one planner action: read tool, plan, or answer."""
+    branches = [
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": [name]},
+                "arguments": TOOLS[name].schema.model_json_schema(),
+            },
+            "required": ["action", "arguments"],
+            "additionalProperties": False,
+        }
+        for name in reads
+    ]
+    if steps:
+        step_branches = [
+            {
+                "type": "object",
+                "properties": {
+                    "purpose": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "tool": {"type": "string", "enum": [name]},
+                    "arguments": TOOLS[name].schema.model_json_schema(),
+                },
+                "required": ["purpose", "tool", "arguments"],
+                "additionalProperties": False,
+            }
+            for name in steps
+        ]
+        step_schema = step_branches[0] if len(step_branches) == 1 else {"anyOf": step_branches}
+        branches.append({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["plan"]},
+                "arguments": {
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_STEPS,
+                            "items": step_schema,
+                        },
+                    },
+                    "required": ["summary", "steps"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["action", "arguments"],
+            "additionalProperties": False,
+        })
+    branches.append({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["answer"]},
+            "arguments": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        "required": ["action", "arguments"],
+        "additionalProperties": False,
+    })
+    return {"anyOf": branches}
+
+
 class PlanRun:
     """Plans one request and, once approved, carries it out. Every finished part is kept in run."""
 
-    def __init__(self, flow, task_id, text, *, run=None, cancel=None, online=None, on_status=None, parent=None):
+    def __init__(self, flow, task_id, text, *, run=None, cancel=None, online=None, on_status=None, parent=None,
+                 mode=None):
         self.flow, self.task_id, self.text = flow, task_id, text
         self.run = run if run is not None else LocalSteps()
-        self.cancel, self.online, self.parent = cancel, online, parent or {}
+        self.cancel, self.online, self.parent, self.mode = cancel, online, parent or {}, mode
         self.status = on_status or (lambda _: None)
         self.attempt = flow.guided(flow.attempt(task_id, "plan", **self.parent), ("draft_read",))
         self.attempt.taint.mark(*self.run.get("plan_taint", []))
@@ -87,6 +151,12 @@ class PlanRun:
             self.reads.append("web_search")
         self.steps = [name for name in TOOLS if name in flow.permitted(role) - READ_ONLY_TOOLS
                       and not TOOLS[name].explicit]
+
+    def _mode_name(self):
+        setting = getattr(self.flow, "plan_proposal_mode", "auto")
+        if setting == "auto" and self.mode is None and getattr(self.flow, "proposal_mode", "auto") == "thinking":
+            setting = "thinking"
+        return self.flow.resolve_proposal_mode(self.mode or "fast", setting=setting)
 
     def start(self):
         """Return the receipt of the finished plan, or None when the request only needs an answer."""
@@ -108,29 +178,35 @@ class PlanRun:
         system = ensure_untrusted_policy(
             INSTRUCTIONS + "\n\nRead tools:\n" + envelope_catalog(self.reads) + "\n\nStep tools, only for use in a plan:\n"
             + envelope_catalog(self.steps))
-        schema = {"type": "object", "properties": {
-            "action": {"type": "string", "enum": [*self.reads, "plan", "answer"]},
-            "arguments": {"type": "object", "additionalProperties": True},
-        }, "required": ["action", "arguments"], "additionalProperties": False}
         while len(history) < budget:
             check_turn(self.cancel)
             self.run.take_steering()
             config = self.flow.config = fit_config(self.flow.config, self.flow.runtime)
-            mode = replace(config.modes["fast"], temperature=0, max_tokens=min(3072, config.context // 3))
             messages = [message("system", system),
                         message("user", self.context(history, budget - len(history), len(system.encode("utf-8"))))]
             self.run.put("plan_taint", sorted(self.attempt.taint.sources))
             assert_messages_isolated(messages)
+            private_read = bool(
+                self.attempt.taint.sources - {"web"}
+                or any(item["action"] in READ_ONLY_TOOLS - {"web_search"} for item in history)
+            )
+            allowed_reads = [name for name in self.reads if not (private_read and name == "web_search")]
+            schema = research_schema(allowed_reads, self.steps)
             room = output_room(config.context, estimate_messages_tokens(merge_consecutive_user(messages)))
+            mode_name = self._mode_name()
+            if mode_name == "thinking":
+                mode = replace(config.modes["thinking"], max_tokens=max(1, min(config.modes["thinking"].max_tokens, room)))
+            else:
+                mode = replace(config.modes["fast"], temperature=0, max_tokens=min(3072, config.context // 3))
             try:
                 with request_scope("plan"):
-                    reply = self.flow.runtime.generate(messages, "fast", mode, envelope=schema,
+                    reply = self.flow.runtime.generate(messages, mode_name, mode, envelope=schema,
                                                        **({"cancel": self.cancel} if self.cancel is not None else {}))
                     # A plan needs more than a read. Write it again with the room the prompt leaves.
                     if reply.cut_off and room > mode.max_tokens and PLAN_ACTION.match(reply.text):
                         mode = replace(mode, max_tokens=room)
                         reply = self.flow.runtime.generate(
-                            messages, "fast", mode, envelope=schema,
+                            messages, mode_name, mode, envelope=schema,
                             **({"cancel": self.cancel} if self.cancel is not None else {}))
             except JarvisError as exc:
                 if needs_shorter_prompt(exc):

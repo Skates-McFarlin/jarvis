@@ -27,13 +27,20 @@ EMAIL = {
 
 
 class _MockFastmailState:
-    def __init__(self, *, sse=False, fail_auth=False, tool_error=False, results=(EMAIL,), body="The visit is on Friday."):
+    def __init__(self, *, sse=False, fail_auth=False, tool_error=False, results=(EMAIL,), body="The visit is on Friday.",
+                 protocol_version="2025-11-25"):
         self.sse = sse
         self.fail_auth = fail_auth
         self.tool_error = tool_error
         self.calls = []
         self.results = list(results)
         self.body = body
+        self.protocol_version = protocol_version
+        self.session_counter = 0
+        self.active_session = None
+        self.expired_sessions = set()
+        self.always_404 = False
+        self.rate_limit_replies = []  # Queue of Retry-After header values (None = omit header) to return 429 for.
         self.reply = None  # Answers tools/call itself, given the request handler.
 
     def tool_names(self):
@@ -60,10 +67,19 @@ def _start_mock_mcp(state: _MockFastmailState):
             state.calls.append({
                 "auth": self.headers.get("Authorization"),
                 "session": self.headers.get("Mcp-Session-Id"),
+                "protocol_version": self.headers.get("MCP-Protocol-Version"),
                 "body": body,
             })
             if state.fail_auth or self.headers.get("Authorization") != "Bearer test-secret-token":
                 self.send_response(401)
+                self.end_headers()
+                return
+
+            if state.rate_limit_replies:
+                retry_after = state.rate_limit_replies.pop(0)
+                self.send_response(429)
+                if retry_after is not None:
+                    self.send_header("Retry-After", retry_after)
                 self.end_headers()
                 return
 
@@ -75,16 +91,23 @@ def _start_mock_mcp(state: _MockFastmailState):
                 return
 
             if method == "initialize":
+                state.session_counter += 1
+                state.active_session = "sess-123" if state.session_counter == 1 else f"sess-{state.session_counter}"
                 payload = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "protocolVersion": "2025-11-25",
+                        "protocolVersion": state.protocol_version,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "fastmail-mock", "version": "1.0"},
                     },
                 }
             elif method == "tools/call":
+                incoming_session = self.headers.get("Mcp-Session-Id")
+                if state.always_404 or (incoming_session and incoming_session in state.expired_sessions):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 if state.reply is not None:
                     state.reply(self)
                     return
@@ -109,7 +132,7 @@ def _start_mock_mcp(state: _MockFastmailState):
                 payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Unknown method"}}
 
             self.send_response(200)
-            self.send_header("Mcp-Session-Id", "sess-123")
+            self.send_header("Mcp-Session-Id", state.active_session or "sess-123")
             if state.sse:
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -169,6 +192,9 @@ class FastmailMcpTests(unittest.TestCase):
                     ])
                     self.assertEqual(mock_state.calls[1]["session"], "sess-123")
                     self.assertEqual(mock_state.calls[2]["session"], "sess-123")
+                    self.assertIsNone(mock_state.calls[0]["protocol_version"])
+                    self.assertEqual(mock_state.calls[1]["protocol_version"], "2025-11-25")
+                    self.assertEqual(mock_state.calls[2]["protocol_version"], "2025-11-25")
                     call_params = mock_state.calls[2]["body"]["params"]
                     self.assertEqual(call_params["name"], "draft_email")
                     self.assertEqual(call_params["arguments"], {
@@ -360,6 +386,92 @@ class FastmailMcpTests(unittest.TestCase):
         with self.assertRaises(ToolError) as ctx:
             client.search()
         self.assertEqual(ctx.exception.code, "fastmail_failed")
+
+    def test_session_reuse_protocol_header_and_incrementing_ids(self):
+        mock_state = _MockFastmailState(protocol_version="2025-06-18")
+        client = FastmailMcpClient({"url": self._serve(mock_state), "token": "test-secret-token"})
+
+        self.assertIn("Boiler service", client.search("from:alice", 5))
+        self.assertIn("Friday", client.read("from:alice"))
+        draft = client.create_draft(subject="Hi", body="Hello", to=["alice@example.com"])
+        self.assertEqual(draft["draft_id"], "M-draft-42")
+
+        methods = [c["body"]["method"] for c in mock_state.calls]
+        self.assertEqual(methods, [
+            "initialize", "notifications/initialized",
+            "tools/call", "tools/call", "tools/call", "tools/call",
+        ])
+        # Negotiated MCP-Protocol-Version header is absent on initialize and sent on every post-initialize call.
+        self.assertIsNone(mock_state.calls[0]["protocol_version"])
+        self.assertEqual([c["protocol_version"] for c in mock_state.calls[1:]], ["2025-06-18"] * 5)
+        self.assertEqual([c["session"] for c in mock_state.calls[1:]], ["sess-123"] * 5)
+        # JSON-RPC request IDs strictly increment across initialize and tools/call (notifications omit id).
+        self.assertNotIn("id", mock_state.calls[1]["body"])
+        ids = [c["body"]["id"] for c in mock_state.calls if "id" in c["body"]]
+        self.assertEqual(ids, [1, 2, 3, 4, 5])
+
+    def test_expired_session_404_reopens_once_and_persistent_404_stops(self):
+        mock_state = _MockFastmailState()
+        client = FastmailMcpClient({"url": self._serve(mock_state), "token": "test-secret-token"})
+
+        self.assertIn("Boiler service", client.search())
+        self.assertEqual(mock_state.session_counter, 1)
+
+        # Expire the first session; search and draft should transparently re-open once and reuse the new session.
+        mock_state.expired_sessions.add("sess-123")
+        self.assertIn("Boiler service", client.search())
+        self.assertEqual(mock_state.session_counter, 2)
+        self.assertEqual(mock_state.calls[-1]["session"], "sess-2")
+
+        mock_state.expired_sessions.add("sess-2")
+        draft = client.create_draft(subject="Reopen", body="Body", to=["alice@example.com"])
+        self.assertEqual(draft["draft_id"], "M-draft-42")
+        self.assertEqual(mock_state.session_counter, 3)
+        self.assertEqual(mock_state.calls[-1]["session"], "sess-3")
+
+        # Persistent 404 re-opens at most once and raises mcp_session_expired instead of looping.
+        mock_state.always_404 = True
+        with self.assertRaises(ToolError) as ctx:
+            client.search()
+        self.assertEqual(ctx.exception.code, "mcp_session_expired")
+        self.assertEqual(mock_state.session_counter, 4)
+
+    def test_rate_limit_429_retry_after_and_fast_fail(self):
+        mock_state = _MockFastmailState()
+        client = FastmailMcpClient({
+            "url": self._serve(mock_state),
+            "token": "test-secret-token",
+            "timeout_seconds": 1.0,
+        })
+        # Warm up session first.
+        self.assertIn("Boiler service", client.search())
+
+        # Bounded Retry-After within deadline retries once and succeeds.
+        mock_state.rate_limit_replies = ["0"]
+        self.assertIn("Boiler service", client.search())
+
+        # Missing Retry-After fails immediately with fastmail_rate_limit (no retry).
+        calls_before = len(mock_state.calls)
+        mock_state.rate_limit_replies = [None]
+        with self.assertRaises(ToolError) as ctx:
+            client.search()
+        self.assertEqual(ctx.exception.code, "fastmail_rate_limit")
+        self.assertEqual(len(mock_state.calls), calls_before + 1)
+
+        # Retry-After exceeding remaining deadline fails immediately without sleeping 60s.
+        mock_state.rate_limit_replies = ["60"]
+        with self.assertRaises(ToolError) as ctx:
+            client.search()
+        self.assertEqual(ctx.exception.code, "fastmail_rate_limit")
+        self.assertIn("60", str(ctx.exception))
+
+        # Consecutive 429 responses stop after the single bounded retry.
+        calls_before = len(mock_state.calls)
+        mock_state.rate_limit_replies = ["0", "0"]
+        with self.assertRaises(ToolError) as ctx:
+            client.search()
+        self.assertEqual(ctx.exception.code, "fastmail_rate_limit")
+        self.assertEqual(len(mock_state.calls), calls_before + 2)
 
     def test_mailbox_requests_never_become_web_searches(self):
         cases = {

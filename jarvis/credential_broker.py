@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, ValidationError
 
 from .credentials import dpapi
-from .fastmail_transport import FastmailTransport
+from .fastmail_transport import FastmailTransport, McpSession
 from .public_http import PublicHTTP
 from .tool_schema import EmailAddress, Strict, ToolError
 
@@ -77,15 +77,15 @@ class Broker:
         self.from_address = (fastmail.pop("from_address", None) or "").strip()
         self.fastmail = FastmailTransport(**fastmail)
         self.web = web or PublicHTTP()
-        self.sessions: dict[int, str | None] = {}
+        self.sessions: dict[int, McpSession] = {}
         self.opened = 0
         self.lock = threading.Lock()
 
     def open(self, token, args):
-        session_id = self.fastmail.open(token)
+        session = self.fastmail.open_session(token)
         with self.lock:
             self.opened += 1
-            self.sessions[self.opened] = session_id
+            self.sessions[self.opened] = session
             while len(self.sessions) > MAX_SESSIONS:
                 del self.sessions[next(iter(self.sessions))]
             return {"session": self.opened}
@@ -94,8 +94,15 @@ class Broker:
         with self.lock:
             if handle not in self.sessions:
                 raise ToolError("mcp_unavailable", "The Fastmail connection was lost. Try again.")
-            session_id = self.sessions[handle]
-        return self.fastmail.call(token, session_id, tool, arguments, **options)
+            session = self.sessions[handle]
+        try:
+            return self.fastmail.call(token, session, tool, arguments, **options)
+        except ToolError as exc:
+            if exc.code == "mcp_session_expired":
+                with self.lock:
+                    if self.sessions.get(handle) is session:
+                        del self.sessions[handle]
+            raise
 
     def search_email(self, token, args):
         return self.fastmail_call(token, args.session, "search_email",

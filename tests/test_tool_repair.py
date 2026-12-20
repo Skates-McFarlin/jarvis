@@ -110,6 +110,40 @@ class RepairTests(unittest.TestCase):
             text = json.dumps(value)
             self.assertEqual(json.loads(normalize_json(text)), value)
 
+    def test_single_leading_think_block_strips_safely(self):
+        want = {"query": "from:alice", "limit": 5}
+        for raw in (
+            '<think>Let me check Alice\'s mail.</think>{"action":"email_search","arguments":{"query":"from:alice","limit":5}}',
+            '<think>Line 1\n{"action":"none","arguments":{}}\n</think>\n{"action":"email_search","arguments":{"query":"from:alice","limit":5}}',
+            '<THINK>Reasoning</THINK>\n```json\n{"action":"email_search","arguments":{"query":"from:alice","limit":5}}\n```',
+            "<think>Reasoning</think> {'action':'email_search','arguments':{'query':'from:alice','limit':5,}}",
+        ):
+            with self.subTest(raw=raw[:80]):
+                self.healed(raw, "email_search", **want)
+
+        # <think> inside a JSON string value is untouched by strict parsing.
+        literal = '{"action":"draft_create","arguments":{"name":"a.md","content":"<think>keep me</think>"}}'
+        envelope, repaired = heal_envelope(literal)
+        self.assertFalse(repaired)
+        self.assertEqual(envelope.arguments.content, "<think>keep me</think>")
+
+        # Unclosed, duplicated, prefixed, suffixed, empty, truncated, or ambiguous cases still fail.
+        for bad in (
+            '<think>unclosed reasoning {"action":"email_read","arguments":{}}',
+            '<think>first</think><think>second</think>{"action":"email_read","arguments":{}}',
+            'Sure! <think>reasoning</think>{"action":"email_read","arguments":{}}',
+            '<think>reasoning</think> I will not run {"action":"email_read","arguments":{}}',
+            '<think>{"action":"email_read","arguments":{}}</think>',
+            '<think>reasoning</think>   ',
+            '<think>reasoning</think>{"action":"email_search","arguments":{"query":"from:alice"',
+            '<think>reasoning</think>{"action":"none","arguments":{}}{"action":"email_read","arguments":{}}',
+            '<think>reasoning</think>{"action":"draft_create","arguments":{"name":"a.md","name":"b.md","content":"x"}}',
+        ):
+            with self.subTest(bad=bad[:80]):
+                with self.assertRaises(ToolError) as caught:
+                    heal_envelope(bad)
+                self.assertEqual(caught.exception.code, "invalid_json")
+
 
 if __name__ == "__main__":
     unittest.main()

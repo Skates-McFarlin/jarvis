@@ -181,8 +181,41 @@ Rectangle {
             }
 
             PillBadge {
+                text: AppState.harnessTierLabel
+                tone: AppState.harnessTier === "expanded" ? "accent" : "neutral"
+            }
+
+            PillBadge {
                 text: card.draftIsMoe ? "MoE" : "Dense"
                 tone: card.draftIsMoe ? "accent" : "neutral"
+            }
+        }
+
+        // 0. Harness Tier one-click selector (Auto / Compact / Expanded — applies immediately)
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 5
+
+            Text {
+                textFormat: Text.PlainText
+                text: "Harness Tier"
+                color: Theme.textSecondary
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                Layout.fillWidth: true
+            }
+
+            Repeater {
+                model: [
+                    { id: "auto", label: "Auto" },
+                    { id: "compact", label: "Compact" },
+                    { id: "expanded", label: "Expanded" }
+                ]
+                delegate: OptionChip {
+                    label: modelData.label
+                    selected: AppState.harnessOverride === modelData.id
+                    onClicked: AppState.setHarnessOverride(modelData.id)
+                }
             }
         }
 
@@ -215,7 +248,7 @@ Rectangle {
                 spacing: 5
 
                 Repeater {
-                    model: [4096, 8192, 16384, 32768]
+                    model: [4096, 8192, 16384, 32768, 65536]
                     delegate: OptionChip {
                         visible: modelData <= card.draftMaxContextLimit
                         label: (modelData / 1024) + "K"

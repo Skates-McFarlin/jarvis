@@ -19,14 +19,16 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from jarvis.config import Config, Endpoint, JarvisError, Mode
+from jarvis.config import COMPACT_HARNESS, EXPANDED_HARNESS, Config, Endpoint, JarvisError, Mode
 from jarvis.core import Core
 from jarvis.errors import RuntimeFailureError, StructuredError
 from jarvis.hardware_probe import HardwareProfile, simulate_hardware
 from jarvis.model_registry import (
     DEFAULT_MODEL_ID,
-    MODEL_ID_ORNITH_9B,
+    MODEL_ID_GEMMA_26B_MOE,
     MODEL_ID_MINICPM_15B_MOE,
+    MODEL_ID_ORNITH_9B,
+    MODEL_ID_QWEN_35B_MOE,
     MODEL_ID_QWEN_9B,
     ModelRegistry,
     ModelTuningConfig,
@@ -36,9 +38,14 @@ from jarvis.model_registry import (
 )
 from jarvis.model_switcher import ModelSwitcher
 from jarvis.resource_governor import ResourceGovernor
+from jarvis.routing import classify_request, expanded_tool_route, lexical_route
 from jarvis.runtime import Llama, Result
 from jarvis.state import State
+from jarvis.tool_flow import Receipt, ToolFlow
+from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
+from jarvis.web_search import Hit, Lookup, Source, WebSearch
+from jarvis.workspace import Workspace, instructions as workspace_instructions
 
 
 def _make_config(root: Path) -> Config:
@@ -129,8 +136,16 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
                 MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
+                MODEL_ID_QWEN_35B_MOE,
+                MODEL_ID_GEMMA_26B_MOE,
             },
         )
+        # Small models stay on compact harness; bigger 32 GB models default to expanded.
+        self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].harness_tier, "compact")
+        self.assertEqual(p8[MODEL_ID_QWEN_9B].harness_tier, "compact")
+        self.assertEqual(p8[MODEL_ID_ORNITH_9B].harness_tier, "compact")
+        self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].harness_tier, "expanded")
+        self.assertEqual(p8[MODEL_ID_GEMMA_26B_MOE].harness_tier, "expanded")
         # MiniCPM5 15B-A2.5B MoE: default 24K F16 KV + --n-cpu-moe 14
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].architecture, "moe")
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.gpu_layers, 99)
@@ -160,7 +175,7 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
 
     def test_retired_model_is_removed_from_saved_registry(self):
         hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
-        for retired in ("qwen-3.5-35b-a3b", "gemma-4-e4b", "lfm2.5-8b-a1b", "gemma-4-26b-a4b"):
+        for retired in ("gemma-4-e4b", "lfm2.5-8b-a1b"):
             with self.subTest(retired=retired), tempfile.TemporaryDirectory() as tmp:
                 state = State(Path(tmp) / "jarvis.sqlite3", "test")
                 old = replace(build_default_model_profiles(hw)[0], id=retired, name="Retired")
@@ -630,6 +645,393 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertEqual(restored.cpu_threads, 6)
         self.assertFalse(restored.use_mmap)
         self.assertTrue(restored.thinking_enabled)
+
+
+class _FakeExpandedLlama(Llama):
+    """Deterministic Llama subclass for testing native/envelope tool calls and web summaries."""
+
+    def __init__(self, replies):
+        self.endpoint = Endpoint(url="http://127.0.0.1:8080", model="test")
+        self.context = 32768
+        self.timeout_seconds = 60.0
+        self.parallel = 1
+        self._replies = list(replies)
+        self.calls: list[dict] = []
+
+    def generate(self, messages, mode_name, mode, on_text=None, **kwargs):
+        self.calls.append({
+            "messages": messages,
+            "mode_name": mode_name,
+            "mode": mode,
+            "kwargs": dict(kwargs),
+        })
+        reply = self._replies.pop(0)
+        if on_text is not None and reply.text and not reply.tool_calls:
+            on_text(reply.text)
+        return reply
+
+
+def _native_tool_reply(name: str, arguments_json: str, call_id: str = "call_0") -> Result:
+    return Result(
+        text="",
+        finish_reason="tool_calls",
+        tool_calls=(
+            {
+                "index": 0,
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments_json},
+            },
+        ),
+    )
+
+
+class _Recording32GBLifecycle(_RecordingLifecycle):
+    """Simulates an 8 GB VRAM + 32 GB RAM host with optional failure injection."""
+
+    def probe(self) -> HardwareProfile:
+        self.probe_calls += 1
+        if self._teardown_polls_remaining > 0:
+            self._teardown_polls_remaining -= 1
+            if self._teardown_polls_remaining == 0:
+                self.vram_used_mib = self.desktop_vram_used_mib
+        return simulate_hardware(
+            vram_total_mib=8192,
+            vram_free_mib=max(0, 8192 - self.vram_used_mib),
+            ram_total_mib=32768,
+            ram_available_mib=26000,
+        )
+
+
+class HarnessTierAnd32GBModelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.sources = self.root / "fixtures" / "tool-inputs"
+        self.sources.mkdir(parents=True)
+        (self.sources / "alpha.md").write_text("Alpha launch date is June 15.", encoding="utf-8")
+        (self.sources / "beta.md").write_text("Beta launch date is July 20.", encoding="utf-8")
+        self.config = replace(
+            _make_config(self.root),
+            timeout_seconds=120.0,
+            tools={"source_root": str(self.sources), "draft_root": str(self.root / "drafts")},
+            search={"provider": "fixture", "privacy_check": False},
+        )
+        self.state = State(self.root / "state" / "jarvis.sqlite3", self.config.project)
+        self.hw_16g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=16384, ram_available_mib=11000
+        )
+        self.hw_32g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=26000
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_small_models_load_compact_and_preserve_small_model_environment(self):
+        registry = ModelRegistry(state=self.state, hardware=self.hw_16g, auto_discover_local=False)
+        runtime = _FakeExpandedLlama([])
+        core = Core(self.config, self.state, runtime)
+        turns = Turns(self.config, self.state, runtime)
+        switcher = ModelSwitcher(
+            registry,
+            config=self.config,
+            state=self.state,
+            runtime=runtime,
+            core=core,
+            turns=turns,
+            lifecycle=_RecordingLifecycle(),
+            probe_fn=lambda: self.hw_16g,
+            vram_teardown_timeout_s=0.3,
+            vram_poll_interval_s=0.01,
+        )
+
+        self.assertEqual(switcher.active_harness, COMPACT_HARNESS)
+        self.assertEqual(turns.config.harness, COMPACT_HARNESS)
+        self.assertEqual(turns.config.hardware["harness_tier"], "compact")
+        self.assertEqual(turns.config.tools["proposal_mode"], "fast")
+        self.assertEqual(turns.config.tools["plan_mode"], "fast")
+        self.assertEqual(turns.config.search["passage_chars"], 1050)
+        self.assertEqual(turns.config.search["max_queries"], 2)
+        self.assertEqual(turns.config.search["max_fetches"], 5)
+        self.assertEqual(turns.config.timeout_seconds, 120.0)
+
+        flow = ToolFlow(turns.config, self.state, runtime)
+        self.assertEqual(flow.proposal_mode, "fast")
+        self.assertEqual(flow.plan_proposal_mode, "fast")
+        self.assertEqual(flow.max_tool_steps, 1)
+        self.assertFalse(flow.model_assisted_routing)
+        self.assertEqual(flow.resolve_proposal_mode("deep"), "fast")
+
+        # Workspace compact read hint (35-50 lines) and compact 24K step/time caps preserved.
+        project = self.root / "proj"
+        project.mkdir()
+        (project / "app.py").write_text("x = 1\n", encoding="utf-8")
+        ws = Workspace(turns.config, self.state, runtime, project, "Inspect app.py")
+        steps, _, seconds = ws._budgets()
+        self.assertEqual((steps, seconds), (18, 240))
+        self.assertEqual(ws._read_default(), 45)
+        self.assertIn('count:45', workspace_instructions(
+            limits=type("L", (), {"describe": lambda self: "test"})(), read_count=ws._read_default()
+        ))
+
+        # 35B Q4_K_M on 16 GB RAM is safely refused without unloading the running small model.
+        fit_35b_16g = estimate_memory_fit(registry.require(MODEL_ID_QWEN_35B_MOE), self.hw_16g)
+        self.assertTrue(fit_35b_16g.exceeds_capacity)
+        decision = switcher.request_switch(MODEL_ID_QWEN_35B_MOE, reason="test_16g_refusal")
+        self.assertEqual(decision.status, "refused")
+        self.assertEqual(switcher.active_model_id, DEFAULT_MODEL_ID)
+        self.assertEqual(switcher.active_harness.tier, "compact")
+
+    def test_32gb_bigger_model_auto_switches_to_expanded_and_restores_compact_on_switch_or_oom_rollback(self):
+        registry = ModelRegistry(state=self.state, hardware=self.hw_32g, auto_discover_local=False)
+        qwen35 = registry.require(MODEL_ID_QWEN_35B_MOE)
+        gemma26 = registry.require(MODEL_ID_GEMMA_26B_MOE)
+
+        # Verify 32 GB profiles have 32K context and dynamic --n-cpu-moe offload that fits 8 GB VRAM + 32 GB RAM.
+        self.assertEqual(qwen35.tuning.context_length, 32768)
+        self.assertGreater(qwen35.tuning.moe_cpu_offload_layers, 0)
+        self.assertIn("--n-cpu-moe", qwen35.llama_server_args(Path("llama-server")))
+        self.assertNotEqual(estimate_memory_fit(qwen35, self.hw_32g).overall_status, "oom_risk")
+
+        self.assertEqual(gemma26.tuning.context_length, 32768)
+        self.assertTrue(gemma26.capabilities.vision)
+        self.assertNotEqual(estimate_memory_fit(gemma26, self.hw_32g).overall_status, "oom_risk")
+
+        lifecycle = _Recording32GBLifecycle()
+        runtime = _FakeExpandedLlama([])
+        core = Core(self.config, self.state, runtime)
+        turns = Turns(self.config, self.state, runtime)
+        switcher = ModelSwitcher(
+            registry,
+            config=self.config,
+            state=self.state,
+            runtime=runtime,
+            core=core,
+            turns=turns,
+            lifecycle=lifecycle,
+            probe_fn=lifecycle.probe,
+            vram_teardown_timeout_s=0.3,
+            vram_poll_interval_s=0.01,
+        )
+        self.assertEqual(turns.config.harness, COMPACT_HARNESS)
+
+        # 1. Switch to Qwen 3.5 35B -> automatically switches config, turns, tool_flow, workspace to expanded.
+        sw_big = switcher.request_switch(MODEL_ID_QWEN_35B_MOE, reason="upgrade_32gb")
+        self.assertEqual(sw_big.status, "switched")
+        self.assertEqual(sw_big.harness_tier, "expanded")
+        self.assertEqual(switcher.active_harness, EXPANDED_HARNESS)
+        self.assertEqual(turns.config.harness, EXPANDED_HARNESS)
+        self.assertEqual(core.config.harness, EXPANDED_HARNESS)
+        self.assertEqual(turns.config.context, 32768)
+        self.assertEqual(turns.config.tools["proposal_mode"], "auto")
+        self.assertEqual(turns.config.tools["plan_mode"], "auto")
+        self.assertEqual(turns.config.search["passage_chars"], 3600)
+        self.assertEqual(turns.config.search["max_queries"], 4)
+        self.assertEqual(turns.config.search["max_fetches"], 8)
+        self.assertGreaterEqual(turns.config.timeout_seconds, 360.0)
+
+        flow_big = ToolFlow(turns.config, self.state, runtime)
+        self.assertEqual(flow_big.proposal_mode, "auto")
+        self.assertEqual(flow_big.plan_proposal_mode, "auto")
+        self.assertEqual(flow_big.resolve_proposal_mode("deep"), "thinking")
+        self.assertGreaterEqual(flow_big.max_tool_steps, 4)
+        self.assertTrue(flow_big.model_assisted_routing)
+
+        project = self.root / "proj2"
+        project.mkdir()
+        (project / "main.py").write_text("pass\n", encoding="utf-8")
+        ws_big = Workspace(turns.config, self.state, runtime, project, "Inspect main.py")
+        self.assertEqual(ws_big._read_default(), 160)
+        self.assertEqual(ws_big._budgets()[:1] + ws_big._budgets()[2:], (24, 420))
+
+        # 2. Switch back to MiniCPM5 -> cleanly restores compact with zero leaked expanded values.
+        sw_small = switcher.request_switch(MODEL_ID_MINICPM_15B_MOE, reason="back_to_small")
+        self.assertEqual(sw_small.status, "switched")
+        self.assertEqual(sw_small.harness_tier, "compact")
+        self.assertEqual(turns.config.harness, COMPACT_HARNESS)
+        self.assertEqual(turns.config.tools["proposal_mode"], "fast")
+        self.assertEqual(turns.config.tools["plan_mode"], "fast")
+        self.assertEqual(turns.config.search["passage_chars"], 1050)
+        self.assertEqual(turns.config.search["max_queries"], 2)
+        self.assertEqual(turns.config.search["max_fetches"], 5)
+        self.assertEqual(turns.config.timeout_seconds, 120.0)
+        ws_small = Workspace(turns.config, self.state, runtime, project, "Inspect main.py")
+        self.assertEqual(ws_small._read_default(), 45)
+
+        # 3. OOM rollback when switching from compact small model to Gemma 26B restores compact cleanly.
+        lifecycle.fail_on_model_id = MODEL_ID_GEMMA_26B_MOE
+        sw_oom = switcher.request_switch(MODEL_ID_GEMMA_26B_MOE, reason="oom_test")
+        self.assertEqual(sw_oom.status, "rolled_back")
+        self.assertEqual(sw_oom.active_model_id, MODEL_ID_MINICPM_15B_MOE)
+        self.assertEqual(sw_oom.harness_tier, "compact")
+        self.assertEqual(turns.config.harness, COMPACT_HARNESS)
+        self.assertEqual(turns.config.tools["proposal_mode"], "fast")
+        self.assertEqual(turns.config.timeout_seconds, 120.0)
+
+    def test_manual_harness_override_works_regardless_of_loaded_model_and_persists(self):
+        registry = ModelRegistry(state=self.state, hardware=self.hw_32g, auto_discover_local=False)
+        lifecycle = _Recording32GBLifecycle()
+        runtime = _FakeExpandedLlama([])
+        turns = Turns(self.config, self.state, runtime)
+        switcher = ModelSwitcher(
+            registry,
+            config=self.config,
+            state=self.state,
+            runtime=runtime,
+            turns=turns,
+            lifecycle=lifecycle,
+            probe_fn=lifecycle.probe,
+            vram_teardown_timeout_s=0.3,
+            vram_poll_interval_s=0.01,
+        )
+
+        # Force expanded on small model without restarting the server.
+        loads_before = len(lifecycle.events)
+        applied = switcher.set_harness_override("expanded")
+        self.assertEqual(applied, EXPANDED_HARNESS)
+        self.assertEqual(turns.config.harness, EXPANDED_HARNESS)
+        self.assertEqual(len(lifecycle.events), loads_before)  # No server reload needed.
+
+        # Force compact on big model -> stays compact even after switching to Qwen 35B.
+        switcher.set_harness_override("compact")
+        sw = switcher.request_switch(MODEL_ID_QWEN_35B_MOE, reason="override_check")
+        self.assertEqual(sw.status, "switched")
+        self.assertEqual(sw.harness_tier, "compact")
+        self.assertEqual(turns.config.harness, COMPACT_HARNESS)
+
+        # Returning to auto immediately activates expanded for the active Qwen 35B profile.
+        switcher.set_harness_override("auto")
+        self.assertEqual(turns.config.harness, EXPANDED_HARNESS)
+
+        # Per-model tuning harness_override also works directly via ModelProfile.effective_harness().
+        small = registry.require(MODEL_ID_MINICPM_15B_MOE)
+        self.assertEqual(small.effective_harness(), "compact")
+        forced = replace(small, tuning=replace(small.tuning, harness_override="expanded"))
+        self.assertEqual(forced.effective_harness(), "expanded")
+        self.assertEqual(forced.apply_to_config(self.config).harness, EXPANDED_HARNESS)
+
+        # Registry persists global harness_override across restarts.
+        switcher.set_harness_override("compact")
+        restarted = ModelRegistry(state=State(self.state.path, self.config.project), hardware=self.hw_32g, auto_discover_local=False)
+        self.assertEqual(restarted.harness_override, "compact")
+
+    def test_expanded_multi_step_tool_loop_enforces_taint_write_approval_and_plan_mode(self):
+        registry = ModelRegistry(state=self.state, hardware=self.hw_32g, auto_discover_local=False)
+        expanded_cfg = registry.require(MODEL_ID_QWEN_35B_MOE).apply_to_config(self.config)
+        task_id = self.state.create("admin", "Compare files and draft summary")
+
+        # 1. Routing: multi-tool request is ambiguous in compact, upgraded to model_choice in expanded.
+        allowed = {"file_read", "draft_read", "draft_create"}
+        prompt = "Read alpha.md and beta.md, then save summary.md"
+        self.assertEqual(lexical_route(prompt, allowed).decision, "ambiguous")
+        self.assertEqual(expanded_tool_route(prompt, allowed).decision, "model_choice")
+        dec_compact = classify_request(prompt, allowed_tools=allowed, harness_tier="compact")
+        dec_expanded = classify_request(prompt, allowed_tools=allowed, harness_tier="expanded")
+        self.assertEqual(dec_compact.tool_route.decision, "ambiguous")
+        self.assertEqual(dec_expanded.tool_route.decision, "model_choice")
+
+        # 2. Multi-step read -> read -> grounded answer persists taint ("file") in turn history.
+        rt_reads = _FakeExpandedLlama([
+            _native_tool_reply("file_read", '{"path": "alpha.md"}', call_id="c1"),
+            _native_tool_reply("file_read", '{"path": "beta.md"}', call_id="c2"),
+            Result(text="Alpha launches June 15 and Beta launches July 20.", finish_reason="stop"),
+        ])
+        turns = Turns(expanded_cfg, self.state, rt_reads)
+        reply = turns.ask(task_id, "Read alpha.md and beta.md and compare their dates.", mode="deep")
+        self.assertIn("June 15", reply.text)
+        self.assertIn("July 20", reply.text)
+        # Expanded defaults to native tool mode and honors Deep/thinking mode on tool proposals.
+        self.assertIn("tools", rt_reads.calls[0]["kwargs"])
+        self.assertEqual(rt_reads.calls[0]["mode_name"], "thinking")
+        # Taint persisted from the multi-step reads.
+        self.assertIn("file", self.state.chat_taint(task_id))
+
+        # 3. Multi-step read -> write REQUIRES confirm_write() approval because step 1 marked taint.
+        task2 = self.state.create("admin", "Read and draft")
+        rt_denied = _FakeExpandedLlama([
+            _native_tool_reply("file_read", '{"path": "alpha.md"}', call_id="c1"),
+            _native_tool_reply("draft_create", '{"name": "out.md", "content": "June 15"}', call_id="c2"),
+        ])
+        confirm_calls = []
+        flow_denied = ToolFlow(
+            expanded_cfg,
+            self.state,
+            rt_denied,
+            confirm=lambda req: (confirm_calls.append(req), False)[1],
+        )
+        with self.assertRaises(ToolError) as denied_exc:
+            flow_denied.ask(task2, "Read alpha.md and save a draft to out.md", "fast", "native", None)
+        self.assertEqual(denied_exc.exception.code, "confirmation_denied")
+        self.assertEqual(len(confirm_calls), 1)
+        self.assertIn("file", confirm_calls[0].sources)
+        self.assertFalse((self.root / "drafts" / "out.md").exists())
+
+        # Approving confirm_write() allows the write and still records the file taint.
+        rt_approved = _FakeExpandedLlama([
+            _native_tool_reply("file_read", '{"path": "alpha.md"}', call_id="c1"),
+            _native_tool_reply("draft_create", '{"name": "out.md", "content": "June 15"}', call_id="c2"),
+        ])
+        flow_ok = ToolFlow(expanded_cfg, self.state, rt_approved, confirm=lambda _req: True)
+        receipt = flow_ok.ask(task2, "Read alpha.md and save a draft to out.md", "fast", "native", None)
+        self.assertIsInstance(receipt, Receipt)
+        self.assertEqual(receipt.tool, "draft_create")
+        self.assertTrue((self.root / "drafts" / "out.md").is_file())
+        self.assertIn("file", self.state.chat_taint(task2))
+
+        # 4. Plan Mode read-only enforcement blocks writes in expanded multi-step mode (even mid-loop).
+        task3 = self.state.create("admin", "Plan mode test")
+        self.state.set_plan_mode(task3, True)
+        rt_plan = _FakeExpandedLlama([
+            _native_tool_reply("file_read", '{"path": "alpha.md"}', call_id="c1"),
+            _native_tool_reply("draft_create", '{"name": "blocked.md", "content": "nope"}', call_id="c2"),
+        ])
+        flow_plan = ToolFlow(expanded_cfg, self.state, rt_plan, confirm=lambda _req: True)
+        with self.assertRaises(ToolError) as plan_exc:
+            flow_plan.ask(task3, "Read alpha.md and save a draft to blocked.md", "fast", "native", None)
+        self.assertEqual(plan_exc.exception.code, "plan_mode")
+        self.assertFalse((self.root / "drafts" / "blocked.md").exists())
+
+    def test_compact_web_turn_is_verbatim_only_while_expanded_enables_grounded_summary(self):
+        registry = ModelRegistry(state=self.state, hardware=self.hw_32g, auto_discover_local=False)
+        compact_cfg = registry.require(MODEL_ID_MINICPM_15B_MOE).apply_to_config(self.config)
+        expanded_cfg = registry.require(MODEL_ID_QWEN_35B_MOE).apply_to_config(self.config)
+        task_id = self.state.create("admin", "Web check")
+        src = Source(
+            id="W111111111111",
+            url="https://example.org/ferry",
+            title="Ferry Notice",
+            kind="page",
+            retrieved_at="2026-12-20T10:00:00+00:00",
+            passage="The adult crossing fare is 12 dollars starting January 2026.",
+            published="2026-01-01",
+        )
+        fake_web = type(
+            "FakeWeb",
+            (),
+            {"lookup": lambda self, queries, cancel=None: Lookup("ok", "fixture", len(queries), 1, 5.0, (src,))},
+        )()
+        model_json = (
+            '{"assessment":"answer","claims":[{"source_id":"W111111111111",'
+            '"quote":"The adult crossing fare is 12 dollars starting January 2026."}],'
+            '"summary":"Adult crossing fares are 12 dollars as of January 2026."}'
+        )
+
+        # Compact (even at 24K context): verbatim-only, no summary rendered.
+        rt_compact = _FakeExpandedLlama([Result(text=model_json, finish_reason="stop")])
+        reply_compact = Turns(compact_cfg, self.state, rt_compact, web=fake_web).ask(
+            task_id, "Verify the latest ferry fare", online=True, public_queries=("ferry fare",)
+        )
+        self.assertIn("The adult crossing fare is 12 dollars starting January 2026.", reply_compact.text)
+        self.assertNotIn("Adult crossing fares are 12 dollars", reply_compact.text)
+
+        # Expanded: grounded summary enabled alongside verified quote.
+        rt_expanded = _FakeExpandedLlama([Result(text=model_json, finish_reason="stop")])
+        reply_expanded = Turns(expanded_cfg, self.state, rt_expanded, web=fake_web).ask(
+            task_id, "Verify the latest ferry fare", online=True, public_queries=("ferry fare",)
+        )
+        self.assertIn("Adult crossing fares are 12 dollars as of January 2026.", reply_expanded.text)
+        self.assertIn("The adult crossing fare is 12 dollars starting January 2026.", reply_expanded.text)
 
 
 if __name__ == "__main__":

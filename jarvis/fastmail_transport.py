@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
+import math
 import socket
 import ssl
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from .config import JarvisError
@@ -17,7 +24,36 @@ DEFAULT_URL = "https://api.fastmail.com/mcp"
 DEFAULT_TIMEOUT = 15.0
 PROTOCOL_VERSION = "2025-11-25"
 MAX_RESPONSE_BYTES = 262144
+MAX_RETRY_AFTER = 10.0
+MIN_RETRY_BUDGET = 0.25
 TLS_CONTEXT = ssl.create_default_context()
+
+
+@dataclass(frozen=True)
+class McpSession:
+    session_id: str | None
+    protocol_version: str = PROTOCOL_VERSION
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        seconds = float(stripped)
+    except ValueError:
+        pass
+    else:
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    try:
+        when = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 def valid_url(url: str) -> tuple[str, str, int, str]:
@@ -54,8 +90,15 @@ class FastmailTransport:
     def __init__(self, url: str = DEFAULT_URL, timeout_seconds: float = DEFAULT_TIMEOUT):
         self._scheme, self._host, self._port, self._path = valid_url(url)
         self.timeout = float(timeout_seconds)
+        self._id_lock = threading.Lock()
+        self._next_id = itertools.count(1)
 
-    def _post(self, payload: dict, token: str, session_id: str | None = None, *, expect_result: bool = True,
+    def _allocate_id(self) -> int:
+        with self._id_lock:
+            return next(self._next_id)
+
+    def _post(self, payload: dict, token: str, session_id: str | None = None, *,
+              protocol_version: str | None = None, expect_result: bool = True,
               unknown: tuple[str, str] | None = None):
         """Send one request. unknown is the error to raise when the server may have acted but its answer was lost."""
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -67,33 +110,59 @@ class FastmailTransport:
         }
         if session_id:
             headers["Mcp-Session-Id"] = session_id
+        if protocol_version:
+            headers["MCP-Protocol-Version"] = protocol_version
 
-        conn = (
-            http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout, context=TLS_CONTEXT)
-            if self._scheme == "https"
-            else http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
-        )
-        sent = False
-        try:
-            conn.connect()
-            sent = True
-            conn.request("POST", self._path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(MAX_RESPONSE_BYTES + 1)
-            status = resp.status
-            content_type = (resp.getheader("Content-Type") or "").lower()
-            next_session = resp.getheader("Mcp-Session-Id") or session_id
-        except (TimeoutError, socket.timeout):
-            raise ToolError(*sent and unknown or (
-                "timeout", "Fastmail MCP request exceeded its deadline.")) from None
-        except (OSError, http.client.HTTPException):
-            raise ToolError(*sent and unknown or (
-                "mcp_unavailable", "Could not connect to the Fastmail MCP server.")) from None
-        finally:
-            conn.close()
+        deadline = time.monotonic() + self.timeout
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError("timeout", "Fastmail MCP request exceeded its deadline.")
+            conn = (
+                http.client.HTTPSConnection(self._host, self._port, timeout=remaining, context=TLS_CONTEXT)
+                if self._scheme == "https"
+                else http.client.HTTPConnection(self._host, self._port, timeout=remaining)
+            )
+            sent = False
+            try:
+                conn.connect()
+                sent = True
+                conn.request("POST", self._path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                status = resp.status
+                content_type = (resp.getheader("Content-Type") or "").lower()
+                retry_after = resp.getheader("Retry-After")
+                next_session = resp.getheader("Mcp-Session-Id") or session_id
+            except (TimeoutError, socket.timeout):
+                raise ToolError(*sent and unknown or (
+                    "timeout", "Fastmail MCP request exceeded its deadline.")) from None
+            except (OSError, http.client.HTTPException):
+                raise ToolError(*sent and unknown or (
+                    "mcp_unavailable", "Could not connect to the Fastmail MCP server.")) from None
+            finally:
+                conn.close()
+
+            if status == 429:
+                delay = _retry_after_seconds(retry_after)
+                remaining = deadline - time.monotonic()
+                min_budget = min(MIN_RETRY_BUDGET, self.timeout * 0.25)
+                if attempt == 0 and delay is not None and delay <= MAX_RETRY_AFTER and delay <= remaining - min_budget:
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                detail = (
+                    f"Fastmail MCP rate limit exceeded. Retry after {math.ceil(delay)} seconds."
+                    if delay is not None and delay > 0
+                    else "Fastmail MCP rate limit exceeded. Try again shortly."
+                )
+                raise ToolError("fastmail_rate_limit", detail)
+            break
 
         if status in {401, 403}:
             raise ToolError("fastmail_auth", "Fastmail rejected the MCP API token or its scopes.")
+        if status == 404 and session_id:
+            raise ToolError("mcp_session_expired", "Fastmail MCP session expired.")
         if not 200 <= status < 300:
             # A gateway can report an error for a request that Fastmail completed.
             raise ToolError(*status >= 500 and unknown or (
@@ -150,12 +219,12 @@ class FastmailTransport:
             raise ToolError("mcp_protocol", "Fastmail MCP returned an unexpected JSON-RPC frame.")
         return frame
 
-    def open(self, token: str) -> str | None:
-        """Open an MCP session and return its ID."""
+    def open_session(self, token: str) -> McpSession:
+        """Open an MCP session and return its ID and negotiated protocol version."""
         init_result, session_id = self._post(
             {
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": self._allocate_id(),
                 "method": "initialize",
                 "params": {
                     "protocolVersion": PROTOCOL_VERSION,
@@ -165,28 +234,51 @@ class FastmailTransport:
             },
             token,
         )
-        if not isinstance(init_result.get("protocolVersion"), str) or not init_result["protocolVersion"]:
+        protocol_version = init_result.get("protocolVersion")
+        if not isinstance(protocol_version, str) or not protocol_version.strip():
             raise ToolError("mcp_protocol", "Fastmail MCP initialize response is missing protocolVersion.")
+        protocol_version = protocol_version.strip()
 
-        self._post(
+        _, next_session = self._post(
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
             token,
             session_id,
+            protocol_version=protocol_version,
             expect_result=False,
         )
-        return session_id
+        return McpSession(session_id=next_session, protocol_version=protocol_version)
 
-    def call(self, token: str, session_id: str | None, tool: str, arguments: dict, *, error="fastmail_failed") -> dict:
+    def open(self, token: str) -> str | None:
+        """Open an MCP session and return its ID."""
+        return self.open_session(token).session_id
+
+    def call(
+        self,
+        token: str,
+        session: McpSession | str | None,
+        tool: str,
+        arguments: dict,
+        *,
+        error="fastmail_failed",
+        protocol_version: str | None = None,
+    ) -> dict:
+        if isinstance(session, McpSession):
+            session_id = session.session_id
+            version = protocol_version or session.protocol_version or PROTOCOL_VERSION
+        else:
+            session_id = session
+            version = protocol_version or PROTOCOL_VERSION
         try:
             result, _ = self._post(
                 {
                     "jsonrpc": "2.0",
-                    "id": 2,
+                    "id": self._allocate_id(),
                     "method": "tools/call",
                     "params": {"name": tool, "arguments": arguments},
                 },
                 token,
                 session_id,
+                protocol_version=version,
                 unknown=DRAFT_UNKNOWN if tool == "draft_email" else None,
             )
         except ToolError as exc:

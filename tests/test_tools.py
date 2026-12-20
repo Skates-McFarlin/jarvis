@@ -434,5 +434,372 @@ class ToolCLITests(unittest.TestCase):
         self.assertFalse(process_running(pid))
 
 
+class McpClientTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.fixture = str(ROOT / "tests" / "mcp_fixture.py")
+
+    def _cmd(self, case, name="trace"):
+        trace = self.root / f"{name}.txt"
+        return ["python", "-I", self.fixture, case, str(trace)], trace
+
+    def test_protocol_version_negotiation_and_rejection(self):
+        from jarvis.mcp_client import McpManager
+        from jarvis.tool_schema import ToolError
+
+        for case, expected_version in (
+            ("ok", "2025-11-25"),
+            ("version_2025_03_26", "2025-03-26"),
+            ("version_2024_11_05", "2024-11-05"),
+            ("version_fallback", "2024-11-05"),
+        ):
+            with self.subTest(case=case):
+                cmd, _ = self._cmd(case, name=f"ver-{case}")
+                mgr = McpManager.from_tools(
+                    {"mcp_servers": {"srv": {"command": cmd, "resources": {"manual": "jarvis-fixture://manual/start"}}}},
+                    self.root,
+                    2.0,
+                )
+                self.addCleanup(mgr.close)
+                self.assertIn("MCP-SOURCE-PRIVATE", mgr.read("manual"))
+                self.assertEqual(mgr.session("srv").protocol_version, expected_version)
+
+        bad_cmd, _ = self._cmd("version_unsupported", name="ver-bad")
+        mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {"command": bad_cmd, "resources": {"manual": "jarvis-fixture://manual/start"}}}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(mgr.close)
+        with self.assertRaises(ToolError) as caught:
+            mgr.read("manual")
+        self.assertEqual(caught.exception.code, "mcp_protocol")
+
+    def test_json_payload_and_context_bounded_limits(self):
+        from dataclasses import replace
+        from jarvis.config import Config
+        from jarvis.mcp_client import McpManager, mcp_limits
+        from jarvis.tool_schema import ToolError
+
+        base_cfg = Config.load(ROOT / "jarvis.toml")
+        small_text, small_frame = mcp_limits(base_cfg)
+        big_text, big_frame = mcp_limits(replace(base_cfg, context=65536))
+        self.assertGreater(small_text, 12288)
+        self.assertEqual(small_frame, 65536)
+        self.assertGreater(big_text, 100000)
+        self.assertGreater(big_frame, 200000)
+
+        cmd, _ = self._cmd("json_payload", name="json")
+        mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {"command": cmd, "resources": {"doc": "jarvis-fixture://notes/json"}}}},
+            self.root,
+            2.0,
+            max_text_bytes=small_text,
+            max_frame_bytes=small_frame,
+        )
+        self.addCleanup(mgr.close)
+        payload = json.loads(mgr.read("doc"))
+        self.assertEqual(payload["note"], "MCP-JSON-PAYLOAD")
+        self.assertEqual(len(payload["pad"]), 16000)
+
+        # Exceeding explicit per-server max_bytes fails with size_limit.
+        tiny_mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {
+                "command": cmd,
+                "max_bytes": 4096,
+                "resources": {"doc": "jarvis-fixture://notes/json"},
+            }}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(tiny_mgr.close)
+        with self.assertRaises(ToolError) as caught:
+            tiny_mgr.read("doc")
+        self.assertEqual(caught.exception.code, "size_limit")
+
+    def test_drains_many_notifications_and_captures_bounded_stderr(self):
+        from jarvis.mcp_client import MAX_STDERR_BYTES, McpManager
+        from jarvis.tool_schema import ToolError
+
+        cmd, _ = self._cmd("many_notifications", name="notify")
+        mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {
+                "command": cmd,
+                "read_only_tools": ["read_note"],
+                "resources": {"manual": "jarvis-fixture://manual/start"},
+            }}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(mgr.close)
+        self.assertIn("MCP-SOURCE-PRIVATE", mgr.read("manual"))
+        self.assertEqual(len(mgr.list_tools("srv")), 1)
+        self.assertIn("MCP-TOOL-READ-DATA", mgr.call_tool("srv", "read_note", {"id": "n1"}))
+
+        fail_cmd, _ = self._cmd("stderr_fail", name="stderr")
+        fail_mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {"command": fail_cmd, "read_only_tools": ["read_note"]}}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(fail_mgr.close)
+        with self.assertRaises(ToolError) as caught:
+            fail_mgr.call_tool("srv", "read_note", {})
+        self.assertEqual(caught.exception.code, "mcp_protocol")
+        self.assertIn("TAIL-DIAGNOSTIC-MARKER", str(caught.exception))
+        self.assertLessEqual(len(fail_mgr.session("srv").last_stderr.encode("utf-8")), MAX_STDERR_BYTES)
+
+    def test_env_allowlist_and_per_server_timeout(self):
+        from unittest.mock import patch
+        from jarvis.mcp_client import McpManager
+        from jarvis.tool_schema import ToolError
+
+        cmd, _ = self._cmd("tools", name="env")
+        with patch.dict(os.environ, {"MCP_ALLOWED_VAR": "visible-token", "MCP_SECRET_VAR": "hidden-secret"}):
+            mgr = McpManager.from_tools(
+                {"mcp_servers": {"srv": {
+                    "command": cmd,
+                    "env": ["MCP_ALLOWED_VAR"],
+                    "read_only_tools": ["read_note"],
+                    "tools": ["slow_write"],
+                    "timeout_seconds": 0.4,
+                }}},
+                self.root,
+                5.0,
+            )
+            self.addCleanup(mgr.close)
+            result = json.loads(mgr.call_tool("srv", "read_note", {}))
+            self.assertEqual(result["allowed_env"], "visible-token")
+            self.assertIsNone(result["secret_env"])
+
+            started = time.monotonic()
+            with self.assertRaises(ToolError) as caught:
+                mgr.call_tool("srv", "slow_write", {})
+            self.assertEqual(caught.exception.code, "timeout")
+            self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_safe_cmd_shim_resolution_requires_explicit_opt_in(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows .cmd shim test.")
+        from unittest.mock import patch
+        from jarvis.config import JarvisError
+        from jarvis.mcp_client import McpManager
+        from jarvis.tool_schema import ToolError
+
+        bin_dir = self.root / "shims"
+        bin_dir.mkdir()
+        _, trace = self._cmd("ok", name="shim")
+        shim = bin_dir / "jarvis-mcp-shim.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" -I "{self.fixture}" ok "{trace}"\r\n', encoding="utf-8")
+
+        # Rejected by default without allow_shims = true.
+        for bad_cmd in ([str(shim)], ["jarvis-mcp-shim"]):
+            with self.subTest(bad_cmd=bad_cmd), self.assertRaises(JarvisError):
+                McpManager.from_tools(
+                    {"mcp_servers": {"srv": {"command": bad_cmd, "resources": {"manual": "jarvis-fixture://manual/start"}}}},
+                    self.root,
+                    2.0,
+                )
+
+        # Unsafe cmd metacharacters are rejected even when allow_shims = true.
+        with self.assertRaises(JarvisError):
+            McpManager.from_tools(
+                {"mcp_servers": {"srv": {
+                    "command": [str(shim), "a&calc"],
+                    "allow_shims": True,
+                    "resources": {"manual": "jarvis-fixture://manual/start"},
+                }}},
+                self.root,
+                2.0,
+            )
+
+        # A planted .cmd in CWD is NOT resolved when it is not on PATH.
+        planted = self.root / "planted-shim.cmd"
+        planted.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        planted_mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {
+                "command": ["planted-shim"],
+                "allow_shims": True,
+                "resources": {"manual": "jarvis-fixture://manual/start"},
+            }}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(planted_mgr.close)
+        with self.assertRaises(ToolError) as caught:
+            planted_mgr.read("manual")
+        self.assertEqual(caught.exception.code, "mcp_unavailable")
+
+        # Resolving from an explicit absolute PATH directory works safely.
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            mgr = McpManager.from_tools(
+                {"mcp_servers": {"srv": {
+                    "command": ["jarvis-mcp-shim"],
+                    "allow_shims": True,
+                    "resources": {"manual": "jarvis-fixture://manual/start"},
+                }}},
+                self.root,
+                5.0,
+            )
+            self.addCleanup(mgr.close)
+            self.assertIn("MCP-SOURCE-PRIVATE", mgr.read("manual"))
+
+    def test_multi_server_allowlist_deny_by_default_and_backward_compat(self):
+        from jarvis.mcp_client import McpManager
+        from jarvis.tool_schema import ToolError
+
+        legacy_cmd, _ = self._cmd("ok", name="legacy")
+        alpha_cmd, _ = self._cmd("tools", name="alpha")
+        locked_cmd, locked_trace = self._cmd("tools", name="locked")
+
+        mgr = McpManager.from_tools(
+            {
+                "mcp": {
+                    "command": legacy_cmd,
+                    "alias": "legacy_manual",
+                    "uri": "jarvis-fixture://manual/start",
+                },
+                "mcp_servers": {
+                    "alpha": {
+                        "command": alpha_cmd,
+                        "read_only_tools": ["read_note", "image_tool"],
+                        "tools": ["write_note"],
+                        "resources": {"alpha_json": "jarvis-fixture://notes/json"},
+                    },
+                    "locked": {
+                        "command": locked_cmd,
+                    },
+                },
+            },
+            self.root,
+            2.0,
+        )
+        self.addCleanup(mgr.close)
+
+        # Backward-compatible [tools.mcp] resource + multi-server resource both work.
+        self.assertIn("MCP-SOURCE-PRIVATE", mgr.read("legacy_manual"))
+        self.assertEqual(json.loads(mgr.read("alpha_json"))["note"], "MCP-JSON-PAYLOAD")
+
+        # Allowlist filters tools/list (secret_admin_tool excluded) and locked server exposes nothing without starting.
+        listed = mgr.list_tools()
+        self.assertEqual([(t["server"], t["name"], t["read_only"]) for t in listed], [
+            ("alpha", "read_note", True),
+            ("alpha", "write_note", False),
+            ("alpha", "image_tool", True),
+        ])
+        self.assertEqual(mgr.list_tools("locked"), [])
+        self.assertFalse(locked_trace.exists())
+
+        # Unallowlisted tools are denied; non-text tool payloads are refused.
+        with self.assertRaises(ToolError) as caught:
+            mgr.call_tool("alpha", "secret_admin_tool", {})
+        self.assertEqual(caught.exception.code, "permission_denied")
+        with self.assertRaises(ToolError) as caught:
+            mgr.call_tool("locked", "read_note", {})
+        self.assertEqual(caught.exception.code, "permission_denied")
+        with self.assertRaises(ToolError) as caught:
+            mgr.call_tool("alpha", "image_tool", {})
+        self.assertEqual(caught.exception.code, "mcp_scope")
+
+    def test_reusable_session_idle_shutdown_crash_restart_and_job_cleanup(self):
+        from jarvis.mcp_client import McpManager
+
+        cmd, trace = self._cmd("tools", name="reuse")
+        mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {
+                "command": cmd,
+                "read_only_tools": ["read_note"],
+                "idle_seconds": 0.35,
+            }}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(mgr.close)
+        first = json.loads(mgr.call_tool("srv", "read_note", {"id": "1"}))
+        second = json.loads(mgr.call_tool("srv", "read_note", {"id": "2"}))
+        self.assertEqual(first["pid"], second["pid"])
+        self.assertEqual(trace.read_text(encoding="utf-8").splitlines().count("initialize"), 1)
+
+        # Idle shutdown closes the server; next call transparently starts a new session.
+        time.sleep(0.55)
+        self.assertIsNone(mgr.session("srv").pid)
+        third = json.loads(mgr.call_tool("srv", "read_note", {"id": "3"}))
+        self.assertNotEqual(third["pid"], first["pid"])
+        mgr.close()
+
+        # Crash restart: server exits on first tools/call; client restarts and succeeds.
+        crash_cmd, crash_trace = self._cmd("crash_once", name="crash")
+        crash_mgr = McpManager.from_tools(
+            {"mcp_servers": {"srv": {"command": crash_cmd, "read_only_tools": ["read_note"]}}},
+            self.root,
+            2.0,
+        )
+        self.addCleanup(crash_mgr.close)
+        # Prime the session first so the crash happens on a reused session.
+        self.assertEqual(len(crash_mgr.list_tools("srv")), 1)
+        recovered = json.loads(crash_mgr.call_tool("srv", "read_note", {"id": "after-crash"}))
+        self.assertEqual(recovered["note"], "MCP-TOOL-READ-DATA")
+        self.assertEqual(crash_trace.read_text(encoding="utf-8").splitlines().count("initialize"), 2)
+
+        # Job Object cleanup kills descendant processes spawned by the MCP server.
+        if sys.platform == "win32":
+            child_cmd, child_trace = self._cmd("child", name="jobchild")
+            child_mgr = McpManager.from_tools(
+                {"mcp_servers": {"srv": {
+                    "command": child_cmd,
+                    "resources": {"manual": "jarvis-fixture://manual/start"},
+                }}},
+                self.root,
+                2.0,
+            )
+            self.assertIn("MCP-SOURCE-PRIVATE", child_mgr.read("manual"))
+            child_pid = int(Path(str(child_trace) + ".pid").read_text(encoding="utf-8"))
+            child_mgr.close()
+            deadline = time.monotonic() + 5
+            while process_running(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(process_running(child_pid))
+
+    def test_config_load_validation_and_duplicate_alias_rejection(self):
+        from jarvis.config import Config, JarvisError
+
+        base = (ROOT / "jarvis.toml").read_text(encoding="utf-8")
+        cmd, _ = self._cmd("tools", name="cfg")
+        valid_cfg = self.root / "valid.toml"
+        valid_cfg.write_text(
+            base
+            + f'\n[tools.mcp]\ncommand = {json.dumps(cmd)}\nalias = "legacy_one"\nuri = "jarvis-fixture://manual/start"\n'
+            + f'\n[tools.mcp_servers.docs]\ncommand = {json.dumps(cmd)}\nread_only_tools = ["read_note"]\n'
+            + 'tools = ["write_note"]\nenv = ["MCP_ALLOWED_VAR"]\ntimeout_seconds = 5.0\n'
+            + 'resources = { docs_json = "jarvis-fixture://notes/json" }\n',
+            encoding="utf-8",
+        )
+        loaded = Config.load(valid_cfg)
+        self.assertIn("docs", loaded.tools["mcp_servers"])
+
+        # Duplicate resource alias across [tools.mcp] and [tools.mcp_servers.*] fails at Config.load.
+        dup_cfg = self.root / "dup.toml"
+        dup_cfg.write_text(
+            base
+            + f'\n[tools.mcp]\ncommand = {json.dumps(cmd)}\nalias = "shared"\nuri = "jarvis-fixture://manual/start"\n'
+            + f'\n[tools.mcp_servers.docs]\ncommand = {json.dumps(cmd)}\n'
+            + 'resources = { shared = "jarvis-fixture://notes/json" }\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(JarvisError):
+            Config.load(dup_cfg)
+
+        # Unknown key in [tools.mcp_servers.*] fails at Config.load.
+        bad_cfg = self.root / "bad.toml"
+        bad_cfg.write_text(
+            base + f'\n[tools.mcp_servers.docs]\ncommand = {json.dumps(cmd)}\nunknown_opt = true\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(JarvisError):
+            Config.load(bad_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

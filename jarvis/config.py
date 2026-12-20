@@ -4,6 +4,7 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from typing import Any, Literal
 
 
 class JarvisError(Exception):
@@ -11,6 +12,94 @@ class JarvisError(Exception):
 
 
 DEFAULT_CPU_MOE_MAX_PREFILL_TOKENS = 16384
+
+HarnessTier = Literal["compact", "expanded"]
+HarnessOverride = Literal["auto", "compact", "expanded"]
+VALID_HARNESS_TIERS = frozenset({"compact", "expanded"})
+VALID_HARNESS_OVERRIDES = frozenset({"auto", "compact", "expanded"})
+
+
+@dataclass(frozen=True)
+class HarnessSettings:
+    """Structured model-aware harness profile applied atomically on load, switch, or rollback."""
+
+    tier: HarnessTier = "compact"
+    default_tool_mode: Literal["envelope", "native"] = "envelope"
+    proposal_mode: Literal["auto", "fast", "thinking"] = "fast"
+    plan_proposal_mode: Literal["auto", "fast", "thinking"] = "fast"
+    max_tool_steps: int = 1
+    model_assisted_tool_routing: bool = False
+    web_passage_chars: int = 1050
+    web_max_queries: int = 2
+    web_max_fetches: int = 5
+    web_grounded_summary: bool = False
+    workspace_read_default: int = 45
+    workspace_min_steps: int = 0
+    workspace_min_seconds: int = 0
+    turn_timeout_seconds: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "default_tool_mode": self.default_tool_mode,
+            "proposal_mode": self.proposal_mode,
+            "plan_proposal_mode": self.plan_proposal_mode,
+            "max_tool_steps": self.max_tool_steps,
+            "model_assisted_tool_routing": self.model_assisted_tool_routing,
+            "web_passage_chars": self.web_passage_chars,
+            "web_max_queries": self.web_max_queries,
+            "web_max_fetches": self.web_max_fetches,
+            "web_grounded_summary": self.web_grounded_summary,
+            "workspace_read_default": self.workspace_read_default,
+            "workspace_min_steps": self.workspace_min_steps,
+            "workspace_min_seconds": self.workspace_min_seconds,
+            "turn_timeout_seconds": self.turn_timeout_seconds,
+        }
+
+
+COMPACT_HARNESS = HarnessSettings(
+    tier="compact",
+    default_tool_mode="envelope",
+    proposal_mode="fast",
+    plan_proposal_mode="fast",
+    max_tool_steps=1,
+    model_assisted_tool_routing=False,
+    web_passage_chars=1050,
+    web_max_queries=2,
+    web_max_fetches=5,
+    web_grounded_summary=False,
+    workspace_read_default=45,
+    workspace_min_steps=0,
+    workspace_min_seconds=0,
+    turn_timeout_seconds=None,
+)
+
+EXPANDED_HARNESS = HarnessSettings(
+    tier="expanded",
+    default_tool_mode="native",
+    proposal_mode="auto",
+    plan_proposal_mode="auto",
+    max_tool_steps=5,
+    model_assisted_tool_routing=True,
+    web_passage_chars=3600,
+    web_max_queries=4,
+    web_max_fetches=8,
+    web_grounded_summary=True,
+    workspace_read_default=160,
+    workspace_min_steps=24,
+    workspace_min_seconds=420,
+    turn_timeout_seconds=360.0,
+)
+
+
+def harness_settings_for(tier: str) -> HarnessSettings:
+    """Return the canonical HarnessSettings for 'compact' or 'expanded'."""
+    normalized = str(tier or "compact").strip().lower()
+    if normalized == "expanded":
+        return EXPANDED_HARNESS
+    if normalized == "compact":
+        return COMPACT_HARNESS
+    raise JarvisError(f"Unsupported harness tier: {tier!r}. Expected 'compact' or 'expanded'.")
 
 
 ROLES = {
@@ -71,6 +160,16 @@ class Config:
     max_prefill_tokens: int | None = None
     workspace: dict = field(default_factory=dict)
     sleep: dict = field(default_factory=dict)
+    harness: HarnessSettings | None = None
+    harness_override: HarnessOverride = "auto"
+
+    @property
+    def active_harness_tier(self) -> HarnessTier:
+        if self.harness is not None:
+            return self.harness.tier
+        if self.harness_override in VALID_HARNESS_TIERS:
+            return self.harness_override  # type: ignore[return-value]
+        return "compact"
 
     @property
     def effective_max_prefill_tokens(self) -> int | None:
@@ -99,6 +198,7 @@ class Config:
     @classmethod
     def load(cls, path: Path):
         from .credentials import seal_tools
+        from .mcp_client import validate_mcp_config
         from .stop_hooks import validate_config
 
         if sys.version_info[:2] != (3, 11):
@@ -126,7 +226,10 @@ class Config:
             scope.get("max_prefill_tokens"),
             local.get("workspace", {}),
             local.get("sleep", {}),
+            harness_override=str(scope.get("harness_override", "auto")).strip().lower(),
         )
+        if config.harness_override not in VALID_HARNESS_OVERRIDES:
+            raise JarvisError('Set [local] harness_override to "auto", "compact", or "expanded" in TOML.')
         if config.backend not in config.endpoints or not config.project.strip():
             raise JarvisError("Set a supported backend and a nonempty project in TOML.")
         if min(config.context, config.timeout_seconds, config.max_prompt_bytes) <= 0 or config.max_history_pairs < 0:
@@ -192,6 +295,7 @@ class Config:
             if key in config.sleep and (type(config.sleep[key]) is not int or config.sleep[key] <= 0):
                 raise JarvisError(f"Set [sleep] {key} to a positive integer in TOML.")
         validate_config(config.hooks)
+        validate_mcp_config(config.tools, config.config_dir)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):
             raise JarvisError("Each output budget must be positive and smaller than the context.")
         return config

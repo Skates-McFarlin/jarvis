@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+import unittest
 import zipfile
 
 import pytest
@@ -482,3 +483,71 @@ def test_sleep_and_wake_are_each_reported_once():
                   PBT_APMRESUMEAUTOMATIC):
         events.handle(event)
     assert seen == ["sleep", "wake"]
+
+
+class WindowControlMatchingTests(unittest.TestCase):
+    def _controller_with_windows(self, specs):
+        """Build a WindowControl backed by fake desktop windows: [(handle, title, class_name, program), ...]."""
+        from jarvis.window_control import WindowControl
+
+        by_handle = {handle: (title, cls, program) for handle, title, cls, program in specs}
+
+        class FakeUser:
+            def IsWindowVisible(self, _handle):
+                return True
+
+            def GetClassNameW(self, handle, buf, _size):
+                buf.value = by_handle[handle][1]
+                return len(buf.value)
+
+            def GetWindowLongW(self, _handle, _index):
+                return 0
+
+            def GetWindowThreadProcessId(self, handle, pid_ptr):
+                pid_ptr._obj.value = handle
+                return 1
+
+        class FakeDesktop:
+            user = FakeUser()
+
+            def windows(self):
+                return [handle for handle, *_ in specs]
+
+            def dwm(self, _handle, _attr, cloaked_ptr, _size):
+                cloaked_ptr._obj.value = 0
+                return 0
+
+            def title(self, handle):
+                return by_handle[handle][0]
+
+        ctrl = WindowControl(list_apps=lambda: {})
+        ctrl.desktop = FakeDesktop()
+        ctrl._program = lambda pid: by_handle.get(pid, ("", "", ""))[2]
+        return ctrl
+
+    def test_multi_profile_chrome_and_edge_window_matching(self):
+        from jarvis.window_control import window_app_candidates
+
+        ctrl = self._controller_with_windows([
+            (10, "Docs - Google Chrome - Notepad", "Notepad", "notepad"),
+            (11, "Page - Google Chrome - Work", "Chrome_WidgetWin_1", ""),
+            (12, "Portal - Microsoft Edge - Work", "Chrome_WidgetWin_1", ""),
+            (13, "Inbox - Personal - Microsoft\u200b Edge", "Chrome_WidgetWin_1", "msedge"),
+            (14, "Spec - Google Chrome (Personal)", "Chrome_WidgetWin_1", ""),
+        ])
+        self.assertEqual(ctrl.find_window("Notepad"), 10)
+        self.assertEqual(ctrl.find_window("Chrome"), 11)
+        self.assertEqual(ctrl.find_window("Google Chrome"), 11)
+        self.assertEqual(ctrl.find_window("Chrome Work"), 11)
+        self.assertEqual(ctrl.find_window("Edge"), 12)
+        self.assertEqual(ctrl.find_window("Microsoft Edge"), 12)
+        self.assertEqual(ctrl.find_window("Edge Work"), 12)
+        # Profile names and page titles must not match as standalone app names.
+        self.assertIsNone(ctrl.find_window("Work"))
+        self.assertIsNone(ctrl.find_window("Page"))
+        self.assertIsNone(ctrl.find_window(""))
+        # Notepad editing a file mentioning Google Chrome must not match Chrome.
+        self.assertNotIn(("chrome",), window_app_candidates("Google Chrome - Notepad", "notepad"))
+        self.assertNotIn(("chrome",), window_app_candidates("Docs - Google Chrome - Notepad", "notepad"))
+        # Process stem msedge maps to Edge even with unusual title.
+        self.assertIn(("edge",), window_app_candidates("Dashboard", "msedge"))

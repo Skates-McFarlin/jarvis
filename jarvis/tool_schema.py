@@ -2,9 +2,9 @@
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, field_validator
 
 
 class ToolError(Exception):
@@ -20,6 +20,7 @@ class Strict(BaseModel):
 Location = Annotated[str, StringConstraints(min_length=1, max_length=240)]
 Body = Annotated[str, StringConstraints(min_length=1, max_length=12288)]
 Alias = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,39}$")]
+McpToolName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
 Intent = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 EmailAddress = Annotated[
     str,
@@ -49,8 +50,47 @@ class ClipboardWrite(Strict):
     text: Body
 
 
+def _check_json_value(value: Any, depth: int = 0) -> None:
+    if depth > 16:
+        raise ValueError("MCP arguments exceed maximum nesting depth.")
+    if isinstance(value, str):
+        if "\0" in value:
+            raise ValueError("MCP arguments must contain no NUL.")
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_value(item, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or "\0" in key:
+                raise ValueError("MCP argument keys must be strings without NUL.")
+            _check_json_value(item, depth + 1)
+
+
 class McpRead(Strict):
     source: Alias
+    server: Alias | None = None
+
+
+class McpListTools(Strict):
+    server: Alias | None = None
+
+
+class McpCall(Strict):
+    server: Alias
+    tool: McpToolName
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("arguments")
+    @classmethod
+    def _validate_arguments(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_json_value(value)
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("MCP arguments must be finite JSON values.") from exc
+        if len(encoded) > 65536:
+            raise ValueError("MCP arguments exceed the 65536-byte limit.")
+        return value
 
 
 class EmailDraftCreate(Strict):
@@ -117,7 +157,7 @@ class BatchRun(Strict):
 
 
 class WebLookup(Strict):
-    queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=2)
+    queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=4)
 
 
 class WorkspaceList(Strict):
@@ -141,7 +181,7 @@ class WorkspaceFind(Strict):
 class WorkspaceRead(Strict):
     path: Location
     start: int = Field(default=1, ge=1, le=100000)
-    count: int = Field(default=35, ge=1, le=50)
+    count: int = Field(default=60, ge=1, le=200)
 
 
 class WorkspaceDiff(Strict):
@@ -278,7 +318,7 @@ class ToolSpec:
 
 # Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
 READ_ONLY_TOOLS = frozenset({
-    "file_read", "draft_read", "clipboard_read", "mcp_read", "email_search", "email_read", "web_search",
+    "file_read", "draft_read", "clipboard_read", "mcp_read", "mcp_list_tools", "email_search", "email_read", "web_search",
     "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
 })
 
@@ -299,6 +339,11 @@ TOOLS = {
     "clipboard_read": ToolSpec(ClipboardRead, "Read Windows clipboard plain text.", explicit=True),
     "clipboard_write": ToolSpec(ClipboardWrite, "Replace Windows clipboard text.", writes=True, explicit=True),
     "mcp_read": ToolSpec(McpRead, "Read a configured MCP reference by its local alias.", explicit=True),
+    "mcp_list_tools": ToolSpec(McpListTools, "List allowlisted tools on configured MCP servers."),
+    "mcp_call": ToolSpec(
+        McpCall,
+        "Call an allowlisted tool on a configured MCP server. Non-read-only MCP tools require approval.",
+    ),
     "email_draft_create": ToolSpec(
         EmailDraftCreate,
         "Save an email draft to the user's Fastmail Drafts folder (never sends). "
@@ -411,6 +456,16 @@ class McpReadAction(Strict):
     arguments: McpRead
 
 
+class McpListToolsAction(Strict):
+    action: Literal["mcp_list_tools"]
+    arguments: McpListTools
+
+
+class McpCallAction(Strict):
+    action: Literal["mcp_call"]
+    arguments: McpCall
+
+
 class EmailDraftAction(Strict):
     action: Literal["email_draft_create"]
     arguments: EmailDraftCreate
@@ -462,7 +517,8 @@ class NoAction(Strict):
 
 
 ENVELOPE = TypeAdapter(Annotated[
-    Union[ReadAction, DraftReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction, EmailDraftAction,
+    Union[ReadAction, DraftReadAction, DraftAction, ClipboardReadAction, ClipboardWriteAction, McpReadAction,
+          McpListToolsAction, McpCallAction, EmailDraftAction,
           EmailSearchAction, EmailReadAction, EmailExclusionsAction, ListGatherAction, ListCompareAction,
           ListWriteEmailsAction, ListEmailDraftsAction, BatchRunAction, NoAction],
     Field(discriminator="action"),
@@ -470,6 +526,7 @@ ENVELOPE = TypeAdapter(Annotated[
 ENVELOPE_MODELS = {
     "file_read": ReadAction, "draft_read": DraftReadAction, "draft_create": DraftAction, "clipboard_read": ClipboardReadAction,
     "clipboard_write": ClipboardWriteAction, "mcp_read": McpReadAction,
+    "mcp_list_tools": McpListToolsAction, "mcp_call": McpCallAction,
     "email_draft_create": EmailDraftAction, "email_search": EmailSearchAction, "email_read": EmailReadAction,
     "email_exclusions": EmailExclusionsAction,
     "list_gather": ListGatherAction, "list_compare": ListCompareAction,

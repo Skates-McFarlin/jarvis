@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from .tool_schema import ENVELOPE, ENVELOPE_MODELS, TOOLS, ToolError, parse_envelope, strict_json, validate_arguments
 
 MAX_CHARS = 65536
+THINK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 WORD = re.compile(r"[A-Za-z0-9_.+-]+")
 NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
@@ -59,13 +60,17 @@ def _string(text, start):
 def normalize_json(raw):
     """Rewrite near-JSON as JSON text, or return None when the slip is not one this module repairs.
 
-    Handles a code fence, trailing commas, single quotes, unquoted keys, Python literals, raw line breaks and stray
-    backslashes in strings, and extra closing brackets at the end. Unclosed brackets mean the text may have been cut
-    off, and closing them would run the call with the missing fields at their defaults, so they are refused.
+    Handles a single leading <think>...</think> block, a code fence, trailing commas, single quotes, unquoted keys,
+    Python literals, raw line breaks and stray backslashes in strings, and extra closing brackets at the end.
+    Unclosed brackets mean the text may have been cut off, and closing them would run the call with the missing
+    fields at their defaults, so they are refused.
     """
     if len(raw) > MAX_CHARS:
         return None
     text = raw.strip().removeprefix("\ufeff").strip()
+    thought = THINK.match(text)
+    if thought:
+        text = text[thought.end():]
     fenced = FENCE.fullmatch(text)
     if fenced:
         text = fenced[1]

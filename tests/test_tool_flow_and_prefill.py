@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,7 +21,7 @@ from jarvis.core import Core
 from jarvis.routing import lexical_route
 from jarvis.runtime import Llama, Result
 from jarvis.state import State
-from jarvis.tool_flow import ToolFlow
+from jarvis.tool_flow import ToolFlow, completed_native
 from jarvis.tool_schema import ToolError, envelope_schema
 from tests.baseline import fixture_config
 
@@ -370,3 +373,118 @@ def test_native_fallback_retries_at_most_once_and_fails_closed(tmp_path):
 
     assert exc_info.value.code == "invalid_arguments"
     assert len(runtime.calls) == 2  # Native + exactly 1 envelope retry, no further retries.
+
+
+class ToolFlowHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.sources = self.root / "sources"
+        self.sources.mkdir()
+        (self.sources / "brief.txt").write_text("Pilot opens March 3.", encoding="utf-8")
+
+    def test_completed_native_accepts_colons_and_dots_in_call_id(self):
+        for valid_id in ("call_1", "functions.file_read:0", "call:0.1", "chatcmpl-tool.123:0"):
+            with self.subTest(call_id=valid_id):
+                reply = _native_call("file_read", '{"path": "brief.txt"}', call_id=valid_id)
+                cid, name, raw = completed_native(reply)
+                self.assertEqual((cid, name, raw), (valid_id, "file_read", '{"path": "brief.txt"}'))
+
+        for bad_id in ("", "call 1", "call/1", 'call"1', "call\n1", "a" * 161):
+            with self.subTest(bad_id=bad_id[:20]):
+                reply = _native_call("file_read", '{"path": "brief.txt"}', call_id=bad_id)
+                with self.assertRaises(ToolError) as caught:
+                    completed_native(reply)
+                self.assertEqual(caught.exception.code, "invalid_proposal")
+
+        # End-to-end native call with colon and dot in call_id flows into tool continuation message.
+        cfg = _make_config(self.root, context=32768, max_prompt_bytes=21700)
+        state = State(cfg.state_dir / "jarvis.sqlite3", cfg.project)
+        task_id = state.create("admin", "Native call ID test")
+        runtime = ScriptedLlama(
+            cfg.endpoints["llama"],
+            cfg.timeout_seconds,
+            cfg.context,
+            replies=[
+                _native_call("file_read", '{"path": "brief.txt"}', call_id="functions.file_read:0"),
+                Result(text="Pilot opens March 3.", finish_reason="stop"),
+            ],
+        )
+        flow = ToolFlow(cfg, state, runtime)
+        reply = flow.ask(task_id, "Read brief.txt", "fast", "native", None)
+        self.assertIn("March 3", reply.text)
+        self.assertEqual(runtime.calls[1]["messages"][-1]["tool_call_id"], "functions.file_read:0")
+
+    def test_proposal_mode_respects_deep_thinking_and_preserves_fast_determinism(self):
+        cfg = _make_config(self.root, context=32768, max_prompt_bytes=21700)
+        state = State(cfg.state_dir / "jarvis.sqlite3", cfg.project)
+        task_id = state.create("admin", "Proposal mode test")
+
+        # Fast mode stays deterministic temperature=0.
+        fast_rt = ScriptedLlama(
+            cfg.endpoints["llama"], cfg.timeout_seconds, cfg.context,
+            replies=[_native_call("file_read", '{"path": "brief.txt"}'), Result(text="March 3.", finish_reason="stop")],
+        )
+        ToolFlow(cfg, state, fast_rt).ask(task_id, "Read brief.txt", "fast", "native", None)
+        self.assertEqual(fast_rt.calls[0]["mode_name"], "fast")
+        self.assertEqual(fast_rt.calls[0]["mode"].temperature, 0)
+
+        # Deep/thinking mode safely uses thinking mode with its configured temperature.
+        deep_rt = ScriptedLlama(
+            cfg.endpoints["llama"], cfg.timeout_seconds, cfg.context,
+            replies=[
+                Result(
+                    finish_reason="tool_calls",
+                    reasoning_text="PRIVATE_THOUGHT",
+                    reasoning_chunks=1,
+                    tool_calls=[{"index": 0, "id": "functions.file_read:0", "type": "function",
+                                 "function": {"name": "file_read", "arguments": '{"path": "brief.txt"}'}}],
+                ),
+                Result(text="March 3.", finish_reason="stop"),
+            ],
+        )
+        ToolFlow(cfg, state, deep_rt).ask(task_id, "Read brief.txt", "deep", "native", None)
+        self.assertEqual(deep_rt.calls[0]["mode_name"], "thinking")
+        self.assertEqual(deep_rt.calls[0]["mode"].temperature, cfg.modes["thinking"].temperature)
+        self.assertLessEqual(deep_rt.calls[0]["mode"].max_tokens, cfg.modes["thinking"].max_tokens)
+        self.assertNotIn("PRIVATE_THOUGHT", json.dumps(state.history(task_id)))
+
+        # Native thinking parse failure falls back 1-shot to deterministic fast envelope.
+        fb_rt = ScriptedLlama(
+            cfg.endpoints["llama"], cfg.timeout_seconds, cfg.context,
+            replies=[
+                _native_call("file_read", '{"path": 123}'),
+                _envelope_reply("file_read", {"path": "brief.txt"}),
+                Result(text="March 3.", finish_reason="stop"),
+            ],
+        )
+        ToolFlow(cfg, state, fb_rt).ask(task_id, "Read brief.txt", "thinking", "native", None)
+        self.assertEqual(fb_rt.calls[0]["mode_name"], "thinking")
+        self.assertEqual(fb_rt.calls[1]["mode_name"], "fast")
+        self.assertEqual(fb_rt.calls[1]["mode"].temperature, 0)
+
+        # Config toggle tools.proposal_mode = "fast" overrides Deep turns; "thinking" overrides fast turns.
+        forced_fast_cfg = replace(cfg, tools={**cfg.tools, "proposal_mode": "fast"})
+        ff_rt = ScriptedLlama(
+            forced_fast_cfg.endpoints["llama"], forced_fast_cfg.timeout_seconds, forced_fast_cfg.context,
+            replies=[_native_call("file_read", '{"path": "brief.txt"}'), Result(text="March 3.", finish_reason="stop")],
+        )
+        ToolFlow(forced_fast_cfg, state, ff_rt).ask(task_id, "Read brief.txt", "deep", "native", None)
+        self.assertEqual(ff_rt.calls[0]["mode_name"], "fast")
+        self.assertEqual(ff_rt.calls[0]["mode"].temperature, 0)
+
+        forced_think_cfg = replace(cfg, tools={**cfg.tools, "proposal_mode": "thinking"})
+        ft_rt = ScriptedLlama(
+            forced_think_cfg.endpoints["llama"], forced_think_cfg.timeout_seconds, forced_think_cfg.context,
+            replies=[_native_call("file_read", '{"path": "brief.txt"}'), Result(text="March 3.", finish_reason="stop")],
+        )
+        ToolFlow(forced_think_cfg, state, ft_rt).ask(task_id, "Read brief.txt", "fast", "native", None)
+        self.assertEqual(ft_rt.calls[0]["mode_name"], "thinking")
+
+        bad_cfg = replace(cfg, tools={**cfg.tools, "proposal_mode": "invalid"})
+        with self.assertRaises(JarvisError):
+            ToolFlow(bad_cfg, state, None)
+        bad_plan_cfg = replace(cfg, tools={**cfg.tools, "plan_mode": "invalid"})
+        with self.assertRaises(JarvisError):
+            ToolFlow(bad_plan_cfg, state, None)

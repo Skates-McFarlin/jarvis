@@ -2,8 +2,11 @@
 
 import json
 import os
+import tempfile
 import time
+import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,12 +17,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtQuick import QQuickItem
 
 from jarvis import artifacts, runtime
-from jarvis.config import Endpoint
+from jarvis.config import Config, Endpoint, Mode
 from jarvis.lists import read_table, write_table
 from jarvis.memory import Memory
-from jarvis.plan_mode import PlanRun
+from jarvis.plan_mode import MAX_STEPS, PlanRun, research_schema
 from jarvis.recovery import RunJournal
 from jarvis.run_store import ApprovalPending, LocalSteps
+from jarvis.state import State
 from jarvis.taint import Approval
 from jarvis.tool_flow import Receipt, ToolFlow
 from jarvis.tool_schema import READ_ONLY_TOOLS, TOOLS, ToolError
@@ -488,3 +492,150 @@ def test_a_batch_script_in_a_plan_is_checked_and_still_asks_before_it_saves(plan
     assert ".mkdir is not available" in json.dumps(planning.model.seen[1])
     assert [request.tool for request in planning.asked] == ["plan", "batch_run"]
     assert (planning.root / "note.md").read_text(encoding="utf-8") == CLINICS[0]
+
+
+def _has_loose_additional_properties(node):
+    if isinstance(node, dict):
+        if node.get("additionalProperties") is True:
+            return True
+        return any(_has_loose_additional_properties(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_loose_additional_properties(item) for item in node)
+    return False
+
+
+class PlanSchemaAndModeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.config = Config(
+            state_dir=root / "state",
+            fixtures_dir=root / "fixtures",
+            backend="llama",
+            project="plan-test",
+            context=32768,
+            timeout_seconds=30.0,
+            max_history_pairs=8,
+            max_prompt_bytes=21700,
+            endpoints={
+                "llama": Endpoint("http://127.0.0.1:8080", "jarvis"),
+                "ollama": Endpoint("http://127.0.0.1:11434", "qwen3.5:9b"),
+            },
+            modes={
+                "fast": Mode(512, 0.7, 0.8, 20, None),
+                "thinking": Mode(4096, 1.0, 0.95, 20, None),
+            },
+            hardware={},
+            tools={"source_root": str(root / "sources"), "draft_root": str(root / "drafts")},
+            config_dir=root,
+        )
+        self.state = State(self.config.state_dir / "jarvis.sqlite3", self.config.project)
+        self.task = self.state.create("admin", "Plan schema and mode tests")
+        self.state.set_plan_mode(self.task, True)
+
+    def test_research_schema_is_discriminated_without_loose_arguments(self):
+        schema = research_schema(["file_read", "draft_read"], ["draft_create", "batch_run"])
+        self.assertFalse(_has_loose_additional_properties(schema))
+        self.assertEqual(set(schema), {"anyOf"})
+        branches = {b["properties"]["action"]["enum"][0]: b for b in schema["anyOf"]}
+        self.assertEqual(set(branches), {"file_read", "draft_read", "plan", "answer"})
+        self.assertEqual(branches["file_read"]["properties"]["arguments"], TOOLS["file_read"].schema.model_json_schema())
+        self.assertEqual(branches["draft_read"]["properties"]["arguments"], TOOLS["draft_read"].schema.model_json_schema())
+        self.assertEqual(branches["answer"]["properties"]["arguments"],
+                         {"type": "object", "properties": {}, "additionalProperties": False})
+        plan_args = branches["plan"]["properties"]["arguments"]
+        self.assertEqual(plan_args["properties"]["steps"]["maxItems"], MAX_STEPS)
+        step_branches = {
+            item["properties"]["tool"]["enum"][0]: item
+            for item in plan_args["properties"]["steps"]["items"]["anyOf"]
+        }
+        self.assertEqual(set(step_branches), {"draft_create", "batch_run"})
+        self.assertEqual(step_branches["draft_create"]["properties"]["arguments"],
+                         TOOLS["draft_create"].schema.model_json_schema())
+        self.assertEqual(step_branches["batch_run"]["properties"]["arguments"],
+                         TOOLS["batch_run"].schema.model_json_schema())
+
+        # Empty step list omits the plan branch rather than emitting an empty anyOf.
+        read_only = research_schema(["file_read"], [])
+        self.assertEqual({b["properties"]["action"]["enum"][0] for b in read_only["anyOf"]}, {"file_read", "answer"})
+
+    def test_research_passes_discriminated_schema_and_drops_web_search_after_private_read(self):
+        drafts_dir = Path(self.config.tools["draft_root"])
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        (drafts_dir / "note.md").write_text("Private note.", encoding="utf-8")
+        recorded = []
+
+        class RecordingRuntime:
+            context = 32768
+
+            def __init__(self, replies):
+                self.replies = list(replies)
+
+            def generate(self, messages, mode_name, mode, **kwargs):
+                recorded.append({"messages": messages, "mode_name": mode_name, "mode": mode, "kwargs": kwargs})
+                return runtime.Result(text=self.replies.pop(0), finish_reason="stop")
+
+        rt = RecordingRuntime([
+            action("draft_read", path="note.md"),
+            plan(NOTE),
+        ])
+        tf = ToolFlow(self.config, self.state, rt, web=SimpleNamespace())
+        result = PlanRun(tf, self.task, "Read note.md and save a plan", run=LocalSteps()).research()
+        self.assertEqual(result["summary"], "Do the work.")
+        self.assertEqual(len(recorded), 2)
+        # System prompt stays identical across steps for KV prefix reuse.
+        self.assertEqual(recorded[0]["messages"][0]["content"], recorded[1]["messages"][0]["content"])
+        first_actions = {b["properties"]["action"]["enum"][0] for b in recorded[0]["kwargs"]["envelope"]["anyOf"]}
+        second_actions = {b["properties"]["action"]["enum"][0] for b in recorded[1]["kwargs"]["envelope"]["anyOf"]}
+        self.assertIn("web_search", first_actions)
+        self.assertNotIn("web_search", second_actions)
+        self.assertFalse(_has_loose_additional_properties(recorded[0]["kwargs"]["envelope"]))
+
+    def test_research_respects_deep_thinking_mode_and_config_toggle(self):
+        class CaptureRuntime:
+            context = 32768
+
+            def __init__(self, reply_text, reasoning=""):
+                self.reply_text = reply_text
+                self.reasoning = reasoning
+                self.calls = []
+
+            def generate(self, messages, mode_name, mode, **kwargs):
+                self.calls.append({"mode_name": mode_name, "mode": mode, "kwargs": kwargs})
+                return runtime.Result(
+                    text=self.reply_text,
+                    reasoning_text=self.reasoning,
+                    reasoning_chunks=1 if self.reasoning else 0,
+                    finish_reason="stop",
+                )
+
+        # Default fast mode remains deterministic temperature=0.
+        fast_rt = CaptureRuntime(action("answer"))
+        PlanRun(ToolFlow(self.config, self.state, fast_rt), self.task, "Question?", run=LocalSteps()).research()
+        self.assertEqual(fast_rt.calls[0]["mode_name"], "fast")
+        self.assertEqual(fast_rt.calls[0]["mode"].temperature, 0)
+
+        # Deep mode enables thinking with thinking temperature and heals leaked <think> block.
+        deep_rt = CaptureRuntime(f"<think>Step by step</think>\n{plan(NOTE)}", reasoning="SECRET_CHAIN")
+        run = LocalSteps()
+        proposed = PlanRun(
+            ToolFlow(self.config, self.state, deep_rt), self.task, "Save note", run=run, mode="deep",
+        ).research()
+        self.assertEqual(proposed["summary"], "Do the work.")
+        self.assertEqual(deep_rt.calls[0]["mode_name"], "thinking")
+        self.assertEqual(deep_rt.calls[0]["mode"].temperature, self.config.modes["thinking"].temperature)
+        self.assertNotIn("SECRET_CHAIN", json.dumps(run.get("research", [])))
+
+        # Config toggle tools.plan_mode = "thinking" enables thinking without passing mode="deep".
+        think_cfg = replace(self.config, tools={**self.config.tools, "plan_mode": "thinking"})
+        cfg_rt = CaptureRuntime(action("answer"))
+        PlanRun(ToolFlow(think_cfg, self.state, cfg_rt), self.task, "Question?", run=LocalSteps()).research()
+        self.assertEqual(cfg_rt.calls[0]["mode_name"], "thinking")
+
+        # Config toggle tools.plan_mode = "fast" forces fast deterministic even when mode="deep".
+        fast_cfg = replace(self.config, tools={**self.config.tools, "plan_mode": "fast"})
+        ff_rt = CaptureRuntime(action("answer"))
+        PlanRun(ToolFlow(fast_cfg, self.state, ff_rt), self.task, "Question?", run=LocalSteps(), mode="deep").research()
+        self.assertEqual(ff_rt.calls[0]["mode_name"], "fast")
+        self.assertEqual(ff_rt.calls[0]["mode"].temperature, 0)

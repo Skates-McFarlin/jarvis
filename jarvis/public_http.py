@@ -8,6 +8,7 @@ import socket
 import ssl
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -17,6 +18,127 @@ from .tool_schema import ToolError
 TLS = ssl.create_default_context()
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
 NON_PUBLIC_SUFFIXES = (".local", ".localhost", ".internal", ".home.arpa", ".onion", ".invalid", ".test")
+READ_CHUNK = 16384
+
+
+def _content_encoding(headers) -> str:
+    raw = headers.get_all("Content-Encoding") if hasattr(headers, "get_all") else None
+    if not raw:
+        value = headers.get("Content-Encoding")
+        raw = [value] if value else []
+    encodings = [
+        part.strip().lower()
+        for header in raw
+        for part in header.split(",")
+        if part.strip()
+    ]
+    encodings = [enc for enc in encodings if enc != "identity"]
+    if not encodings:
+        return "identity"
+    if len(encodings) == 1:
+        enc = encodings[0]
+        if enc in {"gzip", "x-gzip"}:
+            return "gzip"
+        if enc == "deflate":
+            return "deflate"
+    raise ToolError("unsupported_encoding", "The public server returned an unsupported content encoding.")
+
+
+def _read_body(response, encoding: str, limit: int) -> bytes:
+    if encoding == "identity":
+        if response.length is not None and response.length > limit:
+            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+        if response.length not in {None, 0}:
+            raise ToolError("network_error", "The public server returned an incomplete body.")
+        return data
+
+    # Bound compressed input too so a zero-output compressed stream cannot exhaust time or memory.
+    compressed_limit = limit + max(4096, limit // 4)
+    if response.length is not None and response.length > compressed_limit:
+        raise ToolError("response_limit", "The public server exceeded the response size limit.")
+
+    out = bytearray()
+    compressed_read = 0
+    if encoding == "gzip":
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        deflate_fallback = False
+    else:
+        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        deflate_fallback = True
+    initial_raw = bytearray()
+
+    def feed(chunk: bytes) -> None:
+        nonlocal decomp, deflate_fallback
+        if deflate_fallback:
+            if len(initial_raw) + len(chunk) <= READ_CHUNK:
+                initial_raw.extend(chunk)
+            else:
+                deflate_fallback = False
+                initial_raw.clear()
+        pending = chunk
+        while pending:
+            remaining = (limit + 1) - len(out)
+            if remaining <= 0:
+                raise ToolError("response_limit", "The public server exceeded the response size limit.")
+            try:
+                piece = decomp.decompress(pending, remaining)
+            except zlib.error:
+                if deflate_fallback and not out and initial_raw:
+                    deflate_fallback = False
+                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                    pending = bytes(initial_raw)
+                    initial_raw.clear()
+                    continue
+                raise ToolError("network_error", "The public server returned a corrupted compressed body.") from None
+            if piece:
+                deflate_fallback = False
+                initial_raw.clear()
+                out.extend(piece)
+                if len(out) > limit:
+                    raise ToolError("response_limit", "The public server exceeded the response size limit.")
+            if decomp.unconsumed_tail:
+                if not piece and len(decomp.unconsumed_tail) == len(pending):
+                    raise ToolError("network_error", "The public server returned a corrupted compressed body.")
+                pending = decomp.unconsumed_tail
+            elif decomp.eof and decomp.unused_data:
+                if encoding == "gzip":
+                    pending = decomp.unused_data
+                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                else:
+                    raise ToolError("network_error", "The public server returned trailing data after compressed body.")
+            else:
+                pending = b""
+
+    while True:
+        step = min(READ_CHUNK, (compressed_limit + 1) - compressed_read)
+        if step <= 0:
+            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+        chunk = response.read(step)
+        if not chunk:
+            break
+        compressed_read += len(chunk)
+        if compressed_read > compressed_limit:
+            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+        feed(chunk)
+
+    if response.length not in {None, 0}:
+        raise ToolError("network_error", "The public server returned an incomplete body.")
+    if compressed_read == 0:
+        return b""
+    if not decomp.eof:
+        raise ToolError("network_error", "The public server returned an incomplete compressed body.")
+    try:
+        tail = decomp.flush()
+    except zlib.error:
+        raise ToolError("network_error", "The public server returned a corrupted compressed body.") from None
+    if tail:
+        if len(out) + len(tail) > limit:
+            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+        out.extend(tail)
+    return bytes(out)
 
 
 def denied():
@@ -180,7 +302,7 @@ class PublicHTTP:
         connection.auto_open = False
         connection.sock = sock
         try:
-            connection.request(method, path, body, {"User-Agent": "Jarvis/1.0", "Accept-Encoding": "identity",
+            connection.request(method, path, body, {"User-Agent": "Jarvis/1.0", "Accept-Encoding": "gzip, deflate",
                                                     "Connection": "close", **headers})
             with connection.getresponse() as response:
                 status = response.status
@@ -189,15 +311,8 @@ class PublicHTTP:
                     return HttpReply(status, fields, b"")
                 if response.headers.get_content_type() not in media:
                     raise ToolError("unsupported_page", "The public server returned an unsupported content type.")
-                if response.getheader("Content-Encoding", "identity").lower() != "identity":
-                    raise ToolError("unsupported_encoding", "The public server returned an unsupported content encoding.")
-                if response.length is not None and response.length > limit:
-                    raise ToolError("response_limit", "The public server exceeded the response size limit.")
-                data = response.read(limit + 1)
-                if len(data) > limit:
-                    raise ToolError("response_limit", "The public server exceeded the response size limit.")
-                if response.length not in {None, 0}:
-                    raise ToolError("network_error", "The public server returned an incomplete body.")
+                encoding = _content_encoding(response.headers)
+                data = _read_body(response, encoding, limit)
                 return HttpReply(status, fields, data)
         finally:
             connection.close()

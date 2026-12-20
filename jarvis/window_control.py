@@ -20,6 +20,15 @@ DONE_SECONDS = 0.6
 STALE_SECONDS = 600
 # Makers people leave out when they say an app's name.
 VENDORS = {"google", "microsoft", "mozilla", "adobe", "windows"}
+# Browsers that can append a profile name after their own name in window titles,
+# mapped from short(app_name) to known process image stems.
+BROWSER_PROGRAMS = {
+    ("chrome",): {"chrome"},
+    ("edge",): {"msedge"},
+    ("brave",): {"brave"},
+    ("chromium",): {"chrome", "chromium"},
+    ("vivaldi",): {"vivaldi"},
+}
 # The Start menu also lists uninstallers, web links and documents.
 NOT_APPS = re.compile(r"\buninstall|\bremove\b|\breset\b", re.I)
 NOT_APP_IDS = re.compile(r"^https?:|\.(?:url|html?|chm|txt|pdf|rtf|md)$", re.I)
@@ -35,6 +44,40 @@ def short(name):
     """A name as people say it: lower case, without the maker."""
     found = words(name)
     return found[1:] if len(found) > 1 and found[0] in VENDORS else found
+
+
+def _strip_paren_suffix(segment):
+    return re.sub(r"\s*\([^()]*\)\s*$", "", segment).strip()
+
+
+def window_app_candidates(title, program=""):
+    """App-name forms for a window title and process stem, handling multi-profile browser titles."""
+    candidates = set()
+    prog_stem = (program or "").casefold().strip()
+    if prog_stem:
+        candidates.add(short(prog_stem))
+        for browser, stems in BROWSER_PROGRAMS.items():
+            if prog_stem in stems:
+                candidates.add(browser)
+    segments = [part.strip() for part in re.split(r"\s[-–—]\s", title or "") if part.strip()]
+    if not segments:
+        return candidates - {()}
+    last = short(segments[-1])
+    last_base = short(_strip_paren_suffix(segments[-1]))
+    multi_browser = None
+    if len(segments) >= 3:
+        prev = short(_strip_paren_suffix(segments[-2]))
+        if prev in BROWSER_PROGRAMS and (not prog_stem or prog_stem in BROWSER_PROGRAMS[prev]):
+            multi_browser = prev
+    if multi_browser is not None:
+        candidates.add(multi_browser)
+        if last:
+            candidates.add(multi_browser + last)
+    else:
+        candidates.add(last)
+        if last_base in BROWSER_PROGRAMS:
+            candidates.add(last_base)
+    return candidates - {()}
 
 
 def start_apps():
@@ -124,7 +167,10 @@ class WindowControl:
 
     def find_window(self, spoken):
         """The frontmost window of the app called *spoken*, minimized ones included, or None."""
-        desktop, wanted = self._desktop(), short(spoken)
+        wanted = short(spoken)
+        if not wanted:
+            return None
+        desktop = self._desktop()
         for handle in desktop.windows():
             cloaked, process, kind = w.DWORD(), w.DWORD(), ct.create_unicode_buffer(64)
             desktop.dwm(handle, 14, ct.byref(cloaked), ct.sizeof(cloaked))  # DWMWA_CLOAKED
@@ -136,8 +182,8 @@ class WindowControl:
                     or desktop.user.GetWindowLongW(handle, -20) & 0x80):  # WS_EX_TOOLWINDOW
                 continue
             desktop.user.GetWindowThreadProcessId(handle, ct.byref(process))
-            # Apps put their own name last in the title. Only that part counts: a page or document names the rest.
-            if wanted in (short(re.split(r"\s[-–—]\s", title)[-1]), short(self._program(process.value))):
+            # Apps put their own name last in the title (multi-profile browsers may append a profile segment).
+            if wanted in window_app_candidates(title, self._program(process.value)):
                 return handle
         return None
 

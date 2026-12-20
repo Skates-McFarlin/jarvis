@@ -724,11 +724,27 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_budget_scales_with_context_window(self):
         agents = {size: Workspace(replace(self.config, context=size), self.state, None, self.project, GOAL)
-                  for size in (4096, 8192, 16384, 24576)}
+                  for size in (4096, 8192, 16384, 24576, 32768, 49152)}
         self.assertEqual(agents[4096]._budgets(), (10, INSPECT_REPLY_TOKENS, 150))
         self.assertEqual(agents[8192]._budgets(), (15, INSPECT_REPLY_TOKENS, 200))
         self.assertEqual(agents[16384]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
         self.assertEqual(agents[24576]._budgets(), (18, INSPECT_REPLY_TOKENS, 240))
+        self.assertEqual(agents[32768]._budgets(), (24, INSPECT_REPLY_TOKENS, 420))
+        self.assertEqual(agents[49152]._budgets(), (24, INSPECT_REPLY_TOKENS, 420))
+
+    def test_workspace_read_count_scales_for_larger_contexts(self):
+        from jarvis.tool_schema import WorkspaceRead, validate_arguments
+        from jarvis.workspace import READ_COUNT
+
+        default_args = validate_arguments("workspace_read", '{"path": "settings.py"}')
+        self.assertEqual(default_args.count, 60)
+        self.assertEqual(READ_COUNT, 60)
+        max_args = validate_arguments("workspace_read", '{"path": "settings.py", "start": 1, "count": 200}')
+        self.assertEqual(max_args.count, 200)
+        self.assertEqual(WorkspaceRead(path="settings.py", count=200).count, 200)
+        with self.assertRaises(ToolError) as caught:
+            validate_arguments("workspace_read", '{"path": "settings.py", "count": 201}')
+        self.assertEqual(caught.exception.code, "invalid_arguments")
 
     def test_workspace_config_settings_and_validation(self):
         base = (ROOT / "jarvis.toml").read_text(encoding="utf-8")

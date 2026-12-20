@@ -15,9 +15,21 @@ from pathlib import Path
 import re
 import shutil
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
-from .config import Config, JarvisError, Mode
+from .config import (
+    COMPACT_HARNESS,
+    EXPANDED_HARNESS,
+    VALID_HARNESS_OVERRIDES,
+    VALID_HARNESS_TIERS,
+    Config,
+    HarnessOverride,
+    HarnessSettings,
+    HarnessTier,
+    JarvisError,
+    Mode,
+    harness_settings_for,
+)
 from .hardware_probe import HardwareProfile, probe_hardware
 from .persistence import atomic_write_json
 
@@ -37,6 +49,9 @@ _KV_TYPE_MULTIPLIER: dict[str, float] = {
 # Qwen 3.5 9B layers alternate three linear-attention layers with one full-attention layer, and
 # only the 8 full-attention layers keep a per-token cache: 8 layers x 4 KV heads x (256 + 256) x 2 bytes.
 _QWEN35_9B_KV_BYTES_PER_TOKEN_F16 = 8 * 4 * (256 + 256) * 2
+# Qwen 3.5 35B-A3B alternates 3 linear-attention layers with 1 full-attention layer across 40 layers:
+# 10 full-attention layers x 2 KV heads x (256 + 256) x 2 bytes.
+_QWEN35_35B_KV_BYTES_PER_TOKEN_F16 = 10 * 2 * (256 + 256) * 2
 
 # GPU compute buffer plus driver overhead. llama.cpp reported compute buffers of 112 MiB (Ornith 1.0
 # 9B, 8K context, ubatch 512) and 193 MiB (MiniCPM5, 24K, ubatch 256) on CUDA with flash attention,
@@ -52,11 +67,13 @@ _VRAM_TOTAL_LIMIT = 0.96
 MODEL_ID_MINICPM_15B_MOE = "minicpm5-15b-a2.5b"
 MODEL_ID_QWEN_9B = "qwen-3.5-9b"
 MODEL_ID_ORNITH_9B = "ornith-1.0-9b"
+MODEL_ID_QWEN_35B_MOE = "qwen-3.5-35b-a3b"
+MODEL_ID_GEMMA_26B_MOE = "gemma-4-26b-a4b"
 
 DEFAULT_MODEL_ID = MODEL_ID_MINICPM_15B_MOE
 
 # Former built-in models, removed from saved registries on load.
-RETIRED_MODEL_IDS = ("qwen-3.5-35b-a3b", "gemma-4-e4b", "lfm2.5-8b-a1b", "gemma-4-26b-a4b")
+RETIRED_MODEL_IDS = ("gemma-4-e4b", "lfm2.5-8b-a1b")
 
 
 @dataclass(frozen=True)
@@ -165,6 +182,7 @@ class ModelTuningConfig:
     cpu_threads: int = 4
     use_mmap: bool = True
     thinking_enabled: bool = False
+    harness_override: HarnessOverride = "auto"
 
     def validate(
         self,
@@ -198,6 +216,8 @@ class ModelTuningConfig:
         thread_cap = max(1, int(max_cpu_threads)) if max_cpu_threads is not None else 256
         if not (1 <= int(self.cpu_threads) <= thread_cap):
             raise JarvisError(f"CPU threads must be between 1 and {thread_cap}.")
+        if str(self.harness_override).strip().lower() not in VALID_HARNESS_OVERRIDES:
+            raise JarvisError("Harness override must be one of auto, compact, or expanded.")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +240,7 @@ class ModelTuningConfig:
             cpu_threads=int(raw.get("cpu_threads", 4)),
             use_mmap=bool(raw.get("use_mmap", True)),
             thinking_enabled=bool(raw.get("thinking_enabled", False)),
+            harness_override=str(raw.get("harness_override", "auto")).strip().lower() or "auto",
         )
 
 
@@ -252,10 +273,26 @@ class ModelProfile:
     download_repo: str | None = None
     download_gguf_file: str | None = None
     download_mmproj_file: str | None = None
+    harness_tier: HarnessTier = "compact"
 
     def __post_init__(self) -> None:
         if self.architecture not in VALID_ARCHITECTURES:
             raise JarvisError(f"Unsupported model architecture: {self.architecture!r}.")
+        if self.harness_tier not in VALID_HARNESS_TIERS:
+            raise JarvisError(f"Unsupported harness tier: {self.harness_tier!r}.")
+
+    def effective_harness(self, override: str | None = None) -> HarnessTier:
+        """Resolve the active harness tier ('compact' | 'expanded') honoring manual overrides."""
+        if override is not None:
+            norm_override = str(override).strip().lower()
+            if norm_override in VALID_HARNESS_TIERS:
+                return norm_override  # type: ignore[return-value]
+            if norm_override != "auto":
+                raise JarvisError(f"Unsupported harness override: {override!r}.")
+        tuning_override = str(self.tuning.harness_override or "auto").strip().lower()
+        if tuning_override in VALID_HARNESS_TIERS:
+            return tuning_override  # type: ignore[return-value]
+        return self.harness_tier
 
     @property
     def quant(self) -> str:
@@ -377,11 +414,27 @@ class ModelProfile:
 
         return cmd
 
-    def apply_to_config(self, config: Config) -> Config:
-        """Apply this model's context, sampling, capability, and endpoint settings onto a Config."""
+    def apply_to_config(self, config: Config, *, harness_override: str | None = None) -> Config:
+        """Apply this model's context, sampling, capability, harness, and endpoint settings onto a Config."""
         eff_caps = self.effective_capabilities()
         ctx = int(self.tuning.context_length)
         max_out_cap = max(128, ctx // 4)
+
+        explicit_override = (
+            str(harness_override).strip().lower()
+            if harness_override is not None
+            else str(getattr(config, "harness_override", "auto") or "auto").strip().lower()
+        )
+        if explicit_override not in VALID_HARNESS_OVERRIDES:
+            explicit_override = "auto"
+        tuning_override = str(self.tuning.harness_override or "auto").strip().lower()
+        if tuning_override in VALID_HARNESS_TIERS and harness_override is None:
+            resolved_override: HarnessOverride = tuning_override  # type: ignore[assignment]
+            tier = self.effective_harness(override=None)
+        else:
+            resolved_override = explicit_override  # type: ignore[assignment]
+            tier = self.effective_harness(override=explicit_override if explicit_override != "auto" else None)
+        harness = harness_settings_for(tier)
 
         fast_mode = Mode(
             max_tokens=min(self.sampling.max_tokens, max_out_cap),
@@ -404,12 +457,19 @@ class ModelProfile:
             endpoints["llama"] = replace(endpoints["llama"], model=self.id)
 
         hw = dict(config.hardware)
+        base_timeout = float(hw.get("_base_timeout_seconds", config.timeout_seconds))
+        hw["_base_timeout_seconds"] = base_timeout
         hw["active_model_id"] = self.id
         hw["active_model_name"] = self.name
         hw["architecture"] = self.architecture
         hw["gpu_layers"] = self.tuning.gpu_layers
         hw["moe_cpu_offload_all"] = self.tuning.moe_cpu_offload_all
         hw["moe_cpu_offload_layers"] = self.tuning.moe_cpu_offload_layers
+        hw["n_cpu_moe"] = (
+            (self.moe_layers or self.total_layers)
+            if (self.is_moe and self.tuning.moe_cpu_offload_all)
+            else (self.tuning.moe_cpu_offload_layers if self.is_moe else 0)
+        )
         hw["kv_cache_k"] = self.tuning.kv_cache_k
         hw["kv_cache_v"] = self.tuning.kv_cache_v
         hw["flash_attn"] = self.tuning.flash_attn
@@ -419,6 +479,23 @@ class ModelProfile:
         hw["use_mmap"] = self.tuning.use_mmap
         hw["thinking_enabled"] = eff_caps.thinking_mode
         hw["vision_projector_placement"] = self.tuning.mmproj_placement
+        hw["harness_tier"] = harness.tier
+        hw["harness_override"] = resolved_override
+
+        tools_cfg = dict(config.tools)
+        tools_cfg["proposal_mode"] = harness.proposal_mode
+        tools_cfg["plan_mode"] = harness.plan_proposal_mode
+
+        search_cfg = dict(config.search)
+        search_cfg["passage_chars"] = harness.web_passage_chars
+        search_cfg["max_queries"] = harness.web_max_queries
+        search_cfg["max_fetches"] = harness.web_max_fetches
+
+        timeout_seconds = (
+            max(base_timeout, float(harness.turn_timeout_seconds))
+            if harness.turn_timeout_seconds is not None
+            else base_timeout
+        )
 
         vision_cfg = dict(config.vision)
         vision_cfg["enabled"] = eff_caps.vision
@@ -430,11 +507,16 @@ class ModelProfile:
         return replace(
             config,
             context=ctx,
+            timeout_seconds=timeout_seconds,
             max_prompt_bytes=self.effective_max_prompt_bytes(),
             modes=modes,
             endpoints=endpoints,
             hardware=hw,
+            tools=tools_cfg,
+            search=search_cfg,
             vision=vision_cfg,
+            harness=harness,
+            harness_override=resolved_override,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -462,6 +544,7 @@ class ModelProfile:
             "download_repo": self.download_repo,
             "download_gguf_file": self.download_gguf_file,
             "download_mmproj_file": self.download_mmproj_file,
+            "harness_tier": self.harness_tier,
         }
 
     @classmethod
@@ -490,6 +573,7 @@ class ModelProfile:
             download_repo=str(data["download_repo"]) if data.get("download_repo") else None,
             download_gguf_file=str(data["download_gguf_file"]) if data.get("download_gguf_file") else None,
             download_mmproj_file=str(data["download_mmproj_file"]) if data.get("download_mmproj_file") else None,
+            harness_tier=str(data.get("harness_tier", "compact")).strip().lower() or "compact",
         )
 
 
@@ -808,11 +892,12 @@ _MODEL_SHAPE_FIELDS = (
     "shared_weight_fraction",
     "cpu_resident_weights_mib",
     "recurrent_state_mib",
+    "harness_tier",
 )
 
 
 def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfile, ...]:
-    """Generate the 3 built-in model profile templates dynamically tuned to probed hardware."""
+    """Generate the built-in model profile templates dynamically tuned to probed hardware."""
     vram_budget = _vram_budget_mib(hardware)
     has_gpu = vram_budget > 0
     threads = _recommended_cpu_threads(hardware)
@@ -1025,9 +1110,180 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         download_repo="openbmb/MiniCPM5-15B-A2.5B-GGUF",
         download_gguf_file="MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
         download_mmproj_file=None,
+        harness_tier="compact",
     )
 
-    return (minicpm_15b_moe, qwen, ornith)
+    # 3. Qwen 3.5 35B-A3B MoE (32 GB RAM bigger-model profile: 35B total / 3B active, hybrid GPU/CPU MoE)
+    qwen35_weights = 21500
+    qwen35_layers = 40
+    qwen35_moe_layers = 40
+    qwen35_shared_frac = 0.11
+    qwen35_cpu_resident = 540
+    qwen35_shared_gpu = max(0, int(qwen35_weights * qwen35_shared_frac) - qwen35_cpu_resident)
+    qwen35_experts_mib = int(qwen35_weights * (1.0 - qwen35_shared_frac))
+    ram_32g_plus = hardware.ram_total_mib >= 28_672
+    qwen35_ctx = 32768 if ram_32g_plus else 16384
+    qwen35_kv = "q8_0"
+    if not has_gpu:
+        qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all = 0, 0, False
+        qwen35_ctx = 16384 if ram_32g_plus else 8192
+    elif vram_budget >= qwen35_weights + 2200:
+        qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all = 99, 0, False
+        qwen35_ctx = 65536 if ram_32g_plus else 32768
+    elif vram_budget >= qwen35_shared_gpu + 1400:
+        avail_for_experts = max(0, vram_budget - qwen35_shared_gpu - 1400)
+        per_layer_mib = max(1.0, qwen35_experts_mib / qwen35_moe_layers)
+        gpu_expert_layers = min(qwen35_moe_layers, int(avail_for_experts // per_layer_mib))
+        if gpu_expert_layers <= 0:
+            qwen35_ngl, qwen35_ncmoe, qwen35_cpu_all = 99, 0, True
+        else:
+            qwen35_ngl = 99
+            qwen35_ncmoe = max(0, qwen35_moe_layers - gpu_expert_layers)
+            qwen35_cpu_all = False
+    else:
+        frac = max(0.0, (vram_budget - 600) / max(1, qwen35_shared_gpu))
+        qwen35_ngl = max(0, min(qwen35_layers, int(qwen35_layers * frac)))
+        qwen35_ncmoe, qwen35_cpu_all = 0, True
+
+    qwen_35b_moe = ModelProfile(
+        id=MODEL_ID_QWEN_35B_MOE,
+        name="Qwen 3.5 35B-A3B (MoE)",
+        gguf_path="Qwen3.5-35B-A3B/Qwen3.5-35B-A3B-Q4_K_M.gguf",
+        mmproj_path=None,
+        architecture="moe",
+        capabilities=ModelCapabilities(vision=False, audio=False, tool_calling=True, thinking_mode=True),
+        max_context_limit=65536,
+        sampling=SamplingDefaults(
+            temperature=0.7,
+            top_p=0.8,
+            top_k=20,
+            max_tokens=1024,
+            thinking_temperature=1.0,
+            thinking_top_p=0.95,
+            thinking_top_k=20,
+            thinking_max_tokens=4096,
+            chat_template=None,
+            reasoning_format="deepseek",
+            enable_thinking_kwarg="enable_thinking",
+        ),
+        tuning=ModelTuningConfig(
+            gpu_layers=qwen35_ngl,
+            moe_cpu_offload_all=qwen35_cpu_all,
+            moe_cpu_offload_layers=qwen35_ncmoe,
+            moe_override_mode="flag",
+            mmproj_placement="disabled",
+            context_length=qwen35_ctx,
+            kv_cache_k=qwen35_kv,
+            kv_cache_v=qwen35_kv,
+            flash_attn="on" if has_gpu else "off",
+            batch_size=512,
+            ubatch_size=256,
+            cpu_threads=threads,
+            use_mmap=True,
+            thinking_enabled=False,
+        ),
+        total_params_b=35.0,
+        active_params_b=3.0,
+        total_layers=qwen35_layers,
+        moe_layers=qwen35_moe_layers,
+        estimated_weights_mib=qwen35_weights,
+        estimated_mmproj_mib=0,
+        kv_bytes_per_token_f16=_QWEN35_35B_KV_BYTES_PER_TOKEN_F16,
+        shared_weight_fraction=qwen35_shared_frac,
+        cpu_resident_weights_mib=qwen35_cpu_resident,
+        recurrent_state_mib=72,
+        description="32 GB RAM MoE flagship (35B total / 3B active) with 32K context, dynamic CPU expert offload, and Expanded harness.",
+        harness_tier="expanded",
+    )
+
+    # 4. Gemma 4 26B-A4B MoE (32 GB RAM multimodal MoE: 26B total / 4B active, dynamic GPU/CPU expert split)
+    gemma26_weights = 15400
+    gemma26_mmproj = 900
+    gemma26_layers = 30
+    gemma26_moe_layers = 30
+    gemma26_shared_frac = 0.20
+    gemma26_cpu_resident = 380
+    gemma26_shared_gpu = max(0, int(gemma26_weights * gemma26_shared_frac) - gemma26_cpu_resident)
+    gemma26_experts_mib = int(gemma26_weights * (1.0 - gemma26_shared_frac))
+    g26_ctx = 32768 if ram_32g_plus else 16384
+    g26_kv = "q8_0"
+
+    if not has_gpu:
+        g26_ngl, g26_cpu_all, g26_cpu_layers = 0, True, 0
+        g26_mmproj = "cpu"
+        g26_ctx = 16384 if ram_32g_plus else 8192
+    elif vram_budget >= gemma26_weights + gemma26_mmproj + 2200:
+        g26_ngl, g26_cpu_all, g26_cpu_layers = 99, False, 0
+        g26_mmproj = "gpu"
+        g26_ctx = 32768
+    elif vram_budget >= gemma26_shared_gpu + 1800:
+        # Reserve space for 32K Q8_0 KV (~1085 MiB) + compute (~256 MiB) + headroom (~460 MiB).
+        avail_for_experts = max(0, vram_budget - gemma26_shared_gpu - 1800)
+        per_layer_mib = max(1.0, gemma26_experts_mib / gemma26_moe_layers)
+        gpu_expert_layers = min(gemma26_moe_layers, int(avail_for_experts // per_layer_mib))
+        if gpu_expert_layers <= 0:
+            g26_ngl, g26_cpu_all, g26_cpu_layers = 99, True, 0
+        else:
+            g26_ngl, g26_cpu_all = 99, False
+            g26_cpu_layers = max(0, gemma26_moe_layers - gpu_expert_layers)
+        g26_mmproj = "ondemand"
+    else:
+        frac = max(0.0, (vram_budget - 600) / max(1, gemma26_shared_gpu))
+        g26_ngl = max(0, min(gemma26_layers, int(gemma26_layers * frac)))
+        g26_cpu_all, g26_cpu_layers = True, 0
+        g26_mmproj = "ondemand"
+
+    gemma_26b_moe = ModelProfile(
+        id=MODEL_ID_GEMMA_26B_MOE,
+        name="Gemma 4 26B-A4B (MoE)",
+        gguf_path="Gemma-4-26B-A4B/gemma-4-26B-A4B-it-Q4_K_M.gguf",
+        mmproj_path="mmproj-gemma-4-26B-f16.gguf",
+        architecture="moe",
+        capabilities=ModelCapabilities(vision=True, audio=False, tool_calling=True, thinking_mode=True),
+        max_context_limit=65536,
+        sampling=SamplingDefaults(
+            temperature=0.8,
+            top_p=0.95,
+            top_k=64,
+            max_tokens=1024,
+            thinking_temperature=1.0,
+            thinking_top_p=0.95,
+            thinking_top_k=64,
+            thinking_max_tokens=4096,
+            chat_template=None,
+            reasoning_format="auto",
+            enable_thinking_kwarg="enable_thinking",
+        ),
+        tuning=ModelTuningConfig(
+            gpu_layers=g26_ngl,
+            moe_cpu_offload_all=g26_cpu_all,
+            moe_cpu_offload_layers=g26_cpu_layers,
+            moe_override_mode="flag",
+            mmproj_placement=g26_mmproj,
+            context_length=g26_ctx,
+            kv_cache_k=g26_kv,
+            kv_cache_v=g26_kv,
+            flash_attn="on" if has_gpu else "off",
+            batch_size=512,
+            ubatch_size=256,
+            cpu_threads=threads,
+            use_mmap=True,
+            thinking_enabled=False,
+        ),
+        total_params_b=26.0,
+        active_params_b=4.0,
+        total_layers=gemma26_layers,
+        moe_layers=gemma26_moe_layers,
+        estimated_weights_mib=gemma26_weights,
+        estimated_mmproj_mib=gemma26_mmproj,
+        kv_bytes_per_token_f16=65536,
+        shared_weight_fraction=gemma26_shared_frac,
+        cpu_resident_weights_mib=gemma26_cpu_resident,
+        description="32 GB RAM multimodal MoE (26B total / 4B active) with 32K context, dynamic CPU expert offload, and Expanded harness.",
+        harness_tier="expanded",
+    )
+
+    return (minicpm_15b_moe, qwen, ornith, qwen_35b_moe, gemma_26b_moe)
 
 
 # ----------------------------------------------------------------------
@@ -1035,6 +1291,8 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
 # ----------------------------------------------------------------------
 _DISCOVERY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (MODEL_ID_MINICPM_15B_MOE, ("minicpm5-15b-a2.5b", "minicpm5-15b-a2_5b")),
+    (MODEL_ID_QWEN_35B_MOE, ("qwen3.5-35b-a3b", "qwen3_5-35b-a3b", "qwen-3.5-35b-a3b", "qwen3.5-35b", "qwen35-35b")),
+    (MODEL_ID_GEMMA_26B_MOE, ("gemma-4-26b-a4b", "gemma4-26b-a4b", "gemma-4-26b", "gemma4-26b")),
     (MODEL_ID_QWEN_9B, ("qwen3.5-9b", "qwen3_5-9b", "qwen3.5_9b", "qwen-3.5-9b")),
     (MODEL_ID_ORNITH_9B, ("ornith-1.0-9b", "ornith-9b", "ornith_9b", "ornith")),
 )
@@ -1076,6 +1334,7 @@ def _pick_companion_mmproj(folder: Path, model_id: str) -> Path | None:
         return direct
     preferred_names = {
         MODEL_ID_QWEN_9B: ("mmproj-f16.gguf", "mmproj-qwen"),
+        MODEL_ID_GEMMA_26B_MOE: ("mmproj-gemma-4-26b", "mmproj-f16.gguf"),
     }
     candidates = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".gguf" and "mmproj" in p.name.lower()]
     if not candidates:
@@ -1262,6 +1521,7 @@ class ModelRegistry:
         self._profiles: dict[str, ModelProfile] = {}
         self._active_model_id: str = DEFAULT_MODEL_ID
         self._last_known_good_model_id: str = DEFAULT_MODEL_ID
+        self._harness_override: HarnessOverride = "auto"
 
         self._load_or_seed(seed_defaults=seed_defaults)
 
@@ -1289,12 +1549,35 @@ class ModelRegistry:
         with self._lock:
             return self._profiles[self._active_model_id]
 
+    @property
+    def harness_override(self) -> HarnessOverride:
+        with self._lock:
+            return self._harness_override
+
+    def set_harness_override(self, mode: str) -> HarnessOverride:
+        normalized = str(mode or "auto").strip().lower()
+        if normalized not in VALID_HARNESS_OVERRIDES:
+            raise JarvisError("Harness override must be one of auto, compact, or expanded.")
+        with self._lock:
+            self._harness_override = normalized  # type: ignore[assignment]
+            self._persist_meta_locked()
+            return self._harness_override
+
+    def active_harness_tier(self) -> HarnessTier:
+        with self._lock:
+            profile = self._profiles[self._active_model_id]
+            return profile.effective_harness(
+                override=self._harness_override if self._harness_override != "auto" else None
+            )
+
     def list_profiles(self) -> tuple[ModelProfile, ...]:
         with self._lock:
             order = [
                 MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
                 MODEL_ID_ORNITH_9B,
+                MODEL_ID_QWEN_35B_MOE,
+                MODEL_ID_GEMMA_26B_MOE,
             ]
             ordered = [self._profiles[mid] for mid in order if mid in self._profiles]
             extras = [p for mid, p in sorted(self._profiles.items()) if mid not in order]
@@ -1486,6 +1769,8 @@ class ModelRegistry:
                         meta["active_model_id"] = str(raw["active_model_id"])
                     if raw.get("last_known_good_model_id"):
                         meta["last_known_good_model_id"] = str(raw["last_known_good_model_id"])
+                    if raw.get("harness_override"):
+                        meta["harness_override"] = str(raw["harness_override"])
             except (OSError, ValueError):
                 pass
 
@@ -1543,6 +1828,11 @@ class ModelRegistry:
         else:
             self._last_known_good_model_id = self._active_model_id
 
+        saved_override = str(meta.get("harness_override", "auto")).strip().lower()
+        self._harness_override = (
+            saved_override if saved_override in VALID_HARNESS_OVERRIDES else "auto"  # type: ignore[assignment]
+        )
+
         if seeded_any or not meta:
             self._persist_all_locked()
 
@@ -1558,6 +1848,7 @@ class ModelRegistry:
                 {
                     "active_model_id": self._active_model_id,
                     "last_known_good_model_id": self._last_known_good_model_id,
+                    "harness_override": self._harness_override,
                 }
             )
         elif self._storage_path is not None:
@@ -1577,6 +1868,7 @@ class ModelRegistry:
             "schema_version": 1,
             "active_model_id": self._active_model_id,
             "last_known_good_model_id": self._last_known_good_model_id,
+            "harness_override": self._harness_override,
             "profiles": {mid: p.to_dict() for mid, p in self._profiles.items()},
         }
         atomic_write_json(self._storage_path, payload)

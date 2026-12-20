@@ -159,9 +159,17 @@ class ClientTests(CredentialCase):
                 handler.wfile.write(body)
             return reply
 
+        def reject(handler):
+            req_id = self.mail.calls[-1]["body"]["id"]
+            body = json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"message": "Bad address"}}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
         config = self.config(f'token = "{SECRET}"\ntimeout_seconds = 1\n')
         client = FastmailMcpClient.from_config(config)
-        rejected = b'{"jsonrpc":"2.0","id":2,"error":{"message":"Bad address"}}'
         cases = [
             ("stalled", lambda handler: time.sleep(2), "outcome_unknown", "timeout"),
             ("dropped", lambda handler: None, "outcome_unknown", "mcp_unavailable"),
@@ -170,14 +178,17 @@ class ClientTests(CredentialCase):
             ("unreadable", answer(200, b"<html>"), "outcome_unknown", "mcp_protocol"),
             ("refused", answer(400), "mcp_unavailable", "mcp_unavailable"),
             ("no access", answer(403), "fastmail_auth", "fastmail_auth"),
-            ("rejected", answer(200, rejected), "fastmail_draft_failed", "fastmail_failed"),
+            ("rejected", reject, "fastmail_draft_failed", "fastmail_failed"),
         ]
         for name, reply, draft, search in cases:
             self.mail.reply = reply
             for code, ask in ((draft, lambda: client.create_draft(subject="Hi", body="Text")), (search, client.search)):
+                before = sum(1 for c in self.mail.calls if c["body"]["method"] == "tools/call")
                 with self.subTest(name, code=code), self.assertRaises(ToolError) as caught:
                     ask()
                 self.assertEqual(caught.exception.code, code)
+                after = sum(1 for c in self.mail.calls if c["body"]["method"] == "tools/call")
+                self.assertEqual(after - before, 1, f"{name} ({code}) must not auto-retry")
 
     def test_a_draft_that_was_never_sent_is_not_unknown(self):
         with socket.socket() as unused:

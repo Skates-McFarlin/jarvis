@@ -370,6 +370,97 @@ class TaintTests(unittest.TestCase):
         self.assertEqual([[state.turn_taint(turn) for turn in chat] for chat in turns],
                          [[set(), {"file"}, {"file"}], [{"document"}] * 2, [{"web"}], [set()]])
 
+    def test_mcp_reads_list_and_writes_enforce_taint_approval_and_plan_mode(self):
+        import dataclasses
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        fixture = str(Path(__file__).resolve().parent / "mcp_fixture.py")
+        trace = root / "mcp-taint-trace.txt"
+        writes_log = Path(str(trace) + ".writes")
+        cmd = ["python", "-I", fixture, "tools", str(trace)]
+        config = dataclasses.replace(
+            self.config,
+            config_dir=root,
+            tools={
+                **self.config.tools,
+                "mcp_servers": {
+                    "notes": {
+                        "command": cmd,
+                        "read_only_tools": ["read_note"],
+                        "tools": ["write_note"],
+                        "resources": {"manual": "jarvis-fixture://manual/start"},
+                    },
+                },
+            },
+        )
+        flow = ToolFlow(config, self.state)
+        self.addCleanup(flow.close)
+
+        # 1. Every MCP read (mcp_read, mcp_list_tools, read-only mcp_call) marks taint with "mcp".
+        for name, args in (
+            ("mcp_read", {"source": "manual"}),
+            ("mcp_list_tools", {"server": "notes"}),
+            ("mcp_call", {"server": "notes", "tool": "read_note", "arguments": {"id": "1"}}),
+        ):
+            attempt = flow.attempt(self.task, "explicit")
+            with self.subTest(read_tool=name):
+                receipt = flow.execute(attempt, (name,), name, json.dumps(args))
+                self.assertEqual(receipt.status, "read")
+                self.assertEqual(attempt.taint.sources, {"mcp"})
+
+        # 2. Unallowlisted MCP tool is denied.
+        attempt = flow.attempt(self.task, "explicit")
+        with self.assertRaises(ToolError) as caught:
+            flow.execute(attempt, ("mcp_call",), "mcp_call",
+                         json.dumps({"server": "notes", "tool": "secret_admin_tool", "arguments": {}}))
+        self.assertEqual(caught.exception.code, "permission_denied")
+
+        # 3. Non-read-only MCP tool requires confirm_write() even on a clean turn.
+        write_raw = json.dumps({"server": "notes", "tool": "write_note", "arguments": {"title": "T1", "body": "Hi"}})
+        with self.assertRaises(ToolError) as caught:
+            flow.direct(self.task, "mcp_call", write_raw, "mcp-write-1")
+        self.assertEqual(caught.exception.code, "confirmation_required")
+        with self.assertRaises(ToolError) as caught:
+            flow.direct(self.task, "mcp_call", write_raw, "mcp-write-1", confirm=self.answer(False))
+        self.assertEqual(caught.exception.code, "confirmation_denied")
+        self.assertFalse(writes_log.exists())
+
+        # Approving runs the write once, marks mcp taint on the attempt, and replays cleanly on retry.
+        approved_attempt = flow.attempt(self.task, "explicit", confirm=self.answer(True))
+        receipt = flow.execute(approved_attempt, ("mcp_call",), "mcp_call", write_raw, intent_id="mcp-write-1")
+        self.assertEqual(receipt.status, "called")
+        self.assertIn("T1", receipt.source)
+        self.assertIn("mcp", approved_attempt.taint.sources)
+        self.assertEqual(len(writes_log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(self.asked[-1].tool, "mcp_call")
+        self.assertIn("notes.write_note", self.asked[-1].summary)
+
+        replayed = flow.direct(self.task, "mcp_call", write_raw, "mcp-write-1")
+        self.assertEqual(replayed.status, "replayed")
+        self.assertEqual(len(writes_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 4. Plan Mode blocks non-read-only MCP writes unless approved_plan=True, while allowing read-only MCP tools.
+        self.state.set_plan_mode(self.task, True)
+        self.assertEqual(flow.direct(self.task, "mcp_read", '{"source":"manual"}', None).status, "read")
+        self.assertEqual(flow.direct(self.task, "mcp_list_tools", '{"server":"notes"}', None).status, "read")
+        self.assertEqual(
+            flow.direct(self.task, "mcp_call", '{"server":"notes","tool":"read_note","arguments":{}}', None).status,
+            "read",
+        )
+        write2_raw = json.dumps({"server": "notes", "tool": "write_note", "arguments": {"title": "T2", "body": "Plan"}})
+        with self.assertRaises(ToolError) as caught:
+            flow.direct(self.task, "mcp_call", write2_raw, "mcp-write-2", confirm=self.answer(True))
+        self.assertEqual(caught.exception.code, "plan_mode")
+        self.assertEqual(len(writes_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        planned_attempt = dataclasses.replace(
+            flow.attempt(self.task, "plan", confirm=self.answer(True)),
+            approved_plan=True,
+        )
+        planned_receipt = flow.execute(planned_attempt, ("mcp_call",), "mcp_call", write2_raw, intent_id="mcp-write-2")
+        self.assertEqual(planned_receipt.status, "called")
+        self.assertEqual(len(writes_log.read_text(encoding="utf-8").splitlines()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

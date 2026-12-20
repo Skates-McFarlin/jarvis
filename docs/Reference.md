@@ -115,7 +115,9 @@ When you ask whether Jarvis can do something ("Is it possible to…", "Are you a
 | `draft_read` | One .md, .txt or .csv file in `tools.draft_root`, such as `marketing-exclusions.csv`. Takes a file name, `drafts/<name>`, or an absolute path inside the folder; anything else is refused with a list of the files there. A CSV gives the model its header, row count and first 20 rows; open the file to see all of it. Routed from a pasted drafts path or a request such as "show marketing-exclusions.csv". |
 | `draft_create` | A single .md or .txt basename in `tools.draft_root`, initially `.jarvis/drafts`. Existing different content produces a conflict. |
 | `clipboard_read` and `clipboard_write` | Explicit commands. Enable each operation separately in local TOML. Reads use empty arguments. Writes take a JSON `text` field and replace the Windows clipboard with plain text. |
-| `mcp_read` | One explicitly selected alias for a configured MCP text resource. |
+| `mcp_read` | One explicitly selected alias for a configured MCP `text/*` or `application/json` resource (supports legacy `[tools.mcp]` and named `[tools.mcp_servers.<name>]`). |
+| `mcp_list_tools` | Lists only operator-allowlisted tools on configured `[tools.mcp_servers.<name>]` servers (deny-by-default). |
+| `mcp_call` | Calls an allowlisted tool on a configured MCP server. Tools not listed in `read_only_tools` are treated as writes: they require confirmation and are blocked in Plan Mode unless approved. |
 | `email_search` | Up to 10 Fastmail emails that match a `query`, with a short preview of each. An empty query lists the inbox. |
 | `email_read` | The text of the newest Fastmail email that matches a `query`. Attachments are named but not opened. |
 | `email_draft_create` | One new email in the Fastmail Drafts folder. Jarvis never sends it. Refused when a recipient [opted out or bounced](#who-can-get-a-draft). |
@@ -127,7 +129,23 @@ When you ask whether Jarvis can do something ("Is it possible to…", "Are you a
 
 Local file, draft and clipboard payloads are bounded to 12,288 UTF-8 bytes, except CSV files read by `draft_read`, which may be up to 2 MiB. Windows paths are checked at execution, including junctions and linked files. Writes require an active objective. Retry an explicit mutation with the same `--intent-id` and arguments to get its prior receipt. The same explicit arguments also deduplicate by default within that objective. Use a fresh intent ID to intentionally set the clipboard to text that Jarvis already wrote earlier. If a process was interrupted during a write and the result is uncertain, Jarvis reports `outcome_unknown` on retry. It reports the same when Fastmail may have saved a draft but its answer never arrived, and does not save that draft again. Check the resource before creating a new intent.
 
-By default, each role shares the enabled capabilities. Set a role's complete allowlist under `[tools.roles]`, for example `admin = ["file_read", "draft_create"]`. Configure MCP in local TOML with a trusted stdio server that speaks MCP 2025-11-25 and serves the resource as one text item.
+By default, each role shares the enabled capabilities. Set a role's complete allowlist under `[tools.roles]`, for example `admin = ["file_read", "draft_create"]`. Configure stdio MCP servers in `jarvis.local.toml`. Jarvis negotiates MCP protocol versions `2025-11-25`, `2025-03-26`, and `2024-11-05`, accepts `text/*` and `application/json` payloads bounded by the active context/config limits, drains server `notifications/*`, captures bounded stderr diagnostics (last 2 KiB) on startup or protocol failures, and cleans up every child process tree with a Windows Job Object.
+
+For multiple named servers with tools and resources (deny-by-default — only explicitly listed tools and resources are exposed):
+
+```toml
+[tools.mcp_servers.docs]
+command = ["C:/Path/To/mcp-server.exe"]
+read_only_tools = ["search_docs"]
+tools = ["create_note"]
+resources = { manual = "reference://team/manual" }
+env = ["DOCS_API_KEY"]          # optional allowlist of host env vars to forward
+timeout_seconds = 10.0          # optional per-server call deadline
+idle_seconds = 60.0             # optional idle session shutdown (restarts on crash)
+allow_shims = false             # set true to resolve .exe/.cmd shims safely from PATH
+```
+
+Single-resource `[tools.mcp]` remains supported for backward compatibility:
 
 ```toml
 [tools.mcp]
@@ -136,7 +154,24 @@ alias = "manual"
 uri = "reference://team/manual"
 ```
 
-Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file. Jarvis sends only initialization, the initialized notification and `resources/read`. The server has 15 seconds to start and answer initialization, and the read must then finish within `tools.timeout_seconds`. When the read ends, Jarvis stops the server and any processes it started. The fixed executable runs under your account. Select a server you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+Run `ask 1 --tool mcp_read --arguments-file .jarvis/mcp-args.json` with `{"source":"manual"}` in the arguments file, or use `mcp_list_tools` and `mcp_call` with configured `[tools.mcp_servers.<name>]` entries. Every MCP read marks the turn as tainted (`mcp`), and non-read-only MCP tools require `confirm_write` approval and are blocked in Plan Mode unless approved. Servers have 15 seconds to start and answer initialization; each call must finish within its deadline. Fixed executables run under your account, so select only servers you trust. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+
+For interactive browser automation, enable the pre-wired `[tools.mcp_servers.browser]` table (or configure any named server with `kind = "browser"`):
+
+```toml
+[tools.mcp_servers.browser]
+enabled = true
+kind = "browser"
+allow_shims = true
+command = ["npx.cmd", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]
+read_only_tools = ["browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_wait_for", "browser_console_messages", "browser_network_requests", "browser_close"]
+tools = ["browser_click", "browser_type", "browser_fill_form", "browser_select_option", "browser_press_key", "browser_drag", "browser_handle_dialog"]
+timeout_seconds = 30.0
+idle_seconds = 120.0
+allowed_origins = []  # Optional strict origins such as ["http://127.0.0.1:3000"]
+```
+
+Hardened browser servers enforce four invariants in code: mutating tools (`browser_click`, `browser_type`, `browser_fill_form`, `browser_evaluate`, `browser_file_upload`, etc.) cannot be placed in `read_only_tools` and always require `confirm_write` approval; every URL argument and proxied network destination must satisfy `public_url()` / `resolve_public()` unless its exact origin is listed in `allowed_origins`; browser contexts stay isolated from your daily browser profile (`--isolated`, a per-session ephemeral directory cleaned on close, and profile-attachment flags like `--user-data-dir`, `--cdp-endpoint`, `--extension`, and `--storage-state` are rejected); and every browser call marks the turn with both `web` and `mcp` taint while keeping output inside `untrusted_message()` (`source="webpage"`).
 
 The email tools turn on when a Fastmail token is set. See [Credentials](#credentials). To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text. Saved history keeps the answer with email addresses masked, plus a short note of what Jarvis ran, but never the email text, so name the email again in a follow-up question about its contents.
 

@@ -129,6 +129,34 @@ class ResourceGovernorSelectionTests(unittest.TestCase):
         self.assertEqual(gov.active_profile.id, "gpu_8gb_iq4xs_4k")
         self.assertEqual(gov.active_profile.quant, "IQ4_XS")
 
+    def test_32gb_ram_32k_profile_selected_without_16k_cap_and_isolated_from_16gb_hosts(self):
+        hw_32g = simulate_hardware(
+            vram_total_mib=8188, vram_free_mib=6529, ram_total_mib=32768, ram_available_mib=24576, cpu_count=24
+        )
+        gov_32g = ResourceGovernor(profiles=self.all_profiles, hardware=hw_32g, workload=WorkloadState())
+        self.assertEqual(gov_32g.active_profile.id, "gpu_8gb_ram32gb_32k")
+        self.assertEqual(gov_32g.active_profile.context_size, 32768)
+        self.assertTrue(gov_32g.active_profile.supports_long_context)
+        self.assertEqual(gov_32g.active_profile.kv_cache_k, "q8_0")
+        self.assertEqual(gov_32g.active_profile.effective_flash_attn, "on")
+
+        # Long-context workload on 32 GB RAM stays at 32K (never capped at 16K).
+        gov_32g_long = ResourceGovernor(
+            profiles=self.all_profiles, hardware=hw_32g, workload=WorkloadState(long_context=True)
+        )
+        self.assertEqual(gov_32g_long.active_profile.id, "gpu_8gb_ram32gb_32k")
+        self.assertEqual(gov_32g_long.active_profile.context_size, 32768)
+
+        # On 16 GB RAM host, 32 GB profile is ineligible and existing 4K/16K behavior is untouched.
+        hw_16g = simulate_hardware(
+            vram_total_mib=8188, vram_free_mib=6529, ram_total_mib=16159, ram_available_mib=8192, cpu_count=24
+        )
+        gov_16g = ResourceGovernor(
+            profiles=self.all_profiles, hardware=hw_16g, workload=WorkloadState(long_context=True)
+        )
+        self.assertEqual(gov_16g.active_profile.id, "gpu_8gb_deep_16k")
+        self.assertEqual(gov_16g.active_profile.context_size, 16384)
+
     def test_4gb_vram_profile_selection(self):
         hw_4g = simulate_hardware(
             vram_total_mib=4096, vram_free_mib=3300, ram_total_mib=16384, ram_available_mib=9000, cpu_count=12
