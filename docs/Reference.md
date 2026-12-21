@@ -747,3 +747,31 @@ py -3.11 -X utf8 -m jarvis outreach draft 1 mira@alderbridge.example --query "Ex
 Use the actual objective ID in place of `1`. The draft command requires a local model server and an eligible ledger entry. It rebuilds its prompt from current sources with tools disabled. Output includes a subject, body and citation map. Add `--copy` to print just the subject and body. `outreach.max_words` and `outreach.allow_links` are enforced on generated copy. The default is 140 body words with links disabled. Other explicit preferences are supplied to the model as instructions with provenance. Drafts are printed locally. Add `--save-draft` to save one to Fastmail, which also records it in the ledger.
 
 Run the full synthetic lifecycle without model weights with `py -3.11 -X utf8 -m tests.outreach_workflow --out .jarvis/outreach-workflow.json`.
+
+### Behavior-only LoRA training (Tier B Sleep Cycle)
+
+Offline LoRA fine-tuning adapts tone, formatting, draft edits, and tool-call schema compliance only. Factual memory assertions, credentials, local paths, and tainted external content (email, web pages, external files, MCP payloads, browser snapshots) are excluded before export.
+
+**Prerequisites for live GPU training (once 32 GB RAM is installed):**
+- At least 30 GiB total system RAM (`[lora] min_ram_gib = 30` in `jarvis.toml`) and AC power (`[lora] require_ac = true`).
+- Optional offline training dependencies installed in the Python environment used for training: `unsloth`, `datasets`, and `trl` (alongside CUDA-enabled `torch` and `gguf`). These are intentionally omitted from the default desktop runtime.
+
+**Commands:**
+
+```powershell
+# Export a sanitized behavior-only dataset and manifest under <state_dir>/lora/datasets/
+.\.venv\Scripts\python.exe -X utf8 -m jarvis lora export-dataset
+
+# Verify hardware/power gates, dataset export, and training plan without launching training
+.\.venv\Scripts\python.exe -X utf8 -m jarvis lora train --dry-run
+
+# Run offline Unsloth direct-GGUF LoRA training (stops llama-server to free VRAM, exports Q8_0 .gguf,
+# registers as candidate, runs smoke eval, and promotes to active only if checks pass)
+.\.venv\Scripts\python.exe -X utf8 scripts\train_lora.py
+
+# Inspect or manage versioned adapters
+.\.venv\Scripts\python.exe -X utf8 -m jarvis lora list
+.\.venv\Scripts\python.exe -X utf8 -m jarvis lora rollback
+```
+
+Set `enabled = true` under `[lora]` in `jarvis.toml` to load the active matching adapter on `llama-server` startup.

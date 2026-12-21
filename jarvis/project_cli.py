@@ -3,19 +3,25 @@
 import json
 from pathlib import Path
 
+from .config import JarvisError
 from .core import section_evidence
 from .entities import Entities
 from .knowledge import Knowledge
 from .ledger import Ledger, OutreachDraft, outreach_key
+from .lora_dataset import export_behavior_dataset
+from .lora_registry import LoraRegistry, VALID_ADAPTER_STATUSES
+from .lora_train import resolve_training_base_model, train_lora
 from .memory import Memory, parse_when
+from .model_server import build_llama_lifecycle
 from .outreach import Outreach
 from .resource_governor import ResourceGovernor
 from .runtime import make_runtime
+from .skill_bank import SKILL_STATUSES, SkillBank
 from .sleep_cycle import SleepCycle, sleep_status
 from .tool_flow import ToolFlow
 
 
-COMMANDS = {"knowledge", "memory", "outreach", "sleep"}
+COMMANDS = {"knowledge", "memory", "outreach", "sleep", "compiled-skills", "lora"}
 
 
 def register(commands):
@@ -65,7 +71,55 @@ def register(commands):
     sleep = sleep.add_subparsers(dest="action", required=True)
     sleep_run = sleep.add_parser("run", help="Replay sleep_queue, check entity merges, and compact stale threads")
     sleep_run.add_argument("--force", action="store_true", help="Bypass AC power and idle time gates")
+    sleep_run.add_argument(
+        "--compile-skills", action="store_true", help="Also run overnight skill compilation during this pass"
+    )
     sleep.add_parser("status", help="Show sleep-cycle gate state, pending queue counts, and recent runs")
+
+    compiled = commands.add_parser("compiled-skills", help="List, inspect, approve, or disable compiled skills")
+    compiled = compiled.add_subparsers(dest="action", required=True)
+    compiled_list = compiled.add_parser("list", help="List compiled skills for the current project")
+    compiled_list.add_argument("--status", choices=SKILL_STATUSES, help="Filter by compiled skill status")
+    compiled.add_parser("inspect", help="Show full code, schemas, and assertions for a compiled skill").add_argument(
+        "id", type=int, help="Compiled skill ID"
+    )
+    compiled.add_parser("approve", help="Promote a pending_approval compiled skill to active").add_argument(
+        "id", type=int, help="Compiled skill ID"
+    )
+    compiled_disable = compiled.add_parser("disable", help="Disable a compiled skill")
+    compiled_disable.add_argument("id", type=int, help="Compiled skill ID")
+    compiled_disable.add_argument("--reason", help="Optional reason for disabling the skill")
+
+    lora = commands.add_parser("lora", help="Manage local LoRA GGUF adapters and behavior-only offline training")
+    lora = lora.add_subparsers(dest="action", required=True)
+    lora_list = lora.add_parser("list", help="List registered LoRA adapters and active configuration")
+    lora_list.add_argument("--base-model", help="Filter adapters by base model ID")
+    lora_list.add_argument("--status", choices=sorted(VALID_ADAPTER_STATUSES), help="Filter by adapter status")
+    lora_activate = lora.add_parser("activate", help="Activate a registered LoRA adapter")
+    lora_activate.add_argument("adapter_id", help="Registered LoRA adapter ID")
+    lora_activate.add_argument("--scale", type=float, help="Optional LoRA scale (> 0 and <= 2.0)")
+    lora.add_parser("disable", help="Disable the currently active LoRA adapter")
+    lora.add_parser("rollback", help="Restore the previously active LoRA adapter or disable LoRA")
+    lora_export = lora.add_parser(
+        "export-dataset",
+        help="Export a sanitized, behavior-only JSONL fine-tuning dataset and manifest",
+    )
+    lora_export.add_argument("--base-model", help="Target base model ID (defaults to active model)")
+    lora_export.add_argument("--dataset-id", help="Optional custom dataset identifier")
+    lora_train = lora.add_parser(
+        "train",
+        help="Run hardware-gated offline Unsloth direct-GGUF LoRA training",
+    )
+    lora_train.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run hardware/power gates, export dataset, and verify training plan without launching training",
+    )
+    lora_train.add_argument("--base-model", help="Target base model ID (defaults to active model)")
+    lora_train.add_argument("--dataset", type=Path, help="Optional pre-exported JSONL dataset path")
+    lora_train.add_argument("--dataset-id", help="Optional custom dataset identifier when exporting")
+    lora_train.add_argument("--adapter-id", help="Optional versioned LoRA adapter ID")
+    lora_train.add_argument("--scale", type=float, help="Optional LoRA scale (> 0 and <= 2.0)")
 
 
 def run(args, config, state, backend, output, *, confirm=None):
@@ -118,7 +172,97 @@ def run(args, config, state, backend, output, *, confirm=None):
         else:
             runtime = make_runtime(config, backend)
             governor = ResourceGovernor()
-            result = SleepCycle(config, state, runtime, governor=governor).run(force=bool(args.force))
+            compile_override = True if getattr(args, "compile_skills", False) else None
+            result = SleepCycle(config, state, runtime, governor=governor).run(
+                force=bool(args.force),
+                compile_skills=compile_override,
+            )
+            output(result)
+        return
+    if args.command == "compiled-skills":
+        bank = SkillBank(state)
+        if args.action == "list":
+            rows = bank.list(status=args.status)
+            output([
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "version": row["version"],
+                    "intent_pattern": row["intent_pattern"],
+                    "status": row["status"],
+                    "pass_count": row["pass_count"],
+                    "fail_count": row["fail_count"],
+                    "has_fuzzy_step": row["fuzzy_prompt_template"] is not None,
+                    "source_trace_ids": row["source_trace_ids"],
+                    "last_error": row["last_error"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ])
+        elif args.action == "inspect":
+            skill = bank.get(args.id)
+            if skill is None:
+                raise JarvisError(f"Compiled skill {args.id} was not found in project {state.project}.")
+            output(skill)
+        elif args.action == "approve":
+            output(bank.approve(args.id))
+        else:
+            output(bank.disable(args.id, reason=args.reason))
+        return
+    if args.command == "lora":
+        lora_cfg = config.lora if isinstance(config.lora, dict) else {}
+        default_scale = float(lora_cfg.get("default_scale", 1.0))
+        registry = LoraRegistry(config.state_dir, default_scale=default_scale)
+        if args.action == "list":
+            adapters = registry.list_adapters(base_model_id=args.base_model, status=args.status)
+            output({
+                "enabled": bool(lora_cfg.get("enabled", False)),
+                "config_active_adapter": str(lora_cfg.get("active_adapter", "") or ""),
+                "default_scale": default_scale,
+                "lora_dir": str(registry.lora_dir),
+                "active_adapter_id": registry.active_adapter_id,
+                "adapters": [adapter.to_dict() for adapter in adapters],
+            })
+        elif args.action == "activate":
+            adapter = registry.activate(args.adapter_id, scale=args.scale)
+            output({
+                "status": "activated",
+                "enabled": bool(lora_cfg.get("enabled", False)),
+                "adapter": adapter.to_dict(),
+            })
+        elif args.action == "disable":
+            output(registry.disable())
+        elif args.action == "rollback":
+            output(registry.rollback())
+        elif args.action == "export-dataset":
+            if state is None:
+                raise JarvisError("Project state is required to export a LoRA behavior dataset.")
+            base_id, _, _ = resolve_training_base_model(config, state, base_model_id=args.base_model)
+            exported = export_behavior_dataset(
+                state,
+                config.state_dir,
+                base_model_id=base_id,
+                dataset_id=args.dataset_id,
+            )
+            output(exported.to_dict())
+        else:
+            if state is None:
+                raise JarvisError("Project state is required to run LoRA training.")
+            governor = ResourceGovernor()
+            lifecycle = build_llama_lifecycle(config)
+            result = train_lora(
+                config,
+                state,
+                dry_run=bool(args.dry_run),
+                base_model_id=args.base_model,
+                dataset_path=args.dataset,
+                dataset_id=args.dataset_id,
+                adapter_id=args.adapter_id,
+                scale=args.scale,
+                governor=governor,
+                lifecycle=lifecycle,
+            )
             output(result)
         return
     if args.action == "draft":

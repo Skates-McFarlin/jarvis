@@ -32,6 +32,7 @@ from .knowledge import Knowledge
 from .knowledge_vec import FastEmbedCpuEmbedder
 from .memory import Memory
 from .request_dump import request_scope
+from .resource_governor import sync_governor_between_turns
 from .prompt_boundary import (
     ToolMarkupStream,
     assert_messages_isolated,
@@ -177,11 +178,7 @@ class Core:
                     pass
 
     def _sync_governor_between_turns(self):
-        if self.governor is None or self.governor.is_turn_active:
-            return
-        self.governor.apply_pending_if_idle()
-        self.config = self.governor.config_for(self.config)
-        self.governor.apply_to_runtime(self.runtime)
+        self.config = sync_governor_between_turns(self.governor, self.config, self.runtime)
 
     def _resolve_runtime_mode(self, mode):
         _, forced, _ = normalize_interaction_mode(mode)

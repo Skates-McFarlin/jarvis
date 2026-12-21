@@ -30,6 +30,19 @@ from ..ui.knowledge_workspace_model import (
     run_knowledge_search,
 )
 from .app_state import format_relative_time
+from .workspace_vm_helpers import (
+    EXPLAIN_CHARS,
+    KIND_NAMES,
+    _CHECKS,
+    build_diagnostics_rows,
+    build_interrupted_run_rows,
+    build_knowledge_tree,
+    build_memory_suggestion_rows,
+    build_task_rows,
+    explanation_view,
+    merge_view,
+    summarize_knowledge_roots,
+)
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
 QML_IMPORT_MAJOR_VERSION = 1
@@ -455,46 +468,10 @@ class WorkspaceVM(QObject):
         self.refreshDiagnostics()
 
     def _rebuild_knowledge_tree(self) -> None:
-        folders: list[dict[str, Any]] = []
-        tree_rows: list[dict[str, Any]] = []
-        for group in self._knowledge_folder_groups:
-            expanded = group.name not in self._collapsed_knowledge_folders
-            doc_dicts = [
-                {
-                    "kind": "doc",
-                    "folder": group.name,
-                    "docPath": d.path,
-                    "displayPath": d.display_path,
-                    "sectionCount": d.section_count,
-                    "flag": d.flag,
-                    "flagDetail": d.flag_detail or (f"sha256:{d.sha256_short}" if d.sha256_short else ""),
-                }
-                for d in group.docs
-            ]
-            folders.append(
-                {
-                    "name": group.name,
-                    "isRoot": group.is_root,
-                    "docCount": len(group.docs),
-                    "issueCount": group.issue_count,
-                    "expanded": expanded,
-                    "docs": doc_dicts,
-                }
-            )
-            tree_rows.append(
-                {
-                    "kind": "folder",
-                    "name": group.name,
-                    "isRoot": group.is_root,
-                    "docCount": len(group.docs),
-                    "issueCount": group.issue_count,
-                    "expanded": expanded,
-                }
-            )
-            if expanded:
-                tree_rows.extend(doc_dicts)
-        self._knowledge_folders = folders
-        self._knowledge_tree_rows = tree_rows
+        self._knowledge_folders, self._knowledge_tree_rows = build_knowledge_tree(
+            self._knowledge_folder_groups,
+            self._collapsed_knowledge_folders,
+        )
         self.knowledgeFoldersChanged.emit()
 
     @Slot(str)
@@ -515,37 +492,14 @@ class WorkspaceVM(QObject):
             valid_names = {g.name for g in self._knowledge_folder_groups}
             self._collapsed_knowledge_folders.intersection_update(valid_names)
             self._rebuild_knowledge_tree()
-            self._knowledge_roots = [
-                {
-                    "path": str(r.get("path") or ""),
-                    "label": str(r.get("label") or Path(str(r.get("path") or "")).name or ""),
-                    "indexed": bool(r.get("indexed", False)),
-                }
-                for r in snap.roots
-                if r.get("path")
-            ]
-            if len(self._knowledge_roots) > 1:
-                names = [r["label"] for r in self._knowledge_roots]
-                self._knowledge_folder_name = f"{len(names)} folders"
-                self._knowledge_folder_full = "\n".join(r["path"] for r in self._knowledge_roots)
-            elif len(self._knowledge_roots) == 1:
-                self._knowledge_folder_name = self._knowledge_roots[0]["label"]
-                self._knowledge_folder_full = self._knowledge_roots[0]["path"]
-            else:
-                raw_root = snap.selected_root or snap.indexed_root
-                if raw_root:
-                    p = Path(raw_root)
-                    self._knowledge_folder_name = p.name or str(p)
-                    self._knowledge_folder_full = str(p)
-                else:
-                    self._knowledge_folder_name = "Not indexed"
-                    self._knowledge_folder_full = ""
+            (
+                self._knowledge_roots,
+                self._knowledge_folder_name,
+                self._knowledge_folder_full,
+                self._knowledge_sync_label,
+            ) = summarize_knowledge_roots(snap)
             self._knowledge_status = snap.status
             self._knowledge_doc_count = snap.document_count
-            if snap.last_success:
-                self._knowledge_sync_label = f"Synced {format_relative_time(snap.last_success)}"
-            else:
-                self._knowledge_sync_label = "Not synced yet"
         except Exception:
             self._knowledge_sync_label = "Unavailable"
         self.knowledgeMetaChanged.emit()
@@ -638,8 +592,7 @@ class WorkspaceVM(QObject):
         if self._app_state is not None:
             self._app_state.showBanner("Knowledge sync canceled.", "warning")
 
-    @Slot(str)
-    def addKnowledgeFolder(self, folder_path: str) -> None:
+    def _start_knowledge_folder_sync(self, folder_path: str, *, select: bool) -> None:
         cleaned = folder_path.strip()
         if not cleaned or self._context is None or self._context.state is None:
             return
@@ -657,15 +610,23 @@ class WorkspaceVM(QObject):
                 )
             return
         self._cancel_active_knowledge_sync()
+        if select:
+            self._knowledge_folder_name = target.name or str(target)
+            self._knowledge_folder_full = str(target)
         self._knowledge_status = "syncing"
         self._knowledge_sync_label = "Syncing…"
         self.knowledgeMetaChanged.emit()
         self._set_sync_progress(True, 0.02, f"Starting sync for {target.name or str(target)}…")
         self._auto_sync_paused = False
-        handle = self._context.adapter.submit_knowledge_sync(kn, target, add=True)
+        kwargs = {"select": True} if select else {"add": True}
+        handle = self._context.adapter.submit_knowledge_sync(kn, target, **kwargs)
         self._active_knowledge_sync_run_id = handle.run_id
         if self._app_state is not None:
             self._app_state.showBanner(f"Indexing {target.name}…", "info")
+
+    @Slot(str)
+    def addKnowledgeFolder(self, folder_path: str) -> None:
+        self._start_knowledge_folder_sync(folder_path, select=False)
 
     @Slot(str)
     def removeKnowledgeFolder(self, folder_path: str) -> None:
@@ -687,34 +648,7 @@ class WorkspaceVM(QObject):
 
     @Slot(str)
     def setKnowledgeFolder(self, folder_path: str) -> None:
-        cleaned = folder_path.strip()
-        if not cleaned or self._context is None or self._context.state is None:
-            return
-        target = Path(cleaned)
-        if not target.is_dir():
-            if self._app_state is not None:
-                self._app_state.showBanner("Selected knowledge folder does not exist.", "warning")
-            return
-        kn = Knowledge(self._context.state)
-        if not kn.has_syncable_files(target):
-            if self._app_state is not None:
-                self._app_state.showBanner(
-                    f"Nothing to sync — {target.name or str(target)} has 0 files.",
-                    "info",
-                )
-            return
-        self._cancel_active_knowledge_sync()
-        self._knowledge_folder_name = target.name or str(target)
-        self._knowledge_folder_full = str(target)
-        self._knowledge_status = "syncing"
-        self._knowledge_sync_label = "Syncing…"
-        self.knowledgeMetaChanged.emit()
-        self._set_sync_progress(True, 0.02, f"Starting sync for {target.name or str(target)}…")
-        self._auto_sync_paused = False
-        handle = self._context.adapter.submit_knowledge_sync(kn, target, select=True)
-        self._active_knowledge_sync_run_id = handle.run_id
-        if self._app_state is not None:
-            self._app_state.showBanner(f"Indexing {target.name}…", "info")
+        self._start_knowledge_folder_sync(folder_path, select=True)
 
     def autoSyncKnowledge(self) -> bool:
         """Start a quiet background sync. Returns False when it should be asked again later."""
@@ -766,19 +700,7 @@ class WorkspaceVM(QObject):
         except Exception:
             self._memory_model.set_records([])
         try:
-            self._memory_suggestions = [
-                {
-                    "suggestionId": int(row["id"]),
-                    "memKey": row["key"],
-                    "memValue": row["value"],
-                    "quote": row["quote"],
-                    "replacesKey": row["replaces_key"] or "",
-                    "replacesValue": row["replaces_value"] or "",
-                    "conflictsText": "; ".join(f"{item['key']}: {item['value']}" for item in row["conflicts"]),
-                    "provenance": f"{row['source']}, {row['captured_at'][:16]}",
-                }
-                for row in Memory(self._context.state).pending()
-            ]
+            self._memory_suggestions = build_memory_suggestion_rows(Memory(self._context.state).pending())
         except Exception:
             self._memory_suggestions = []
         try:
@@ -1077,31 +999,7 @@ class WorkspaceVM(QObject):
         self._load_saved_runs()
 
     def _load_interrupted_runs(self) -> None:
-        titles = {task["taskId"]: task["goal"] for task in self._tasks}
-        kinds = {"turn": "Reply", "screen_review": "Screen review", "workspace": "Code edit",
-                 "knowledge_sync": "Knowledge sync", "tool": "Tool action", "mail_triage": "Mail triage"}
-        rows: list[dict[str, Any]] = []
-        for run in self._journal.interrupted_runs():
-            folder = str((run.checkpoint or {}).get("folder") or "")
-            resumable = bool(run.can_resume and (run.durable or run.kind == "knowledge_sync" and folder))
-            if resumable:
-                detail = "Continues after the last finished step." if run.durable else "Safe to run again."
-            elif run.side_effect_committed:
-                detail = "It may have changed something before Jarvis closed. Check before you repeat it."
-            else:
-                detail = "It did not finish. Ask again to get an answer."
-            subject = titles.get(run.task_id) or ("" if folder == "None" else Path(folder).name)
-            kind = kinds.get(run.kind, run.kind)
-            if subject == kind:
-                subject = ""
-            rows.append({
-                "runId": run.run_id,
-                "taskId": -1 if run.task_id is None else int(run.task_id),
-                "title": f"{kind}: {subject}" if subject else kind,
-                "detail": detail,
-                "canResume": resumable,
-            })
-        self._interrupted = rows
+        self._interrupted = build_interrupted_run_rows(self._journal.interrupted_runs(), self._tasks)
         self.interruptedRunsChanged.emit()
 
     @Slot(str)
@@ -1183,100 +1081,14 @@ class WorkspaceVM(QObject):
         if self._context is None or self._context.state is None:
             return
         try:
-            rows = self._context.state.list_tasks()
-            out: list[dict[str, Any]] = []
-            for r in reversed(rows[-40:]):
-                out.append(
-                    {
-                        "taskId": int(r["id"]),
-                        "goal": str(r.get("goal") or f"Task #{r['id']}"),
-                        "role": str(r.get("role") or "admin"),
-                        "status": str(r.get("status") or "active"),
-                    }
-                )
-            self._tasks = out
+            self._tasks = build_task_rows(self._context.state.list_tasks())
         except Exception:
             self._tasks = []
         self.tasksChanged.emit()
 
     @Slot()
     def refreshDiagnostics(self) -> None:
-        rows: list[dict[str, str]] = []
-        if self._context is not None:
-            cfg = self._context.config
-            registry = getattr(self._context, "model_registry", None)
-            rows.append({"label": "Backend", "value": str(getattr(cfg, "backend", "llama"))})
-            if registry is not None:
-                try:
-                    active = registry.active_profile
-                    caps = active.effective_capabilities()
-                    rows.append({"label": "Active Model", "value": str(active.name)})
-                    rows.append({"label": "Architecture", "value": "MoE" if active.is_moe else "Dense"})
-                    running = getattr(getattr(self._context, "model_switcher", None), "running_profile", None)
-                    tuning = (running if running is not None and running.id == active.id else active).tuning
-                    context_value = f"{int(tuning.context_length)} tok"
-                    if tuning.context_length < active.tuning.context_length:
-                        context_value += f" (lowered from {int(active.tuning.context_length)})"
-                    rows.append({"label": "Context Window", "value": context_value})
-                    kv_k, kv_v = tuning.kv_cache_k, tuning.kv_cache_v
-                    rows.append({"label": "KV Cache", "value": kv_k if kv_k == kv_v else f"{kv_k}/{kv_v}"})
-                    if active.quant:
-                        rows.append({"label": "Quantization", "value": active.quant})
-                    cap_tags: list[str] = []
-                    if caps.vision:
-                        cap_tags.append("Vision")
-                    if caps.thinking_mode:
-                        cap_tags.append("Thinking")
-                    if caps.tool_calling:
-                        cap_tags.append("Tools")
-                    rows.append({"label": "Capabilities", "value": ", ".join(cap_tags) or "Text"})
-                except Exception:
-                    model_val = str(getattr(cfg, "model", "") or "")
-                    if model_val:
-                        rows.append({"label": "Model", "value": model_val})
-            else:
-                model_val = str(getattr(cfg, "model", "") or "")
-                if model_val:
-                    rows.append({"label": "Model", "value": model_val})
-            rows.append({"label": "Project", "value": str(getattr(cfg, "project", "default"))})
-            gov = self._context.governor
-            if gov is not None:
-                profile = getattr(gov, "active_profile", None)
-                if profile is not None and registry is None:
-                    rows.append({"label": "Profile", "value": str(getattr(profile, "label", profile.id))})
-                    quant_val = str(getattr(profile, "quant", "") or "")
-                    if quant_val:
-                        rows.append({"label": "Quantization", "value": quant_val})
-                    rows.append({"label": "Context Window", "value": f"{getattr(profile, 'context_size', 4096)} tok"})
-                hw = getattr(gov, "hardware", None)
-                if hw is not None:
-                    gpu_name = str(getattr(hw, "gpu_name", "") or "CPU only")
-                    rows.append({"label": "Hardware", "value": gpu_name})
-                    total_vram = int(getattr(hw, "total_vram_mib", 0) or 0)
-                    free_vram = int(getattr(hw, "free_vram_mib", 0) or 0)
-                    if total_vram > 0:
-                        rows.append(
-                            {
-                                "label": "VRAM",
-                                "value": f"{(total_vram - free_vram) / 1024:.1f} / {total_vram / 1024:.1f} GB",
-                            }
-                        )
-                    ram_avail = int(getattr(hw, "ram_available_mib", 0) or 0)
-                    ram_total = int(getattr(hw, "ram_total_mib", 0) or 0)
-                    if ram_total > 0:
-                        rows.append(
-                            {
-                                "label": "System RAM",
-                                "value": f"{ram_avail / 1024:.1f} GB free / {ram_total / 1024:.1f} GB",
-                            }
-                        )
-            dumps = request_dump_summary(cfg)
-            rows.append({
-                "label": "Request dumps",
-                "value": (f"On, {dumps['files']} of {dumps['keep']} kept in {dumps['folder']}"
-                          if dumps["dump_requests"] else f"Off. Folder: {dumps['folder']}"),
-            })
-        self._diagnostics_rows = rows
+        self._diagnostics_rows = build_diagnostics_rows(self._context)
         self.diagnosticsChanged.emit()
 
     @Slot(object)
@@ -1334,57 +1146,3 @@ class WorkspaceVM(QObject):
     @Slot(str)
     def rejectRequest(self, request_id: str) -> None:
         self.answer_request(request_id, False)
-
-
-EXPLAIN_CHARS = 4000
-KIND_NAMES = {"user": "you", "project": "project", "organization": "organization", "contact": "contact",
-              "other": "new name"}
-
-
-def merge_view(row: dict[str, Any]) -> dict[str, Any]:
-    """A merge suggestion for the Memory panel: which name may be which entity, and how alike they are."""
-    same = row["alias"] == row["similar_to"]
-    return {
-        "mergeId": int(row["id"]),
-        "entityName": row["entity_name"],
-        "entityKind": KIND_NAMES.get(row["entity_kind"], row["entity_kind"]),
-        "intoName": row["into_name"],
-        "intoKind": KIND_NAMES.get(row["into_kind"], row["into_kind"]),
-        "reason": (f"Both are called “{row['alias']}”" if same else
-                   f"“{row['alias']}” is like “{row['similar_to']}” ({round(row['similarity'] * 100)}% similar)"),
-    }
-_CHECKS = {
-    "turn": {"changed": "That message was edited after Jarvis read it.", "missing": "That chat turn no longer exists."},
-    "file": {"changed": "The file has changed since then.", "missing": "The file is no longer there."},
-    "edit": {"changed": "That objective's staged facts have changed since.", "missing": "That objective was deleted."},
-}
-
-
-def explanation_view(result: dict[str, Any]) -> dict[str, Any]:
-    """Plain text for the Memory panel from Memory.explain(), with the chat or file the newest source opens."""
-    lines, task_id, path = [], -1, ""
-    for source in result["sources"]:
-        kind, when = source["kind"], str(source["captured_at"])[:16]
-        if kind == "turn":
-            lines.append(f"From {source['label']}, {when}.")
-            if source.get("quote"):
-                lines.append(f"Quote: “{source['quote']}”")
-            if source.get("text"):
-                text = source["text"]
-                lines.append("You said: “" + (text if len(text) <= EXPLAIN_CHARS else text[:EXPLAIN_CHARS] + "…") + "”")
-            task_id = source["task_id"] if source.get("task_id") is not None else task_id
-        elif kind == "file":
-            lines.append(f"From the file {source['path']}, read {when}.")
-            path = source["path"] if source["check"] != "missing" else path
-        elif kind == "email":
-            lines.append(f"From the Fastmail message {source['message_id']}, read {when}.")
-        elif source.get("task_id") is not None:
-            lines.append(f"You staged it on objective {source['task_id']}, {when}.")
-        else:
-            lines.append(f"You saved it yourself ({source['note']}), {when}.")
-        note = _CHECKS.get(kind, {}).get(source["check"])
-        if note:
-            lines.append(note)
-    if result["status"] == "conflict":
-        lines.insert(0, "These sources disagree:")
-    return {"text": "\n".join(lines), "taskId": task_id, "path": path}

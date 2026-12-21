@@ -9,6 +9,8 @@ from .entities import ensure_entities
 from .knowledge_vec import load_sqlite_vec
 from .memory import (SUGGESTIONS_SCHEMA, ensure_assertion_columns, ensure_episodes, ensure_suggestion_columns,
                      validate_staged)
+from .skill_bank import ensure_skill_bank_schema
+from .skill_traces import ensure_skill_traces_schema
 from .sleep_cycle import ensure_sleep_schema
 from .sleep_queue import SLEEP_QUEUE_SCHEMA
 from .persistence import (
@@ -125,6 +127,8 @@ class State:
             db.executescript(SUGGESTIONS_SCHEMA)
             db.executescript(SLEEP_QUEUE_SCHEMA)
             ensure_sleep_schema(db)
+            ensure_skill_traces_schema(db)
+            ensure_skill_bank_schema(db)
             ensure_suggestion_columns(db)
             ensure_assertion_columns(db)
             ensure_episodes(db)
@@ -432,7 +436,7 @@ class State:
                            (task_id,))
             # One statement removes every branch row, so parent links never point at a missing turn.
             for table in ("turn_branches", "turns", "tool_events", "tool_writes", "screen_events", "error_events",
-                          "permission_records", "workflow_runs", "plan_mode", "stop_checks"):
+                          "permission_records", "workflow_runs", "workflow_traces", "plan_mode", "stop_checks"):
                 db.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             db.execute("UPDATE tasks SET source_id=NULL WHERE source_id=?", (task_id,))
             db.execute("DELETE FROM tasks WHERE id=?", (task_id,))

@@ -17,6 +17,7 @@ from .config import JarvisError
 from .hardware import gpu_snapshot
 from .hardware_probe import probe_system_ram
 from .tool_schema import ToolError
+from .win32_system import get_system_power_status
 from .window_control import WindowControl
 
 
@@ -102,17 +103,13 @@ def gigabytes(mib):
 
 
 def battery():
-    class PowerStatus(ct.Structure):
-        _fields_ = [("plugged", ct.c_ubyte), ("flag", ct.c_ubyte), ("percent", ct.c_ubyte), ("saver", ct.c_ubyte),
-                    ("seconds", w.DWORD), ("full_seconds", w.DWORD)]
-
-    status = PowerStatus()
-    if not ct.WinDLL("kernel32").GetSystemPowerStatus(ct.byref(status)):
+    status = get_system_power_status()
+    if status is None:
         return "Windows did not report the battery."
-    if status.flag & 128 or status.percent > 100:
+    if not status.has_battery:
         return "This computer has no battery."
-    state = "charging" if status.flag & 8 else "plugged in" if status.plugged == 1 else "not plugged in"
-    return f"The battery is at {status.percent} percent and {state}."
+    state = "charging" if status.is_charging else "plugged in" if status.on_ac_power else "not plugged in"
+    return f"The battery is at {status.battery_life_percent} percent and {state}."
 
 
 def memory():

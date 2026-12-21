@@ -29,11 +29,20 @@ from .prompt_boundary import assert_messages_isolated, ensure_untrusted_policy, 
 from .public_http import check_cancel
 from .query_privacy import privacy_check
 from .request_dump import request_scope
-from .routing import RoutingDecision, capability_question, classify_request, list_tool
+from .resource_governor import sync_governor_between_turns
+from .routing import (
+    RoutingDecision,
+    capability_question,
+    classify_request,
+    expanded_tool_route,
+    lexical_route,
+    list_tool,
+)
 from .runtime import Llama, Result, turn_time_limit
 from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
 from .screen_text import TextModel
+from .skill_runner import SkillExecutionOutcome, SkillRunner, match_compiled_skill
 from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
 from .tool_flow import ToolFlow
@@ -413,6 +422,7 @@ class Turns:
         self.backend_recover = backend_recover
         self.last_routing: RoutingDecision | None = None
         self.last_budget_plan: ContextBudgetPlan | None = None
+        self.last_skill_execution: SkillExecutionOutcome | None = None
         self.last_recovery = None
         self.active_model_profile = None
         # True unless the last turn was plain chat that read no web page, tool output, document or attachment,
@@ -439,11 +449,7 @@ class Turns:
             lock.release()
 
     def _sync_governor_between_turns(self):
-        if self.governor is None or self.governor.is_turn_active:
-            return
-        self.governor.apply_pending_if_idle()
-        self.config = self.governor.config_for(self.config)
-        self.governor.apply_to_runtime(self.runtime)
+        self.config = sync_governor_between_turns(self.governor, self.config, self.runtime)
 
     def _resolve_mode_cfg(self, resolved_mode):
         if resolved_mode in self.config.modes:
@@ -512,6 +518,7 @@ class Turns:
 
         callback = stream if on_speech is not None else on_text
         self.last_turn_untrusted = True
+        self.last_skill_execution = None
         screenshot = INTENT.match(text) if not local_input and not attachments else None
         if not screenshot and not text.strip():
             raise JarvisError("Provide a nonempty message.")
@@ -547,11 +554,31 @@ class Turns:
                 except Exception:
                     allowed_tools = tool_flow.enabled
 
+        in_plan_mode = bool(self.state is not None and task_id is not None and self.state.plan_mode(task_id))
+        prematched_skill = None
+        if (
+            tool_flow is not None
+            and self.state is not None
+            and in_plan_mode
+            and not (run is not None and "approved" in run)
+            and not (
+                attachments or evidence_query is not None or online is True or public_queries
+                or EXPLICIT.match(text.strip())
+            )
+        ):
+            # In Plan Mode, skip matching any skill that performs writes; allow read-only compiled skills.
+            prematched_skill = match_compiled_skill(
+                self.state,
+                text,
+                plan_mode=True,
+                allowed_tools=allowed_tools,
+            )
+
         # Pictures, attached text, stored evidence and an explicit lookup are only read, so they need no plan.
-        if tool_flow is not None and self.state is not None and not (
+        if tool_flow is not None and self.state is not None and prematched_skill is None and not (
                 attachments or evidence_query is not None or online is True or public_queries
                 or EXPLICIT.match(text.strip())) and (
-                run is not None and "approved" in run or self.state.plan_mode(task_id)):
+                run is not None and "approved" in run or in_plan_mode):
             reply = PlanRun(tool_flow, task_id, text, run=run, cancel=cancel, online=online, on_status=on_status,
                             parent={} if parent_turn_id is _UNSET else {"parent_turn_id": parent_turn_id},
                             mode=mode).start()
@@ -590,6 +617,9 @@ class Turns:
             decisions=routing_decisions,
             parallel=parallel,
             harness_tier=harness_tier,
+            skill_state=self.state if (tool_mode != "off" and not screenshot) else None,
+            plan_mode=in_plan_mode,
+            skill_matcher=(lambda _t: prematched_skill) if prematched_skill is not None else None,
         )
         self.last_routing = decision
         self.last_budget_plan = None
@@ -648,18 +678,55 @@ class Turns:
         if tool_mode != "off" and effective_evidence_query is None:
             flow = tool_flow or ToolFlow(self.config, self.state, self.runtime, on_event=on_event,
                                          confirm=confirm, run=run, guidance=guidance)
-            default_channel = (
-                self.config.harness.default_tool_mode
-                if getattr(self.config, "harness", None) is not None
-                else "envelope"
-            )
-            if default_channel == "native" and not isinstance(self.runtime, Llama):
-                default_channel = "envelope"
-            reply = flow.ask(
-                task_id, text, resolved_mode, tool_mode or default_channel, callback,
-                cancel=cancel, route=decision.tool_route, on_budget=record_budget,
-                parent_turn_id=parent_turn_id,
-            )
+            if decision.skill_match is not None:
+                if on_status is not None:
+                    on_status(f"Running skill {decision.skill_match.skill['name']}")
+                skill_outcome = SkillRunner(self.config, self.state, self.runtime).execute(
+                    flow,
+                    task_id,
+                    text,
+                    decision.skill_match,
+                    mode=resolved_mode,
+                    on_text=callback,
+                    cancel=cancel,
+                    parent_turn_id=parent_turn_id,
+                    confirm=confirm,
+                )
+                self.last_skill_execution = skill_outcome
+                if skill_outcome.succeeded:
+                    self.last_turn_untrusted = bool(skill_outcome.taint_sources)
+                    reply = skill_outcome.reply
+                elif in_plan_mode:
+                    reply = PlanRun(
+                        flow,
+                        task_id,
+                        text,
+                        run=run,
+                        cancel=cancel,
+                        online=online,
+                        on_status=on_status,
+                        parent={} if parent_turn_id is _UNSET else {"parent_turn_id": parent_turn_id},
+                        mode=mode,
+                    ).start()
+
+            if reply is None:
+                default_channel = (
+                    self.config.harness.default_tool_mode
+                    if getattr(self.config, "harness", None) is not None
+                    else "envelope"
+                )
+                if default_channel == "native" and not isinstance(self.runtime, Llama):
+                    default_channel = "envelope"
+                fallback_route = decision.tool_route
+                if decision.skill_match is not None and fallback_route is None:
+                    fallback_route = lexical_route(text, allowed_tools)
+                    if harness_tier == "expanded":
+                        fallback_route = expanded_tool_route(text, allowed_tools, fallback_route)
+                reply = flow.ask(
+                    task_id, text, resolved_mode, tool_mode or default_channel, callback,
+                    cancel=cancel, route=fallback_route, on_budget=record_budget,
+                    parent_turn_id=parent_turn_id,
+                )
         if reply is None:
             # A reply in a chat that read outside content may repeat it. Read this before the turn is saved.
             self.last_turn_untrusted = (effective_evidence_query is not None or bool(attachments)

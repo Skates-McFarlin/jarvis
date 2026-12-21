@@ -21,6 +21,7 @@ from pathlib import Path
 from .config import JarvisError
 from .decisions import CONFLICT
 from .entities import canonical, lookup as entity_lookup, resolve_name, subject_of
+from .time_utils import utc_sqlite_now
 
 
 KEY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}\Z")
@@ -279,7 +280,7 @@ def open_episode(db, episode, key=None):
 
 def utc_now():
     """The current time in the form SQLite's CURRENT_TIMESTAMP gives, which every stored date uses."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return utc_sqlite_now()
 
 
 def parse_when(text, *, end_of_day=False):

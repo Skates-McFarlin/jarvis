@@ -163,6 +163,7 @@ class Config:
     bridge: dict = field(default_factory=dict)
     harness: HarnessSettings | None = None
     harness_override: HarnessOverride = "auto"
+    lora: dict = field(default_factory=dict)
 
     @property
     def active_harness_tier(self) -> HarnessTier:
@@ -229,6 +230,7 @@ class Config:
             local.get("sleep", {}),
             local.get("bridge", {}),
             harness_override=str(scope.get("harness_override", "auto")).strip().lower(),
+            lora=local.get("lora", {}),
         )
         if config.harness_override not in VALID_HARNESS_OVERRIDES:
             raise JarvisError('Set [local] harness_override to "auto", "compact", or "expanded" in TOML.')
@@ -275,16 +277,20 @@ class Config:
         if not isinstance(config.sleep, dict):
             raise JarvisError("Set [sleep] to a TOML table.")
         unknown_sleep = set(config.sleep) - {
-            "enabled", "idle_seconds", "require_ac", "stale_days", "poll_seconds", "max_items", "max_threads"
+            "enabled", "idle_seconds", "require_ac", "stale_days", "poll_seconds",
+            "max_items", "max_threads", "compile_skills",
         }
         if unknown_sleep:
             raise JarvisError(
-                "Use only enabled, idle_seconds, require_ac, stale_days, poll_seconds, max_items and max_threads under [sleep] in TOML."
+                "Use only enabled, idle_seconds, require_ac, stale_days, poll_seconds, max_items, "
+                "max_threads and compile_skills under [sleep] in TOML."
             )
         if "enabled" in config.sleep and not isinstance(config.sleep["enabled"], bool):
             raise JarvisError("Set [sleep] enabled to true or false in TOML.")
         if "require_ac" in config.sleep and not isinstance(config.sleep["require_ac"], bool):
             raise JarvisError("Set [sleep] require_ac to true or false in TOML.")
+        if "compile_skills" in config.sleep and not isinstance(config.sleep["compile_skills"], bool):
+            raise JarvisError("Set [sleep] compile_skills to true or false in TOML.")
         for key in ("idle_seconds", "poll_seconds"):
             if key in config.sleep and (
                 isinstance(config.sleep[key], bool)
@@ -307,6 +313,36 @@ class Config:
             type(config.bridge["port"]) is not int or not (1024 <= config.bridge["port"] <= 65535)
         ):
             raise JarvisError("Set [bridge] port to an integer between 1024 and 65535 in TOML.")
+        if not isinstance(config.lora, dict):
+            raise JarvisError("Set [lora] to a TOML table.")
+        unknown_lora = set(config.lora) - {
+            "enabled", "active_adapter", "default_scale", "min_ram_gib", "require_ac",
+        }
+        if unknown_lora:
+            raise JarvisError(
+                "Use only enabled, active_adapter, default_scale, min_ram_gib and require_ac under [lora] in TOML."
+            )
+        if "enabled" in config.lora and not isinstance(config.lora["enabled"], bool):
+            raise JarvisError("Set [lora] enabled to true or false in TOML.")
+        if "active_adapter" in config.lora and not isinstance(config.lora["active_adapter"], str):
+            raise JarvisError("Set [lora] active_adapter to a string in TOML.")
+        if "default_scale" in config.lora and (
+            isinstance(config.lora["default_scale"], bool)
+            or not isinstance(config.lora["default_scale"], (int, float))
+            or not math.isfinite(config.lora["default_scale"])
+            or config.lora["default_scale"] <= 0
+            or config.lora["default_scale"] > 2.0
+        ):
+            raise JarvisError("Set [lora] default_scale to a number greater than 0 and at most 2.0 in TOML.")
+        if "min_ram_gib" in config.lora and (
+            isinstance(config.lora["min_ram_gib"], bool)
+            or not isinstance(config.lora["min_ram_gib"], (int, float))
+            or not math.isfinite(config.lora["min_ram_gib"])
+            or config.lora["min_ram_gib"] <= 0
+        ):
+            raise JarvisError("Set [lora] min_ram_gib to a positive number in TOML.")
+        if "require_ac" in config.lora and not isinstance(config.lora["require_ac"], bool):
+            raise JarvisError("Set [lora] require_ac to true or false in TOML.")
         validate_config(config.hooks)
         validate_mcp_config(config.tools, config.config_dir)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):

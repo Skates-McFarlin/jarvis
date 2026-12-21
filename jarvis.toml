@@ -103,6 +103,7 @@ enabled = false  # Opt-in background Tier A sleep consolidation when plugged in 
 idle_seconds = 900  # 15 minutes of Windows idle time before running automatically.
 require_ac = true  # Only run automatically while plugged into AC power.
 stale_days = 7  # Compact inactive threads older than this many days.
+compile_skills = false  # Opt-in overnight compilation of recurring workflow traces into pending skills.
 
 [overlay]
 hotkey = "Ctrl+Alt+J"  # Opens the quick overlay from any app. "off" turns the shortcut off.
@@ -115,3 +116,10 @@ memory_conflicts = true  # Whether a suggested fact contradicts a saved one.
 [bridge]
 enabled = false  # Opt-in localhost API for the Chrome extension (run `jarvis bridge pair` first).
 port = 17420
+
+[lora]
+enabled = false  # Opt-in loading of the active versioned LoRA GGUF adapter for matching base models.
+active_adapter = ""  # Optional adapter_id override; when empty, uses the active adapter in <state_dir>/lora/.
+default_scale = 1.0  # Default LoRA scale (> 0 and <= 2.0).
+min_ram_gib = 30  # Minimum host RAM (GiB) required before running offline LoRA training.
+require_ac = true  # Require AC power before running offline LoRA training.

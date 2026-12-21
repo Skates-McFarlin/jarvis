@@ -6,7 +6,6 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import uuid
 
 from .errors import PersistenceError
 from .memory import SCHEMA as MEMORY_SCHEMA
+from .time_utils import utc_stamp
 
 
 CURRENT_SQLITE_SCHEMA_VERSION = 6
@@ -222,7 +222,7 @@ UPDATE project_metadata SET schema_version=6, updated_at=CURRENT_TIMESTAMP;
 
 
 def _utc_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return utc_stamp(microseconds=True)
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> Path:
