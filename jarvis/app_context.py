@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .bridge_api import BridgeServer, bridge_enabled
 from .config import Config, JarvisError
 from .core import Core
 from .hardware_probe import HardwareProfile, probe_hardware
@@ -47,6 +48,7 @@ class ShellContext:
     model_downloader: ModelDownloadManager | None = None
     voice: Any | None = None
     sleep_scheduler: SleepScheduler | None = None
+    bridge_server: BridgeServer | None = None
 
     def attach_voice(self, voice: Any) -> Any:
         """Bind a single shared Voice instance to ShellContext and QtRuntimeAdapter."""
@@ -162,7 +164,10 @@ class ShellContext:
             model_downloader=resolved_downloader,
             voice=voice,
             sleep_scheduler=resolved_sleep_scheduler,
+            bridge_server=None,
         )
+        if bridge_enabled(config):
+            ctx.bridge_server = BridgeServer(config, resolved_state, lambda: ctx.turns)
         if voice is not None:
             ctx.attach_voice(voice)
         if ctx.model_switcher is None:

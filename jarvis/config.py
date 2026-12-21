@@ -160,6 +160,7 @@ class Config:
     max_prefill_tokens: int | None = None
     workspace: dict = field(default_factory=dict)
     sleep: dict = field(default_factory=dict)
+    bridge: dict = field(default_factory=dict)
     harness: HarnessSettings | None = None
     harness_override: HarnessOverride = "auto"
 
@@ -226,6 +227,7 @@ class Config:
             scope.get("max_prefill_tokens"),
             local.get("workspace", {}),
             local.get("sleep", {}),
+            local.get("bridge", {}),
             harness_override=str(scope.get("harness_override", "auto")).strip().lower(),
         )
         if config.harness_override not in VALID_HARNESS_OVERRIDES:
@@ -294,6 +296,17 @@ class Config:
         for key in ("stale_days", "max_items", "max_threads"):
             if key in config.sleep and (type(config.sleep[key]) is not int or config.sleep[key] <= 0):
                 raise JarvisError(f"Set [sleep] {key} to a positive integer in TOML.")
+        if not isinstance(config.bridge, dict):
+            raise JarvisError("Set [bridge] to a TOML table.")
+        unknown_bridge = set(config.bridge) - {"enabled", "port"}
+        if unknown_bridge:
+            raise JarvisError("Use only enabled and port under [bridge] in TOML.")
+        if "enabled" in config.bridge and not isinstance(config.bridge["enabled"], bool):
+            raise JarvisError("Set [bridge] enabled to true or false in TOML.")
+        if "port" in config.bridge and (
+            type(config.bridge["port"]) is not int or not (1024 <= config.bridge["port"] <= 65535)
+        ):
+            raise JarvisError("Set [bridge] port to an integer between 1024 and 65535 in TOML.")
         validate_config(config.hooks)
         validate_mcp_config(config.tools, config.config_dir)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):

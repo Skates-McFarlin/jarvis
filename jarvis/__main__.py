@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import credentials_cli, exec_cli, guidance, project_cli
+from . import bridge_cli, credentials_cli, exec_cli, guidance, project_cli
 from .config import Config, JarvisError, ROLES
 from .credentials import isolate_environment
 from .handoff import Spec, export_spec, validate_export
@@ -151,6 +151,7 @@ def parser():
     project_cli.register(commands)
     exec_cli.register(commands)
     credentials_cli.register(commands)
+    bridge_cli.add_subparser(commands)
     for name, help_text in (
         ("bench", "Write fixture results against an already running server"),
         ("hardware", "Launch both pinned local llama.cpp CUDA profiles and write results"),
@@ -271,6 +272,8 @@ def main(argv=None):
             else:
                 output(Spec.model_json_schema())
             return 0
+        if args.command == "bridge":
+            return bridge_cli.run(args, config, backend)
         if args.command == "search":
             raw = json.dumps({"queries": [args.query] + ([args.also] if args.also is not None else [])})
             result = ToolFlow(config, None).lookup_web(raw)

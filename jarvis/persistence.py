@@ -19,7 +19,7 @@ from .errors import PersistenceError
 from .memory import SCHEMA as MEMORY_SCHEMA
 
 
-CURRENT_SQLITE_SCHEMA_VERSION = 5
+CURRENT_SQLITE_SCHEMA_VERSION = 6
 
 
 PHASE1_CORE_SCHEMA = """
@@ -165,6 +165,62 @@ UPDATE project_metadata SET schema_version=4, updated_at=CURRENT_TIMESTAMP;
 """
 
 
+V6_SPATIAL_BOARD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS spaces (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects(name),
+    name TEXT NOT NULL,
+    icon TEXT NOT NULL DEFAULT 'folder',
+    accent TEXT NOT NULL DEFAULT '#3B82F6',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_spaces_project ON spaces(project, sort_order, created_at);
+CREATE TABLE IF NOT EXISTS space_folders (
+    space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    folder_path TEXT NOT NULL,
+    added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (space_id, folder_path)
+);
+CREATE TABLE IF NOT EXISTS web_snapshots (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects(name),
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    extractor_kind TEXT NOT NULL DEFAULT 'article',
+    clean_markdown TEXT NOT NULL,
+    selection_text TEXT NOT NULL DEFAULT '',
+    token_estimate INTEGER NOT NULL DEFAULT 0,
+    captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_web_snapshots_project ON web_snapshots(project, captured_at);
+CREATE TABLE IF NOT EXISTS board_cards (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects(name),
+    space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('project','reddit','web','brief','note')),
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL DEFAULT '',
+    summary_md TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    source_domain TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    snapshot_id TEXT REFERENCES web_snapshots(id) ON DELETE SET NULL,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_board_cards_space ON board_cards(project, space_id, archived, pinned, sort_order, updated_at);
+UPDATE project_metadata SET schema_version=6, updated_at=CURRENT_TIMESTAMP;
+"""
+
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
@@ -289,12 +345,17 @@ def _apply_v5_mark_outside_content(db: sqlite3.Connection) -> None:
     db.execute("UPDATE project_metadata SET schema_version = 5")
 
 
+def _apply_v6_spatial_board(db: sqlite3.Connection) -> None:
+    _exec_sql_script(db, V6_SPATIAL_BOARD_SCHEMA)
+
+
 DEFAULT_SQLITE_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(1, "v1_phase1_baseline", _apply_v1_phase1_baseline),
     MigrationStep(2, "v2_hardening_metadata_permissions_recovery", _apply_v2_hardening),
     MigrationStep(3, "v3_durable_runs_events_steps", _apply_v3_durable_runs),
     MigrationStep(4, "v4_editable_approvals", _apply_v4_editable_approvals),
     MigrationStep(5, "v5_mark_outside_content", _apply_v5_mark_outside_content),
+    MigrationStep(6, "v6_spatial_board", _apply_v6_spatial_board),
 )
 
 

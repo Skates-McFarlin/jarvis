@@ -78,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     context.adapter.recover_on_startup()
 
     def _cleanup_on_quit() -> None:
+        if context.bridge_server is not None:
+            context.bridge_server.stop(timeout=2.0)
         if context.sleep_scheduler is not None:
             context.sleep_scheduler.stop(timeout=2.0)
         if context.model_downloader is not None:
@@ -97,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
 
         context.adapter.remote_event.connect(after_other_process)
         app_state.load_active_model()
+        if context.bridge_server is not None:
+            try:
+                context.bridge_server.start()
+            except OSError:
+                pass  # Port already bound by another Jarvis instance; keep desktop app running.
         if context.sleep_scheduler is not None:
             context.sleep_scheduler.start()
 
