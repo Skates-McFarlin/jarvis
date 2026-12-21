@@ -5,15 +5,70 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "jarvis-fold-selection",
-      title: "Fold Selection to Jarvis",
+      title: "Ask Jarvis about selection",
       contexts: ["selection"],
     });
     chrome.contextMenus.create({
       id: "jarvis-pin-page",
-      title: "Pin Page to Jarvis Board",
+      title: "Save page to Jarvis Board",
       contexts: ["page"],
     });
   });
+});
+
+async function buildTabMeta(tab) {
+  if (!tab || !tab.url) return null;
+  const { denylist } = await getSettings();
+  const blocked = Boolean(tab.incognito) || isSensitiveUrl(tab.url, denylist);
+  let domain = "";
+  let isReddit = false;
+  let subreddit = "";
+  try {
+    const parsed = new URL(tab.url);
+    domain = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    isReddit = domain === "reddit.com" || domain.endsWith(".reddit.com");
+    if (isReddit) {
+      const m = parsed.pathname.match(/\/r\/([^/]+)/i);
+      if (m) subreddit = `r/${m[1]}`;
+    }
+  } catch {
+    // Non-URL
+  }
+  return {
+    id: tab.id,
+    windowId: tab.windowId,
+    title: (tab.title || domain || "New Tab").trim(),
+    url: tab.url,
+    favIconUrl: tab.favIconUrl || "",
+    domain,
+    isReddit,
+    subreddit,
+    blocked,
+  };
+}
+
+async function broadcastActiveTab(windowId) {
+  try {
+    const query = windowId !== undefined ? { active: true, windowId } : { active: true, currentWindow: true };
+    const [tab] = await chrome.tabs.query(query);
+    if (!tab) return;
+    const meta = await buildTabMeta(tab);
+    if (meta) {
+      chrome.runtime.sendMessage({ type: "ACTIVE_TAB_CHANGED", meta }).catch(() => {});
+    }
+  } catch {
+    // No listeners open
+  }
+}
+
+chrome.tabs.onActivated.addListener((info) => {
+  broadcastActiveTab(info.windowId);
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (tab.active && (changeInfo.status === "complete" || changeInfo.title)) {
+    broadcastActiveTab(tab.windowId);
+  }
 });
 
 async function extractTab(tabId) {
@@ -23,7 +78,7 @@ async function extractTab(tabId) {
   }
   const { denylist } = await getSettings();
   if (isSensitiveUrl(tab.url, denylist)) {
-    throw new Error("This page is on Jarvis's sensitive/protected domain blocklist.");
+    throw new Error("This page is protected and skipped by Jarvis.");
   }
   const results = await chrome.scripting.executeScript({
     target: { tabId },
@@ -31,7 +86,7 @@ async function extractTab(tabId) {
   });
   const extracted = results?.[0]?.result;
   if (!extracted || (!extracted.text && !extracted.selection)) {
-    throw new Error("Could not extract readable text from this tab.");
+    throw new Error("Could not extract readable text from this page.");
   }
   return { ...extracted, tabId };
 }
@@ -41,6 +96,7 @@ async function queueFoldAndOpen(tab, selectionOverride = "") {
     const extracted = await extractTab(tab.id);
     if (selectionOverride) {
       extracted.selection = selectionOverride;
+      extracted.kind = "selection";
     }
     await chrome.storage.session.set({ pendingFold: { ...extracted, ts: Date.now() } });
     if (tab.windowId !== undefined) {
@@ -88,12 +144,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         },
       });
     } catch {
-      // Silently ignore if unpaired; user can pin directly from Side Panel.
+      // Unpaired or offline
     }
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "GET_ACTIVE_TAB_META") {
+    (async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const meta = tab ? await buildTabMeta(tab) : null;
+      sendResponse({ ok: true, meta });
+    })();
+    return true;
+  }
+
   if (msg?.type === "EXTRACT_ACTIVE_TAB") {
     (async () => {
       try {
@@ -108,6 +173,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.type === "FOCUS_TAB") {
+    (async () => {
+      try {
+        if (typeof msg.tabId === "number") {
+          await chrome.tabs.update(msg.tabId, { active: true });
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
   if (msg?.type === "OPEN_SIDEPANEL") {
     (async () => {
       try {
@@ -117,7 +196,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         if (msg.pendingPrompt) {
           await chrome.storage.session.set({
-            pendingPrompt: { text: msg.pendingPrompt, taskId: msg.pendingTaskId || null, autoSend: Boolean(msg.autoSend), ts: Date.now() },
+            pendingPrompt: {
+              text: msg.pendingPrompt,
+              taskId: msg.pendingTaskId || null,
+              autoSend: Boolean(msg.autoSend),
+              ts: Date.now(),
+            },
           });
         }
         if (tab?.windowId !== undefined) {
@@ -169,7 +253,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const { denylist } = await getSettings();
       const safe = tabs
         .filter((t) => !t.incognito && t.url && !isSensitiveUrl(t.url, denylist))
-        .map((t) => ({ id: t.id, title: t.title || t.url, url: t.url, active: Boolean(t.active) }));
+        .map((t) => ({
+          id: t.id,
+          title: t.title || t.url,
+          url: t.url,
+          favIconUrl: t.favIconUrl || "",
+          active: Boolean(t.active),
+        }));
       sendResponse({ ok: true, tabs: safe });
     })();
     return true;

@@ -3,63 +3,95 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Jarvis Board</title>
+  <title>Jarvis</title>
   <link rel="stylesheet" href="../shared/tokens.css" />
   <link rel="stylesheet" href="newtab.css" />
 </head>
 <body>
-  <div class="board-shell">
-    <!-- Top Bar -->
-    <header class="board-header">
-      <div class="header-left">
-        <span class="brand-dot"></span>
-        <span class="brand-name">Jarvis</span>
-        <span class="pill" id="connPill">
-          <span class="pill-dot offline" id="connDot"></span>
-          <span id="connLabel">Connecting…</span>
+  <div id="atmosphere" class="atmosphere"></div>
+
+  <div class="atelier-shell">
+    <!-- Whisper-quiet floating top nav (zero heavy header bar) -->
+    <header class="floating-nav">
+      <nav id="spacesNav" class="spaces-nav" aria-label="Spaces"></nav>
+      <div class="nav-right">
+        <span id="connStatus" class="conn-status" title="Local Jarvis engine status">
+          <span id="connDot" class="dot offline"></span>
+          <span id="connLabel">Connecting</span>
         </span>
-      </div>
-      <div class="header-right">
-        <button id="addNoteBtn" class="btn">+ Note</button>
-        <button id="openPanelBtn" class="btn btn-primary">Open Side Panel</button>
+        <button id="addNoteBtn" class="circle-btn" title="New note or checklist (or press Ctrl+V anywhere to drop a card)">+</button>
       </div>
     </header>
 
-    <!-- Spaces Bar + Intent Omnibar -->
+    <!-- Spotlight Editorial Omnibar -->
     <section class="hero">
-      <div id="spacesBar" class="spaces-bar"></div>
       <form id="omnibarForm" class="omnibar" autocomplete="off">
-        <span class="omni-icon">⌕</span>
-        <input id="omniInput" type="text" placeholder="Search web, Reddit, or your Jarvis board… or paste a URL" autofocus />
-        <div class="omni-modes">
-          <button type="button" class="omni-mode active" data-mode="ask">Ask</button>
-          <button type="button" class="omni-mode" data-mode="reddit">Reddit</button>
-          <button type="button" class="omni-mode" data-mode="web">Web</button>
-          <button type="button" class="omni-mode" data-mode="board">Board</button>
-          <button type="button" class="omni-mode" data-mode="memory">Memory</button>
+        <span class="omni-glyph" aria-hidden="true">⌕</span>
+        <input
+          id="omniInput"
+          type="text"
+          class="serif"
+          placeholder="Search your mind, Reddit, or ask Jarvis…"
+          autofocus
+        />
+        <div class="omni-actions">
+          <button type="submit" class="omni-pill primary" title="Enter — Ask Jarvis in active Space">Ask</button>
+          <button type="button" id="redditSearchBtn" class="omni-pill" title="Tab — Search Reddit">Reddit</button>
+          <button type="button" id="webSearchBtn" class="omni-pill" title="Shift+Enter — Search Google">Web</button>
         </div>
       </form>
+      <div id="omniHints" class="omni-hints">
+        <span>Type to filter cards &amp; Web Memory</span>
+        <span>·</span>
+        <span><kbd>Enter</kbd> Ask Jarvis</span>
+        <span>·</span>
+        <span><kbd>Tab</kbd> Reddit</span>
+        <span>·</span>
+        <span><kbd>Ctrl+V</kbd> anywhere to drop a card</span>
+      </div>
     </section>
 
-    <!-- Masonry Board -->
-    <main class="board-main">
-      <div id="offlineNotice" class="offline-notice hidden"></div>
+    <!-- Live Open Chrome Tabs Strip (only shown when web tabs are open) -->
+    <section id="liveTabsStrip" class="live-tabs-strip hidden" aria-label="Currently open tabs">
+      <div class="live-tabs-label">
+        <span class="dot accent"></span>
+        <span id="liveTabsHeading">Currently Open</span>
+      </div>
+      <div id="liveTabsList" class="live-tabs-list"></div>
+      <button id="synthesizeStripBtn" class="btn synthesize-btn" title="Collapse open tabs into one Brief card & chat">
+        Synthesize
+      </button>
+    </section>
+
+    <!-- Offline / Toast Notice -->
+    <div id="noticeBar" class="notice-bar hidden"></div>
+
+    <!-- Living Masonry Gallery -->
+    <main class="gallery-main">
+      <!-- Web Memory instant search results (when typing a query) -->
+      <section id="memoryBand" class="memory-band hidden">
+        <div class="band-heading">From Web Memory</div>
+        <div id="memoryResults" class="memory-grid"></div>
+      </section>
+
       <div id="masonryGrid" class="masonry"></div>
+
       <div id="emptyBoard" class="empty-board hidden">
-        <h2>Your Jarvis Space Board</h2>
-        <p>Pin Reddit threads, articles, or quick notes here—or use the Omnibar above to ask Jarvis with your local project context.</p>
+        <div class="empty-glyph serif">✦</div>
+        <h2>Your quiet space on the web</h2>
+        <p>Save Reddit threads from the Side Panel, paste any link with <kbd>Ctrl+V</kbd>, or drop a quick checklist here.</p>
         <div class="empty-actions">
-          <button id="emptyNoteBtn" class="btn btn-primary">Create First Note</button>
+          <button id="emptyNoteBtn" class="btn btn-primary">New Note</button>
           <button id="emptySpaceBtn" class="btn">New Space</button>
         </div>
       </div>
     </main>
 
-    <!-- Bottom-Right Quiet Tabs Pill -->
-    <button id="tabsPill" class="tabs-pill" title="Open Side Panel to fold open tabs">
-      <span class="pill-dot accent"></span>
-      <span id="tabsCount">0 open tabs</span>
-    </button>
+    <!-- Single Serene Bottom-Center Floating Dock -->
+    <div class="floating-dock">
+      <button id="openPanelBtn" class="dock-btn primary">✦ Ask Jarvis</button>
+      <button id="tidyTabsBtn" class="dock-btn">Tidy <span id="tidyCount">0</span> Tabs</button>
+    </div>
   </div>
 
   <!-- Create Space Modal -->
@@ -67,10 +99,10 @@
     <div class="modal-card">
       <div class="modal-head">
         <strong>New Space</strong>
-        <button class="btn btn-ghost" data-close="spaceModal">✕</button>
+        <button class="btn btn-ghost icon-x" data-close="spaceModal">✕</button>
       </div>
       <label class="field">
-        <span>Space Name</span>
+        <span>Name</span>
         <input id="spaceNameInput" type="text" placeholder="e.g. Jarvis App, Local AI, Hardware" />
       </label>
       <label class="field">
@@ -88,33 +120,33 @@
   <div id="noteModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <strong>New Board Card</strong>
-        <button class="btn btn-ghost" data-close="noteModal">✕</button>
+        <strong>New Note or Checklist</strong>
+        <button class="btn btn-ghost icon-x" data-close="noteModal">✕</button>
       </div>
       <label class="field">
         <span>Title</span>
-        <input id="noteTitleInput" type="text" placeholder="e.g. 32GB RAM Upgrade Checklist" />
+        <input id="noteTitleInput" type="text" placeholder="e.g. 32GB Upgrade Plan" />
       </label>
       <label class="field">
-        <span>Notes (Markdown supported)</span>
-        <textarea id="noteBodyInput" rows="5" placeholder="- Verify DDR5 spec&#10;- Test MoE offload"></textarea>
+        <span>Body (use "- [ ] item" for live clickable checkboxes)</span>
+        <textarea id="noteBodyInput" rows="5" placeholder="- [x] Enable Jarvis Chrome bridge&#10;- [ ] Benchmark 20B-35B MoE models"></textarea>
       </label>
       <div class="modal-foot">
         <button class="btn" data-close="noteModal">Cancel</button>
-        <button id="saveNoteBtn" class="btn btn-primary">Pin to Board</button>
+        <button id="saveNoteBtn" class="btn btn-primary">Save to Board</button>
       </div>
     </div>
   </div>
 
-  <!-- Fold Session Modal -->
+  <!-- Tidy / Fold Session Modal -->
   <div id="foldModal" class="modal-backdrop hidden">
     <div class="modal-card fold-modal-card">
       <div class="modal-head">
         <div>
-          <strong>Fold Open Tabs into Workspace</strong>
-          <div class="modal-sub">Collapse research tabs into a single Board card, synthesis chat, and Web Memory.</div>
+          <strong>Tidy Open Tabs into a Brief</strong>
+          <div class="modal-sub">Collapse your research tabs into one calm Board card, a synthesis chat, and Web Memory.</div>
         </div>
-        <button class="btn btn-ghost" data-close="foldModal">✕</button>
+        <button class="btn btn-ghost icon-x" data-close="foldModal">✕</button>
       </div>
       <div class="fold-grid">
         <div class="fold-col">
@@ -122,36 +154,36 @@
           <div id="foldTabsList" class="fold-tabs-list"></div>
           <label class="check-row">
             <input id="foldCloseTabs" type="checkbox" checked />
-            <span>Close folded tabs after synthesis</span>
+            <span>Close tidied tabs after synthesis</span>
           </label>
         </div>
         <div class="fold-col">
-          <div class="fold-col-title">Destination &amp; Output</div>
+          <div class="fold-col-title">Save To</div>
           <label class="field">
             <span>Space</span>
             <select id="foldSpaceSelect"></select>
           </label>
           <label class="check-row">
             <input id="foldCreateCard" type="checkbox" checked />
-            <span>Create Board Card</span>
+            <span>Create Research Brief card</span>
           </label>
           <label class="check-row">
             <input id="foldStartChat" type="checkbox" checked />
-            <span>Start Synthesis Chat</span>
+            <span>Open synthesis chat in Side Panel</span>
           </label>
           <label class="check-row">
             <input id="foldIndexMem" type="checkbox" checked />
-            <span>Index in Web Memory</span>
+            <span>Save to searchable Web Memory</span>
           </label>
           <div class="security-note">
-            Untrusted web content isolated · Read-only synthesis
+            Processed locally · Read-only web isolation enforced
           </div>
         </div>
       </div>
       <div class="modal-foot">
         <span id="foldStatusMsg" class="fold-status"></span>
         <button class="btn" data-close="foldModal">Cancel</button>
-        <button id="runFoldBtn" class="btn btn-primary">Fold &amp; Synthesize</button>
+        <button id="runFoldBtn" class="btn btn-primary">Synthesize</button>
       </div>
     </div>
   </div>

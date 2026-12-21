@@ -3,105 +3,105 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Jarvis Side Panel</title>
+  <title>Jarvis</title>
   <link rel="stylesheet" href="../shared/tokens.css" />
   <link rel="stylesheet" href="sidepanel.css" />
 </head>
 <body>
-  <div class="shell">
-    <!-- Top Header -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <span class="brand-dot"></span>
+  <div class="companion-shell">
+    <!-- Single Ultra-Clean 46px Header (No Stacked Toolbars!) -->
+    <header class="header">
+      <div class="header-left">
+        <span id="statusOrb" class="orb offline" title="Jarvis status"></span>
         <span class="brand">Jarvis</span>
-        <select id="spaceSelect" class="space-select" title="Active Space (links local project Knowledge)"></select>
+        <select id="spaceSelect" class="space-pill-select" title="Active Space (links local project files)"></select>
       </div>
-      <div class="topbar-right">
-        <span id="statusPill" class="pill" title="Jarvis bridge status">
-          <span class="pill-dot offline" id="statusDot"></span>
-          <span id="statusText">Offline</span>
-        </span>
-        <button id="newChatBtn" class="btn btn-ghost icon-btn" title="New conversation">+</button>
-        <button id="settingsBtn" class="btn btn-ghost icon-btn" title="Bridge pairing & settings">⚙</button>
+      <div class="header-right">
+        <button id="historyBtn" class="icon-btn" title="Recent conversations (Chrome + Jarvis Desktop)">◷</button>
+        <button id="newChatBtn" class="icon-btn" title="New chat">+</button>
+        <button id="menuBtn" class="icon-btn" title="Mode &amp; Pairing settings">⋯</button>
       </div>
     </header>
 
-    <!-- Fold / Pin Action Strip -->
-    <div class="action-strip">
-      <button id="foldBtn" class="btn btn-primary" title="Fold active tab or selection into chat (Ctrl+Shift+F)">
-        ← Fold Page
-      </button>
-      <button id="pinBtn" class="btn" title="Pin active tab to your Jarvis Space Board">
-        Pin to Board
-      </button>
-      <button id="liveToggleBtn" class="btn toggle-btn" title="Automatically include active tab when sending">
-        <span class="pill-dot" id="liveDot"></span>
-        Live Page
-      </button>
-      <select id="modeSelect" class="mode-select" title="Thinking depth">
-        <option value="fast">Quick</option>
-        <option value="thinking">Deep</option>
-      </select>
-    </div>
+    <!-- Shared Conversation History Popover -->
+    <section id="historyPanel" class="popover-panel hidden">
+      <div class="popover-head">
+        <strong>Recent Conversations</strong>
+        <button id="closeHistoryBtn" class="icon-btn sm">✕</button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+    </section>
 
-    <!-- Settings / Pairing Drawer -->
-    <section id="settingsPanel" class="settings-panel hidden">
-      <div class="settings-head">
-        <strong>Pair Chrome with Local Jarvis</strong>
-        <button id="closeSettingsBtn" class="btn btn-ghost icon-btn">✕</button>
+    <!-- More / Settings Popover (Deep mode + Bridge Pairing tucked cleanly away) -->
+    <section id="menuPanel" class="popover-panel hidden">
+      <div class="popover-head">
+        <strong>Preferences &amp; Connection</strong>
+        <button id="closeMenuBtn" class="icon-btn sm">✕</button>
       </div>
-      <p class="settings-hint">
-        Run this in your Jarvis folder to generate a token locked strictly to this Chrome extension ID:
-      </p>
-      <div class="cmd-row">
-        <code id="pairCmd" class="mono cmd-code"></code>
-        <button id="copyCmdBtn" class="btn">Copy</button>
+
+      <div class="pref-row">
+        <div>
+          <div class="pref-title">Thinking Depth</div>
+          <div class="pref-sub">Quick for fast answers, Deep for multi-step reasoning</div>
+        </div>
+        <div class="seg-toggle">
+          <button id="modeFastBtn" class="seg-btn active">Quick</button>
+          <button id="modeDeepBtn" class="seg-btn">Deep</button>
+        </div>
       </div>
-      <div class="form-grid">
-        <label>
-          <span>Bridge Port</span>
-          <input id="portInput" type="number" min="1024" max="65535" value="17420" />
-        </label>
-        <label>
-          <span>Bearer Token</span>
-          <input id="tokenInput" type="password" placeholder="Paste token from jarvis bridge pair" />
-        </label>
-      </div>
-      <div class="settings-actions">
-        <button id="saveSettingsBtn" class="btn btn-primary">Save & Connect</button>
-        <span id="settingsMsg" class="settings-msg"></span>
+
+      <div class="divider"></div>
+
+      <div class="pair-section">
+        <div class="pref-title">Local Jarvis Connection</div>
+        <div class="pref-sub">Status: <span id="connDetailText">Checking…</span></div>
+        <div class="cmd-row">
+          <code id="pairCmd" class="mono cmd-code"></code>
+          <button id="copyCmdBtn" class="btn sm-btn">Copy</button>
+        </div>
+        <div class="pair-inputs">
+          <input id="portInput" type="number" min="1024" max="65535" value="17420" title="Bridge Port" />
+          <input id="tokenInput" type="password" placeholder="Paste pairing token" />
+        </div>
+        <div class="pair-foot">
+          <button id="saveSettingsBtn" class="btn btn-primary sm-btn">Save &amp; Connect</button>
+          <span id="settingsMsg" class="pref-sub"></span>
+        </div>
       </div>
     </section>
 
-    <!-- Status Banner -->
-    <div id="toastBanner" class="toast hidden"></div>
+    <!-- Subtle Floating Toast -->
+    <div id="toast" class="toast hidden"></div>
 
-    <!-- Chat Stream -->
+    <!-- Breathable Unboxed Editorial Chat Stream -->
     <main id="chatStream" class="chat-stream">
-      <div id="emptyState" class="empty-state">
-        <div class="empty-title">Unfold ↔ Fold Workspace</div>
-        <p class="empty-sub">
-          Click <strong>← Fold Page</strong> (or press <code class="mono">Ctrl+Shift+F</code>) to pull the current Reddit thread, article, or highlighted comment into Jarvis—grounded in your active Space's local files.
+      <div id="welcomeView" class="welcome-view">
+        <div class="welcome-orb">✦</div>
+        <h2 id="welcomeTitle" class="welcome-title">What are we working on?</h2>
+        <p id="welcomeSub" class="welcome-sub">
+          Jarvis follows your active tab and pairs it with your active Space's local files.
         </p>
-        <div class="starter-row">
-          <button class="btn starter-chip" data-prompt="Summarize the key takeaways and gotchas from this page for my project.">Summarize for my project</button>
-          <button class="btn starter-chip" data-prompt="Distill this Reddit thread: consensus, strongest counterpoints, and what is worth acting on.">Distill Reddit thread</button>
-        </div>
+        <div id="lensRow" class="lens-row"></div>
       </div>
     </main>
 
-    <!-- Composer Dock -->
-    <footer class="composer-dock">
-      <div id="chipsRow" class="chips-row hidden"></div>
-      <div class="composer-box">
-        <textarea id="promptInput" rows="2" placeholder="Ask about folded pages + your local Space files… (Enter to send)"></textarea>
-        <div class="composer-foot">
-          <span id="phaseLabel" class="phase-label">Read-only · Web content isolated</span>
-          <div class="composer-btns">
-            <button id="stopBtn" class="btn hidden">Stop</button>
-            <button id="sendBtn" class="btn btn-primary">Send</button>
-          </div>
+    <!-- Unified Smart Composer (ALL page context lives cleanly right here) -->
+    <footer class="composer-wrap">
+      <div class="composer-card">
+        <!-- Active Page Context Strip -->
+        <div class="composer-top">
+          <div id="contextStrip" class="context-strip"></div>
+          <button id="saveBoardBtn" class="save-link" title="Save active page to your Jarvis Board">Save</button>
         </div>
+
+        <!-- Input + Circular Send -->
+        <div class="composer-input-row">
+          <textarea id="promptInput" rows="1" placeholder="Ask Jarvis anything…"></textarea>
+          <button id="stopBtn" class="send-circle stop hidden" title="Stop">■</button>
+          <button id="sendBtn" class="send-circle" title="Send (Enter)">↑</button>
+        </div>
+
+        <div id="phaseNote" class="phase-note hidden"></div>
       </div>
     </footer>
   </div>

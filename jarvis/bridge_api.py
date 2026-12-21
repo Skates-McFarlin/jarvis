@@ -170,44 +170,63 @@ def _format_folded_attachments(folded_pages: Any) -> list[dict[str, str]]:
     return result
 
 
-def _gather_space_knowledge(config: Config, prompt: str, space: dict[str, Any] | None) -> list[dict[str, str]]:
-    """Optionally attach top matching local Knowledge passages so folded web pages fuse with local project files."""
+def _gather_space_knowledge(state: State, prompt: str, space: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Attach top matching local Knowledge passages (and Space folder overview if unindexed) alongside folded web pages."""
     if not prompt.strip():
         return []
+    passages: list[str] = []
+    space_folders = [Path(p).resolve() for p in (space.get("folders") or ()) if p and Path(p).is_dir()] if space else []
+    space_name = space["name"] if space else state.project
+
+    # 1. Query Jarvis's indexed Knowledge store (hybrid keyword + vector search)
     try:
         from .knowledge import Knowledge
-        roots: list[Path] = []
-        if space and space.get("folders"):
-            for raw in space["folders"]:
-                candidate = Path(raw)
-                if candidate.is_dir():
-                    roots.append(candidate)
-        if not roots and config.knowledge_root and Path(config.knowledge_root).is_dir():
-            roots.append(Path(config.knowledge_root))
-        if not roots:
-            return []
-        passages: list[str] = []
-        for root in roots[:3]:
-            kb = Knowledge(config.state_dir, root)
-            hits = kb.search(prompt, limit=3)
-            for hit in hits:
-                path_label = hit.get("path") or "file"
-                loc = hit.get("location") or ""
-                excerpt = str(hit.get("text") or "").strip()[:1400]
-                if excerpt:
-                    passages.append(f"### {path_label} ({loc})\n{excerpt}")
-            if len(passages) >= 4:
-                break
-        if not passages:
-            return []
-        space_name = space["name"] if space else config.project
-        return [{
-            "name": f"Local Space Context ({space_name})",
-            "text": "\n\n".join(passages[:4]),
-        }]
+
+        kb = Knowledge(state)
+        with state.transaction("BEGIN") as db:
+            if kb.has_documents(db):
+                hits = kb.search(db, prompt, limit=6)
+                roots = kb.evidence_roots(db) if hits else {}
+                for hit in hits:
+                    path_label = str(hit.get("path") or "file")
+                    # If the Space has linked folders, prefer hits inside those folders when roots are known.
+                    if space_folders and roots:
+                        label, _, inner = ("", "", path_label) if "" in roots else path_label.partition("/")
+                        root_dir = roots.get(label)
+                        if root_dir is not None:
+                            resolved_root = Path(root_dir).resolve()
+                            if not any(resolved_root == sf or resolved_root.is_relative_to(sf) for sf in space_folders):
+                                continue
+                    loc = str(hit.get("location") or "")
+                    excerpt = str(hit.get("text") or "").strip()[:1400]
+                    if excerpt:
+                        passages.append(f"### {path_label}" + (f" ({loc})" if loc else "") + f"\n{excerpt}")
+                    if len(passages) >= 4:
+                        break
     except Exception:
-        # Knowledge search is best-effort enrichment; never block chat if not indexed yet.
+        pass
+
+    # 2. Fallback: if the Space links a local folder that isn't indexed in Knowledge yet,
+    # include a concise excerpt of its README/CLAUDE/AGENTS overview so Jarvis still knows the project.
+    if not passages and space_folders:
+        for folder in space_folders[:2]:
+            for doc_name in ("CLAUDE.md", "AGENTS.md", "README.md"):
+                doc_path = folder / doc_name
+                if doc_path.is_file():
+                    try:
+                        snippet = doc_path.read_text(encoding="utf-8", errors="replace").strip()[:2200]
+                    except OSError:
+                        continue
+                    if snippet:
+                        passages.append(f"### {folder.name}/{doc_name}\n{snippet}")
+                        break
+
+    if not passages:
         return []
+    return [{
+        "name": f"Local Space Context ({space_name})",
+        "text": "\n\n".join(passages[:4]),
+    }]
 
 
 class BridgeServer:
@@ -701,7 +720,7 @@ class BridgeServer:
                         }]
 
                 if body.get("use_space_knowledge", True):
-                    folded.extend(_gather_space_knowledge(server_ref.config, prompt, space))
+                    folded.extend(_gather_space_knowledge(server_ref.state, prompt, space))
 
                 events: Queue[tuple[str, dict[str, Any]] | None] = Queue()
 
