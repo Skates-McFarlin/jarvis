@@ -330,6 +330,8 @@ class QtRuntimeAdapter(QObject):
         max_steps: int = 24,
         bridge_server: Any = None,
         enable_vision: bool = True,
+        existing_agent: Any = None,
+        keep_alive: bool = False,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
@@ -344,6 +346,8 @@ class QtRuntimeAdapter(QObject):
             max_steps=max_steps,
             bridge_server=bridge_server,
             enable_vision=enable_vision,
+            existing_agent=existing_agent,
+            keep_alive=keep_alive,
             turn_id=turn_id,
             run_id=run_id,
         )

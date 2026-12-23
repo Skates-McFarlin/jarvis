@@ -100,14 +100,23 @@ Item {
                     spacing: 8
                     SmallButton {
                         visible: !WorkspaceVM.codeEditActive
-                        text: "Run agent"
+                        text: WorkspaceVM.codingSessionTurns > 0 ? "Send follow-up" : "Run agent"
                         tone: "primary"
-                        onClicked: WorkspaceVM.startCodingAgent(codeGoal.text)
+                        onClicked: {
+                            if (WorkspaceVM.startCodingAgent(codeGoal.text)) {
+                                codeGoal.text = ""
+                            }
+                        }
                     }
                     SmallButton {
-                        visible: !WorkspaceVM.codeEditActive
+                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.codingSessionTurns === 0
                         text: "Classic diff"
                         onClicked: WorkspaceVM.startCodeEdit(codeGoal.text)
+                    }
+                    SmallButton {
+                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.codingSessionTurns > 0
+                        text: "New session"
+                        onClicked: WorkspaceVM.resetCodingAgent()
                     }
                     SmallButton {
                         visible: !WorkspaceVM.codeEditActive && WorkspaceVM.canUndoCodeEdit

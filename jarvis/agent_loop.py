@@ -12,6 +12,7 @@ Design invariants:
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import stop_hooks
-from .agent_shell import DEFAULT_SHELL_TIMEOUT, classify_command, run_shell_command
+from .agent_shell import BackgroundProcessManager, DEFAULT_SHELL_TIMEOUT, classify_command, run_shell_command
 from .cancellation import check_turn
 from .config import Config, JarvisError
 from .context_budget import (
@@ -37,7 +38,8 @@ from .request_dump import request_scope
 from .runtime import Llama, Runtime, fit_config, merge_consecutive_user, pause_turn_limit
 from .state import State
 from .taint import Approval, ConfirmRequest, Taint, describe
-from .tool_models import completed_native_batch
+from .tool_models import NATIVE_FALLBACK_ERRORS, completed_native_batch
+from .tool_repair import load as repair_load_json
 from .tool_schema import ToolError
 from .web_route import public_queries, screen_queries
 from .web_search import WebSearch, resolve_provider
@@ -69,8 +71,21 @@ AGENT_READ_ONLY_TOOLS = frozenset({
     "inspect_screen",
     "list_browser_tabs",
     "inspect_browser_tab",
+    "check_background_process",
 })
 AGENT_MUTATING_TOOLS = frozenset({"edit_file", "write_file", "delete_file"})
+_VISUAL_CUE_RE = re.compile(r"\b(?:screen|screenshot|window|visual|layout|ui|render|looks?|overlap|clipping|css)\b", re.I)
+
+_AGENT_ENVELOPE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "description": "Tool name to invoke, or 'final' to answer the user."},
+        "arguments": {"type": "object", "additionalProperties": True},
+        "response": {"type": "string", "description": "Final answer to the user when action is 'final'."},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
 
 
 @dataclass
@@ -96,17 +111,19 @@ def _builtin_tool_schemas(
     enable_knowledge: bool,
     enable_vision: bool,
     enable_chrome_dev: bool = False,
+    compact_tools: bool = False,
+    has_bg_processes: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build native OpenAI/llama.cpp function schemas for the active permission tier."""
+    """Build concise native OpenAI/llama.cpp function schemas pruned to the active capabilities."""
     defs: list[dict[str, Any]] = [
         {
             "type": "function",
             "function": {
                 "name": "list_dir",
-                "description": "List direct files and folders in a workspace directory (read-only).",
+                "description": "List direct files/folders in a workspace directory.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"path": {"type": "string", "description": "Relative directory path (default '.')."}},
+                    "properties": {"path": {"type": "string"}},
                 },
             },
         },
@@ -114,12 +131,12 @@ def _builtin_tool_schemas(
             "type": "function",
             "function": {
                 "name": "find_files",
-                "description": "Find files matching a glob pattern such as '**/test_*.py' or 'src/**/*.ts' (read-only).",
+                "description": "Find workspace files matching a glob pattern (e.g. '**/test_*.py').",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "pattern": {"type": "string", "description": "Glob pattern to match."},
-                        "path": {"type": "string", "description": "Relative start folder (default '.')."},
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     },
                     "required": ["pattern"],
@@ -130,14 +147,14 @@ def _builtin_tool_schemas(
             "type": "function",
             "function": {
                 "name": "grep_search",
-                "description": "Fast ripgrep/text search across workspace source files, ignoring case (read-only).",
+                "description": "Fast ripgrep/text search across workspace files (case-insensitive).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "Literal text or regex to search for."},
-                        "path": {"type": "string", "description": "Relative folder or file (default '.')."},
-                        "regex": {"type": "boolean", "description": "Treat query as regex (default false)."},
-                        "glob": {"type": "string", "description": "Optional file filter glob such as '*.py'."},
+                        "query": {"type": "string"},
+                        "path": {"type": "string"},
+                        "regex": {"type": "boolean"},
+                        "glob": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 60},
                     },
                     "required": ["query"],
@@ -148,10 +165,10 @@ def _builtin_tool_schemas(
             "type": "function",
             "function": {
                 "name": "list_symbols",
-                "description": "Return AST/structural outline of classes, functions, methods, or headings with line numbers (read-only).",
+                "description": "AST/structural outline of classes, functions, methods, or headings with line numbers.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"path": {"type": "string", "description": "Relative path to the file."}},
+                    "properties": {"path": {"type": "string"}},
                     "required": ["path"],
                 },
             },
@@ -160,72 +177,77 @@ def _builtin_tool_schemas(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read numbered lines from a workspace file. Always read lines before editing them (read-only).",
+                "description": "Read numbered lines from a workspace file. Read lines before editing them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Relative file path."},
-                        "start": {"type": "integer", "minimum": 1, "description": "1-based start line (default 1)."},
-                        "count": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Line count (default 160)."},
+                        "path": {"type": "string"},
+                        "start": {"type": "integer", "minimum": 1},
+                        "count": {"type": "integer", "minimum": 1, "maximum": 200},
                     },
                     "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "git_status",
-                "description": "Show staged, unstaged, and untracked files in the workspace Git repository (read-only).",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "git_diff",
-                "description": "Show staged and working tree Git diff for one file (read-only).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string", "description": "Relative file path."}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "git_log",
-                "description": "Show recent Git commit history for the repository or one file (read-only).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                        "path": {"type": "string", "description": "Optional relative file path."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "run_command",
-                "description": (
-                    "Run a read-only inspection command (git log/show/blame, version checks, rg) in the workspace."
-                    if permission_mode == "plan"
-                    else "Run a shell, test, lint, build, or git command in the workspace. Mutating commands require user approval."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string", "description": "Shell command to execute."},
-                        "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 180},
-                    },
-                    "required": ["command"],
                 },
             },
         },
     ]
+
+    if not compact_tools:
+        defs.extend([
+            {
+                "type": "function",
+                "function": {
+                    "name": "git_status",
+                    "description": "Show staged, unstaged, and untracked Git files.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "git_diff",
+                    "description": "Show staged and working tree Git diff for one file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "git_log",
+                    "description": "Show recent Git commit history.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                            "path": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        ])
+
+    defs.append({
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": (
+                "Run a read-only inspection command (git status/diff/log/show, version checks, rg)."
+                if permission_mode == "plan"
+                else "Run a shell, test, lint, build, or git command in the workspace."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 180},
+                },
+                "required": ["command"],
+            },
+        },
+    })
 
     if permission_mode != "plan":
         defs.extend([
@@ -233,14 +255,16 @@ def _builtin_tool_schemas(
                 "type": "function",
                 "function": {
                     "name": "edit_file",
-                    "description": "Apply a targeted exact-text replacement to a previously read workspace file.",
+                    "description": "Replace text in a read file (exact or unique indentation-normalized match; returns instant syntax check).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Relative file path."},
-                            "before": {"type": "string", "description": "Exact existing text to replace."},
-                            "after": {"type": "string", "description": "Replacement text."},
-                            "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
+                            "path": {"type": "string"},
+                            "before": {"type": "string"},
+                            "after": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
                         },
                         "required": ["path", "before", "after"],
                     },
@@ -250,12 +274,12 @@ def _builtin_tool_schemas(
                 "type": "function",
                 "function": {
                     "name": "write_file",
-                    "description": "Create a new workspace file or overwrite a previously read file.",
+                    "description": "Create a new workspace file or overwrite a read file.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Relative file path."},
-                            "content": {"type": "string", "description": "Full UTF-8 file contents."},
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
                         },
                         "required": ["path", "content"],
                     },
@@ -265,15 +289,54 @@ def _builtin_tool_schemas(
                 "type": "function",
                 "function": {
                     "name": "delete_file",
-                    "description": "Delete a previously read workspace file.",
+                    "description": "Delete a read workspace file.",
                     "parameters": {
                         "type": "object",
-                        "properties": {"path": {"type": "string", "description": "Relative file path."}},
+                        "properties": {"path": {"type": "string"}},
                         "required": ["path"],
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "start_background_process",
+                    "description": "Start a long-running local dev server (e.g. 'npm run dev', 'uvicorn') with approval; returns proc_id.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                },
+            },
         ])
+        if has_bg_processes:
+            defs.extend([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "check_background_process",
+                        "description": "Read status and recent log output of a managed background process.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"proc_id": {"type": "string"}},
+                            "required": ["proc_id"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "stop_background_process",
+                        "description": "Stop a managed background process and reap its process tree.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"proc_id": {"type": "string"}},
+                            "required": ["proc_id"],
+                        },
+                    },
+                },
+            ])
 
     if enable_web:
         defs.append({
@@ -407,6 +470,8 @@ class CodingAgent:
         self.mode = mode if mode in config.modes else "fast"
         self.on_event = on_event
         self.taint = Taint()
+        self.bg_processes = BackgroundProcessManager()
+        self._last_prompt = ""
 
         if mcp is not None:
             self.mcp: McpManager | None = mcp
@@ -431,6 +496,7 @@ class CodingAgent:
         self.compactions = 0
 
     def close(self) -> None:
+        self.bg_processes.stop_all()
         if self._owns_mcp and self.mcp is not None:
             self.mcp.close()
 
@@ -495,13 +561,35 @@ class CodingAgent:
             cancel=self.cancel,
         )
 
+    def _should_expose_chrome(self) -> bool:
+        if self.browser_inspector is None:
+            return False
+        if hasattr(self.browser_inspector, "is_connected"):
+            try:
+                return bool(self.browser_inspector.is_connected())
+            except Exception:
+                return False
+        return True
+
+    def _should_expose_vision(self) -> bool:
+        if self.inspect_screen_cb is None:
+            return False
+        profile = getattr(self.runtime, "active_model_profile", None)
+        if profile is not None and hasattr(profile, "effective_capabilities") and profile.effective_capabilities().vision:
+            return True
+        if getattr(self.runtime, "supports_vision", False):
+            return True
+        return bool(_VISUAL_CUE_RE.search(self._last_prompt))
+
     def _active_tool_definitions(self) -> list[dict[str, Any]]:
         defs = _builtin_tool_schemas(
             permission_mode=self.permission_mode,
             enable_web=self.enable_web,
             enable_knowledge=self._has_knowledge,
-            enable_vision=self.inspect_screen_cb is not None,
-            enable_chrome_dev=self.browser_inspector is not None,
+            enable_vision=self._should_expose_vision(),
+            enable_chrome_dev=self._should_expose_chrome(),
+            compact_tools=(int(getattr(self.config, "context", 24576) or 24576) <= 16384),
+            has_bg_processes=bool(self.bg_processes.list_processes()),
         )
         if self._mcp_defs:
             defs.extend(self._mcp_defs)
@@ -598,11 +686,15 @@ class CodingAgent:
             if self.permission_mode == "plan":
                 raise ToolError("plan_mode", "Plan mode is active; file modifications are disabled.")
             if name == "edit_file":
+                start_raw = args.get("start_line")
+                end_raw = args.get("end_line")
                 op, diff_text = self.workspace.preview_edit(
                     str(args["path"]),
                     str(args["before"]),
                     str(args["after"]),
                     replace_all=bool(args.get("replace_all", False)),
+                    start_line=int(start_raw) if isinstance(start_raw, int) and not isinstance(start_raw, bool) else None,
+                    end_line=int(end_raw) if isinstance(end_raw, int) and not isinstance(end_raw, bool) else None,
                 )
                 if self.permission_mode == "ask":
                     self._require_approval("edit_file", f"Edit {op.path}", diff_text)
@@ -636,6 +728,32 @@ class CodingAgent:
                 self._require_approval("run_command", f"Run shell command ({risk})", f"cwd: {self.workspace.folder.root}\n$ {command}\n\n{reason}")
             self.taint.mark("tool")
             return run_shell_command(command, self.workspace.folder.root, self.cancel, timeout=timeout), "tool_output"
+
+        # 3b. Managed background dev-server processes
+        if name == "start_background_process":
+            if self.permission_mode == "plan":
+                raise ToolError("plan_mode", "Plan mode blocks starting background processes.")
+            command = str(args.get("command") or "")
+            risk, reason = classify_command(command)
+            if risk == "blocked":
+                raise ToolError("command_blocked", reason)
+            self._require_approval(
+                "start_background_process",
+                "Start background process",
+                f"cwd: {self.workspace.folder.root}\n$ {command}\n\nProcess will be terminated automatically when the session closes.",
+            )
+            self.taint.mark("tool")
+            return self.bg_processes.start(command, self.workspace.folder.root), "tool_output"
+
+        if name == "check_background_process":
+            proc_id = str(args.get("proc_id") or "").strip()
+            return self.bg_processes.status(proc_id), "tool_output"
+
+        if name == "stop_background_process":
+            if self.permission_mode == "plan":
+                raise ToolError("plan_mode", "Plan mode blocks stopping background processes.")
+            proc_id = str(args.get("proc_id") or "").strip()
+            return self.bg_processes.stop(proc_id), "tool_output"
 
         # 4. Web search
         if name == "web_search":
@@ -812,6 +930,59 @@ class CodingAgent:
             return False, checks, "\n\n".join(failed_blocks)
         return True, checks, ""
 
+    def _generate_envelope_step(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        active_mode,
+    ) -> tuple[bool, str, list[tuple[str, str, str, dict[str, Any]]]]:
+        """Fallback JSON-envelope step for Ollama or models with unreliable native tool_calls.
+
+        Returns (is_final, final_text, parsed_batch).
+        """
+        catalog = "\n".join(
+            f"- {t['function']['name']}: {t['function'].get('description', '')}"
+            for t in tools
+        )
+        env_msgs = [
+            *messages,
+            {
+                "role": "user",
+                "content": (
+                    "Respond with ONE JSON object: either "
+                    '{"action":"<tool_name>","arguments":{...}} to invoke a tool, or '
+                    '{"action":"final","response":"<your answer>"} when finished.\n'
+                    f"Available tools:\n{catalog}"
+                ),
+            },
+        ]
+        with request_scope("agent_step_envelope"):
+            env_reply = self.runtime.generate(
+                env_msgs,
+                self.mode,
+                active_mode,
+                envelope=_AGENT_ENVELOPE_SCHEMA,
+                cancel=self.cancel,
+            )
+        if env_reply.canceled:
+            raise ToolError("canceled", "Coding agent canceled.")
+        if not env_reply.usable:
+            raise ToolError("incomplete_proposal", "The model did not complete its JSON tool envelope.")
+        obj = repair_load_json(env_reply.text)
+        if not isinstance(obj, dict) or not isinstance(obj.get("action"), str):
+            raise ToolError("invalid_proposal", "Expected a JSON object with an 'action' string.")
+        action = obj["action"].strip()
+        if action in {"final", "none", ""}:
+            return True, str(obj.get("response") or "").strip(), []
+        raw_args_obj = obj.get("arguments")
+        if raw_args_obj is None:
+            raw_args_obj = {}
+        if not isinstance(raw_args_obj, dict):
+            raise ToolError("invalid_arguments", "Envelope 'arguments' must be a JSON object.")
+        raw_json = json.dumps(raw_args_obj, ensure_ascii=False)
+        cid = f"env_{len(messages)}"
+        return False, "", [(cid, action, raw_json, raw_args_obj)]
+
     def run(
         self,
         prompt: str,
@@ -822,8 +993,9 @@ class CodingAgent:
         if not prompt or not prompt.strip():
             raise JarvisError("Provide a nonempty request.")
         started = time.monotonic()
+        self._last_prompt = prompt.strip()
         self._refresh_mcp_tools()
-        self.messages.append({"role": "user", "content": prompt.strip()})
+        self.messages.append({"role": "user", "content": self._last_prompt})
 
         start_modified_count = len(self.workspace.modified_paths)
         recorded_calls: list[dict[str, Any]] = []
@@ -831,9 +1003,7 @@ class CodingAgent:
         verified = True
         fix_rounds_used = 0
         final_text = ""
-
-        if not isinstance(self.runtime, Llama):
-            raise ToolError("unsupported_mode", "Unified native CodingAgent currently requires the llama.cpp backend.")
+        use_native = isinstance(self.runtime, Llama)
 
         for step_idx in range(self.max_steps):
             check_turn(self.cancel)
@@ -848,32 +1018,75 @@ class CodingAgent:
 
             assert_messages_isolated(self.messages)
             self._emit({"type": "step", "step": step_idx + 1, "max_steps": self.max_steps})
-            with request_scope("agent_step"):
-                reply = self.runtime.generate(
-                    self.messages,
-                    self.mode,
-                    active_mode,
-                    tools=tools,
-                    parallel_tool_calls=True,
-                    cancel=self.cancel,
-                )
-            if reply.canceled:
-                return AgentTurnResult(
-                    text=reply.text,
-                    steps=step_idx + 1,
-                    tool_calls=recorded_calls,
-                    modified_files=list(self.workspace.modified_paths[start_modified_count:]),
-                    checks=last_checks,
-                    verified=False,
-                    taint_sources=tuple(sorted(self.taint.sources)),
-                    compactions=self.compactions,
-                    elapsed_ms=round((time.monotonic() - started) * 1000, 2),
-                    canceled=True,
+
+            is_final = False
+            reply_text = ""
+            parsed_batch: list[tuple[str, str, str, dict[str, Any]]] = []
+            streamed_live = False
+
+            if use_native:
+                def _stream_delta(chunk: str) -> None:
+                    nonlocal streamed_live
+                    if chunk:
+                        streamed_live = True
+                        if on_text is not None:
+                            on_text(chunk)
+
+                with request_scope("agent_step"):
+                    reply = self.runtime.generate(
+                        self.messages,
+                        self.mode,
+                        active_mode,
+                        on_text=_stream_delta if on_text is not None else None,
+                        tools=tools,
+                        parallel_tool_calls=True,
+                        cancel=self.cancel,
+                    )
+                if reply.canceled:
+                    return AgentTurnResult(
+                        text=reply.text,
+                        steps=step_idx + 1,
+                        tool_calls=recorded_calls,
+                        modified_files=list(self.workspace.modified_paths[start_modified_count:]),
+                        checks=last_checks,
+                        verified=False,
+                        taint_sources=tuple(sorted(self.taint.sources)),
+                        compactions=self.compactions,
+                        elapsed_ms=round((time.monotonic() - started) * 1000, 2),
+                        canceled=True,
+                    )
+
+                if not reply.tool_calls and reply.finish_reason in {"stop", "eos"}:
+                    is_final = True
+                    reply_text = reply.text
+                else:
+                    try:
+                        raw_calls = completed_native_batch(reply, max_calls=4)
+                        for call_id, fn_name, raw_args in raw_calls:
+                            try:
+                                parsed = repair_load_json(raw_args) if raw_args.strip() else {}
+                            except ToolError as exc:
+                                parsed = {"__parse_error__": f"Invalid JSON arguments: {exc}"}
+                            if not isinstance(parsed, dict):
+                                parsed = {"__parse_error__": "Tool arguments must be a JSON object."}
+                            parsed_batch.append((call_id, fn_name, raw_args, parsed))
+                        reply_text = reply.text or ""
+                    except ToolError as native_exc:
+                        if native_exc.code not in NATIVE_FALLBACK_ERRORS:
+                            raise
+                        self._emit({"type": "fallback_envelope", "reason": native_exc.code})
+                        is_final, reply_text, parsed_batch = self._generate_envelope_step(
+                            self.messages, tools, active_mode
+                        )
+            else:
+                # Non-Llama backend (e.g. Ollama): run directly through JSON envelope mode.
+                is_final, reply_text, parsed_batch = self._generate_envelope_step(
+                    self.messages, tools, active_mode
                 )
 
             # Final assistant text response (no tool calls)
-            if not reply.tool_calls and reply.finish_reason in {"stop", "eos"}:
-                self.messages.append({"role": "assistant", "content": reply.text})
+            if is_final:
+                self.messages.append({"role": "assistant", "content": reply_text})
                 touched = list(self.workspace.modified_paths[start_modified_count:])
                 if touched and self.verify_stop_hooks and self.permission_mode != "plan":
                     ok, checks, failure_summary = self._run_stop_hook_verification(touched)
@@ -891,8 +1104,8 @@ class CodingAgent:
                             ),
                         })
                         continue
-                final_text = reply.text
-                if on_text is not None and final_text:
+                final_text = reply_text
+                if on_text is not None and final_text and not streamed_live:
                     on_text(final_text)
                 return AgentTurnResult(
                     text=final_text,
@@ -906,18 +1119,6 @@ class CodingAgent:
                     elapsed_ms=round((time.monotonic() - started) * 1000, 2),
                 )
 
-            # Parse 1..4 tool calls from this assistant turn
-            raw_calls = completed_native_batch(reply, max_calls=4)
-            parsed_batch: list[tuple[str, str, str, dict[str, Any]]] = []
-            for call_id, fn_name, raw_args in raw_calls:
-                try:
-                    parsed = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError as exc:
-                    parsed = {"__parse_error__": f"Invalid JSON arguments: {exc}"}
-                if not isinstance(parsed, dict):
-                    parsed = {"__parse_error__": "Tool arguments must be a JSON object."}
-                parsed_batch.append((call_id, fn_name, raw_args, parsed))
-
             # Safety invariant: only batch when every call is strictly read-only.
             if len(parsed_batch) > 1 and not all(
                 "__parse_error__" not in parsed and self._is_read_only_call(fn_name, parsed)
@@ -925,18 +1126,27 @@ class CodingAgent:
             ):
                 parsed_batch = parsed_batch[:1]
 
-            self.messages.append({
-                "role": "assistant",
-                "content": reply.text or "",
-                "tool_calls": [
-                    {
-                        "id": cid,
-                        "type": "function",
-                        "function": {"name": fn_name, "arguments": raw_args},
-                    }
-                    for cid, fn_name, raw_args, _ in parsed_batch
-                ],
-            })
+            if use_native:
+                self.messages.append({
+                    "role": "assistant",
+                    "content": reply_text,
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": raw_args},
+                        }
+                        for cid, fn_name, raw_args, _ in parsed_batch
+                    ],
+                })
+            else:
+                self.messages.append({
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"action": parsed_batch[0][1], "arguments": parsed_batch[0][3]},
+                        ensure_ascii=False,
+                    ),
+                })
 
             per_tool_budget = max(512, min(4000, (self.config.context // 4) // max(1, len(parsed_batch))))
             for cid, fn_name, _raw_args, parsed in parsed_batch:
@@ -957,6 +1167,11 @@ class CodingAgent:
                 recorded_calls.append({"tool": fn_name, "status": ok_status})
                 self._emit({"type": "tool_end", "tool": fn_name, "status": ok_status})
                 fitted, _ = fit_tool_output(payload, per_tool_budget, query=prompt)
-                self.messages.append(untrusted_message(fitted, source=src_kind, role="tool", tool_call_id=cid))
+                if use_native:
+                    self.messages.append(untrusted_message(fitted, source=src_kind, role="tool", tool_call_id=cid))
+                else:
+                    self.messages.append(
+                        untrusted_message(fitted, source=src_kind, label=f"Untrusted tool output from {fn_name} (JSON data):")
+                    )
 
         raise ToolError("max_steps", f"Coding agent reached its limit of {self.max_steps} steps without finishing.")

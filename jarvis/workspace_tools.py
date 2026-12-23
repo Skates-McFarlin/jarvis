@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import codecs
+import json
 import os
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +38,67 @@ class FileCheckpoint:
     previous_bytes: bytes | None
     new_bytes: bytes | None
     diff_text: str
+
+
+def _quick_syntax_check(path: str, text: str) -> dict[str, Any] | None:
+    """Sub-5ms stdlib syntax validation for Python, JSON, and TOML immediately after an edit."""
+    suffix = Path(path).suffix.lower()
+    if suffix in {".py", ".pyw", ".pyi"}:
+        try:
+            ast.parse(text, filename=path)
+        except SyntaxError as exc:
+            return {
+                "language": "python",
+                "line": exc.lineno,
+                "column": exc.offset,
+                "message": str(exc.msg or exc),
+            }
+        return None
+    if suffix == ".json":
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {
+                "language": "json",
+                "line": exc.lineno,
+                "column": exc.colno,
+                "message": str(exc.msg),
+            }
+        return None
+    if suffix == ".toml":
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            return {
+                "language": "toml",
+                "message": str(exc),
+            }
+        return None
+    return None
+
+
+def _leading_ws(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
+def _reindent_replacement(before_lines: list[str], actual_lines: list[str], after_text: str) -> str:
+    """Adjust uniform leading indentation on *after_text* when a fuzzy match shifted indentation."""
+    before_anchor = next((_leading_ws(l) for l in before_lines if l.strip()), "")
+    actual_anchor = next((_leading_ws(l) for l in actual_lines if l.strip()), "")
+    if before_anchor == actual_anchor:
+        return after_text
+    out_lines: list[str] = []
+    for line in after_text.splitlines(keepends=True):
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        if before_anchor and line.startswith(before_anchor):
+            out_lines.append(actual_anchor + line[len(before_anchor) :])
+        elif not before_anchor:
+            out_lines.append(actual_anchor + line)
+        else:
+            out_lines.append(line)
+    return "".join(out_lines)
 
 
 class WorkspaceToolExecutor:
@@ -122,6 +186,8 @@ class WorkspaceToolExecutor:
         after: str,
         *,
         replace_all: bool = False,
+        start_line: int | None = None,
+        end_line: int | None = None,
     ) -> tuple[Edit, str]:
         name = rel(path)
         key = name.casefold()
@@ -143,30 +209,84 @@ class WorkspaceToolExecutor:
         if norm_before == norm_after:
             raise ToolError("patch_rejected", f"Replacement text is identical to original in {name}.")
 
-        occurrences: list[int] = []
-        pos = 0
+        # Optional line-range window to disambiguate repeated snippets.
+        source_lines = norm_source.splitlines(keepends=True)
+        line_starts: list[int] = []
+        offset = 0
+        for ln in source_lines:
+            line_starts.append(offset)
+            offset += len(ln)
+        line_starts.append(offset)
+
+        win_start = 0
+        win_end = len(norm_source)
+        min_idx = 0
+        max_idx = len(source_lines)
+        if start_line is not None:
+            min_idx = max(0, min(len(source_lines), int(start_line) - 1))
+            win_start = line_starts[min_idx]
+        if end_line is not None:
+            max_idx = max(min_idx, min(len(source_lines), int(end_line)))
+            win_end = line_starts[max_idx]
+
+        # Pass 1: exact substring match within window.
+        occurrences: list[tuple[int, int, str]] = []
+        pos = win_start
         while True:
-            found = norm_source.find(norm_before, pos)
+            found = norm_source.find(norm_before, pos, win_end)
             if found < 0:
                 break
-            occurrences.append(found)
+            occurrences.append((found, found + len(norm_before), norm_after))
             pos = found + len(norm_before)
+
+        # Pass 2: unique whitespace/indentation-tolerant line match fallback (helps local models avoid minor indent misses).
+        if not occurrences and not replace_all:
+            before_lines = norm_before.splitlines()
+            if before_lines and any(l.strip() for l in before_lines):
+                target_stripped = [l.strip() for l in before_lines]
+                span_len = len(before_lines)
+                fuzzy_starts: list[int] = []
+                for idx in range(min_idx, max(min_idx, max_idx - span_len + 1)):
+                    window_lines = source_lines[idx : idx + span_len]
+                    if [l.strip() for l in window_lines] == target_stripped:
+                        fuzzy_starts.append(idx)
+                if len(fuzzy_starts) > 1:
+                    raise ToolError(
+                        "patch_rejected",
+                        f"Whitespace-normalized target matched {len(fuzzy_starts)} places in {name}. "
+                        "Provide more surrounding context or start_line/end_line.",
+                    )
+                if len(fuzzy_starts) == 1:
+                    match_idx = fuzzy_starts[0]
+                    matched_lines = source_lines[match_idx : match_idx + span_len]
+                    left = line_starts[match_idx]
+                    right = line_starts[match_idx + span_len]
+                    # Match trailing newline behavior of the original matched block.
+                    adjusted_after = _reindent_replacement(before_lines, matched_lines, norm_after)
+                    if matched_lines[-1].endswith("\n") and not adjusted_after.endswith("\n") and adjusted_after:
+                        adjusted_after += "\n"
+                    elif not matched_lines[-1].endswith("\n") and adjusted_after.endswith("\n"):
+                        adjusted_after = adjusted_after[:-1]
+                    if norm_source[left:right] == adjusted_after:
+                        raise ToolError("patch_rejected", f"Replacement text is identical to original in {name}.")
+                    occurrences.append((left, right, adjusted_after))
+
         if not occurrences:
             raise ToolError("patch_rejected", f"Target text was not found in {name}.")
         if len(occurrences) > 1 and not replace_all:
             raise ToolError(
                 "patch_rejected",
-                f"Target text matched {len(occurrences)} times in {name}. Include more surrounding context or set replace_all=true.",
+                f"Target text matched {len(occurrences)} times in {name}. Include more surrounding context, "
+                "pass start_line/end_line, or set replace_all=true.",
             )
-        for left in occurrences:
-            right = left + len(norm_before)
+        for left, right, _ in occurrences:
             touched = range(norm_source.count("\n", 0, left) + 1, norm_source.count("\n", 0, max(left, right - 1)) + 2)
             if not all(number in inspected for number in touched):
                 raise ToolError("uninspected", f"Read the lines touched by this edit in {name} before editing.")
 
-        patched_text = norm_source.replace(norm_before, norm_after) if replace_all else (
-            norm_source[: occurrences[0]] + norm_after + norm_source[occurrences[0] + len(norm_before) :]
-        )
+        patched_text = norm_source
+        for left, right, replacement in reversed(occurrences):
+            patched_text = patched_text[:left] + replacement + patched_text[right:]
         if crlf:
             patched_text = patched_text.replace("\n", "\r\n")
         updated = patched_text.encode("utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8")
@@ -192,7 +312,11 @@ class WorkspaceToolExecutor:
         )
         self._mark_fully_observed(edit.path, edit.patched)
         self._record_modified(edit.path)
-        return {"status": "edited", "path": edit.path, "diff": diff_text[:6000]}
+        result: dict[str, Any] = {"status": "edited", "path": edit.path, "diff": diff_text[:6000]}
+        warning = _quick_syntax_check(edit.path, decode(edit.patched))
+        if warning is not None:
+            result["syntax_warning"] = warning
+        return result
 
     def preview_write(self, path: str, content: str) -> tuple[Create | Edit, str]:
         name = rel(path)
@@ -245,7 +369,11 @@ class WorkspaceToolExecutor:
         )
         self._mark_fully_observed(op.path, op.content)
         self._record_modified(op.path)
-        return {"status": "created", "path": op.path, "diff": diff_text[:6000]}
+        result: dict[str, Any] = {"status": "created", "path": op.path, "diff": diff_text[:6000]}
+        warning = _quick_syntax_check(op.path, decode(op.content))
+        if warning is not None:
+            result["syntax_warning"] = warning
+        return result
 
     def preview_delete(self, path: str) -> tuple[Delete, str]:
         name = rel(path)

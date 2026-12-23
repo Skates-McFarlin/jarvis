@@ -394,10 +394,12 @@ class _RuntimeSubmissionsMixin:
         max_steps: int = 24,
         bridge_server: Any = None,
         enable_vision: bool = True,
+        existing_agent: Any = None,
+        keep_alive: bool = False,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
-        """Run the unified CodingAgent in a background worker with Qt approval gates, Chrome Dev Bridge, and Vision."""
+        """Run the unified CodingAgent in a background worker with live streaming, Qt approval gates, Chrome Dev Bridge, and Vision."""
         from .agent_loop import CodingAgent
         from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
         from .bridge_api import bridge_port
@@ -407,22 +409,10 @@ class _RuntimeSubmissionsMixin:
             tool_call_id = uuid4().hex
             task_id = state.create("admin", goal[:120]) if state is not None else None
             emitter.run_started(kind="workspace", prompt=goal, task_id=task_id, tool_call_id=tool_call_id)
-            agent: CodingAgent | None = None
+            agent: CodingAgent | None = existing_agent
+            created_here = existing_agent is None
             try:
                 emitter.phase_changed("Running coding agent", tool_call_id=tool_call_id)
-                browser_inspector = None
-                if bridge_server is not None and getattr(bridge_server, "dev_bridge", None) is not None:
-                    browser_inspector = BrowserTabInspector(bridge_server.dev_bridge, config, runtime)
-                else:
-                    client = ChromeDevClient.from_state_dir(config.state_dir, port=bridge_port(config))
-                    if client is not None:
-                        browser_inspector = BrowserTabInspector(client, config, runtime)
-
-                inspect_cb = (
-                    (lambda q: inspect_screen_for_agent(config, state, runtime, q, cancel=handle.cancel))
-                    if enable_vision
-                    else None
-                )
 
                 def on_agent_event(ev: dict[str, Any]) -> None:
                     kind = ev.get("type")
@@ -446,21 +436,51 @@ class _RuntimeSubmissionsMixin:
                             tool_call_id=tool_call_id,
                         )
 
-                agent = CodingAgent(
-                    config,
-                    state,
-                    runtime,
-                    root,
-                    permission_mode=permission_mode,  # type: ignore[arg-type]
-                    confirm=self._untrusted_write_approval(emitter, task_id, tool_call_id),
-                    inspect_screen=inspect_cb,
-                    browser_inspector=browser_inspector,
-                    max_steps=max_steps,
-                    mode=mode,
-                    cancel=handle.cancel,
-                    on_event=on_agent_event,
+                confirm_cb = self._untrusted_write_approval(emitter, task_id, tool_call_id)
+                if agent is None:
+                    browser_inspector = None
+                    if bridge_server is not None and getattr(bridge_server, "dev_bridge", None) is not None:
+                        browser_inspector = BrowserTabInspector(bridge_server.dev_bridge, config, runtime)
+                    else:
+                        client = ChromeDevClient.from_state_dir(config.state_dir, port=bridge_port(config))
+                        if client is not None:
+                            browser_inspector = BrowserTabInspector(client, config, runtime)
+
+                    inspect_cb = (
+                        (lambda q: inspect_screen_for_agent(config, state, runtime, q, cancel=handle.cancel))
+                        if enable_vision
+                        else None
+                    )
+                    agent = CodingAgent(
+                        config,
+                        state,
+                        runtime,
+                        root,
+                        permission_mode=permission_mode,  # type: ignore[arg-type]
+                        confirm=confirm_cb,
+                        inspect_screen=inspect_cb,
+                        browser_inspector=browser_inspector,
+                        max_steps=max_steps,
+                        mode=mode,
+                        cancel=handle.cancel,
+                        on_event=on_agent_event,
+                    )
+                else:
+                    agent.config = config
+                    agent.runtime = runtime
+                    agent.cancel = handle.cancel
+                    agent.workspace.cancel = handle.cancel
+                    agent.confirm = confirm_cb
+                    agent.on_event = on_agent_event
+                    agent.max_steps = max(1, int(max_steps))
+                    agent.mode = mode if mode in config.modes else "fast"
+                    if agent.permission_mode != permission_mode:
+                        agent.set_permission_mode(permission_mode)  # type: ignore[arg-type]
+
+                result = agent.run(
+                    goal,
+                    on_text=lambda chunk: emitter.token_delta(chunk, tool_call_id=tool_call_id),
                 )
-                result = agent.run(goal)
                 diff_text = agent.workspace.session_diff()
                 if state is not None and task_id is not None:
                     with state.writing() as db:
@@ -476,7 +496,7 @@ class _RuntimeSubmissionsMixin:
                 display = result.text or ""
                 if diff_text:
                     display = f"{display}\n\n{diff_text}" if display else diff_text
-                payload = {"result": result, "workspace": agent.workspace, "diff": diff_text}
+                payload = {"result": result, "workspace": agent.workspace, "agent": agent, "diff": diff_text}
                 if result.canceled or handle.cancel.is_set():
                     emitter.run_canceled(reason="Coding agent canceled.", tool_call_id=tool_call_id)
                     return
@@ -494,7 +514,7 @@ class _RuntimeSubmissionsMixin:
                 else:
                     self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
             finally:
-                if agent is not None:
+                if agent is not None and created_here and not keep_alive:
                     agent.close()
 
         return self._launch("workspace", work, turn_id=turn_id, run_id=run_id)

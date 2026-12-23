@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shlex
+import subprocess
 import sys
+import threading
+import time
+import weakref
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from .secret_redaction import scrub_sensitive_text
 from .tool_schema import ToolError
+from .win32_system import subprocess_no_window_flags
+from .win_job import KillOnCloseJob
 from .workspace_preview import CHECK_CAPTURE, _resolve_run_check, check_tail
 from .workspace_process import capture_process, readable_output
 
@@ -167,3 +176,166 @@ def run_shell_command(
         "timed_out": False,
         "output": cleaned,
     }
+
+
+MAX_BG_PROCESSES = 4
+BG_RING_BYTES = 16384
+
+
+@dataclass
+class _ManagedBgProcess:
+    proc_id: str
+    command: str
+    cwd: Path
+    process: subprocess.Popen
+    job: KillOnCloseJob | None
+    started_at: float
+    buffer: bytearray = field(default_factory=bytearray)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    reader: threading.Thread | None = None
+
+
+_LIVE_BG_MANAGERS: weakref.WeakSet[BackgroundProcessManager] = weakref.WeakSet()
+
+
+def _cleanup_all_bg_managers() -> None:
+    for mgr in list(_LIVE_BG_MANAGERS):
+        try:
+            mgr.stop_all()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_bg_managers)
+
+
+class BackgroundProcessManager:
+    """Managed long-running local dev servers with KillOnCloseJob tree cleanup and redacted output ring buffers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[str, _ManagedBgProcess] = {}
+        _LIVE_BG_MANAGERS.add(self)
+
+    def start(self, command: str, cwd: Path, *, startup_wait: float = 0.4) -> dict[str, Any]:
+        risk, reason = classify_command(command)
+        if risk == "blocked":
+            raise ToolError("command_blocked", reason)
+        with self._lock:
+            active = sum(1 for item in self._procs.values() if item.process.poll() is None)
+            if active >= MAX_BG_PROCESSES:
+                raise ToolError("process_limit", f"At most {MAX_BG_PROCESSES} background processes may run at once.")
+        argv = (
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", command]
+            if sys.platform == "win32"
+            else ["/bin/sh", "-c", command]
+        )
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        job = KillOnCloseJob() if sys.platform == "win32" else None
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess_no_window_flags(),
+        )
+        if job is not None:
+            try:
+                job.assign(proc)
+            except Exception:
+                pass
+        proc_id = uuid4().hex[:10]
+        entry = _ManagedBgProcess(proc_id, command, cwd, proc, job, time.monotonic())
+
+        def pump() -> None:
+            stream = proc.stdout
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(1024)
+                    if not chunk:
+                        break
+                    with entry.lock:
+                        entry.buffer.extend(chunk)
+                        if len(entry.buffer) > BG_RING_BYTES:
+                            del entry.buffer[:-BG_RING_BYTES]
+            except (OSError, ValueError):
+                pass
+
+        entry.reader = threading.Thread(target=pump, name=f"jarvis-bg-{proc_id}", daemon=True)
+        entry.reader.start()
+        with self._lock:
+            self._procs[proc_id] = entry
+        if startup_wait > 0:
+            time.sleep(min(2.0, float(startup_wait)))
+        return self.status(proc_id)
+
+    def status(self, proc_id: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._procs.get(proc_id)
+        if entry is None:
+            raise ToolError("not_found", f"Unknown background process '{proc_id}'.")
+        rc = entry.process.poll()
+        with entry.lock:
+            raw = bytes(entry.buffer)
+        output = scrub_sensitive_text(check_tail(readable_output(raw)))
+        return {
+            "id": entry.proc_id,
+            "command": entry.command,
+            "running": rc is None,
+            "exit_code": rc,
+            "uptime_s": round(time.monotonic() - entry.started_at, 2),
+            "output": output[-3000:],
+        }
+
+    def stop(self, proc_id: str) -> dict[str, Any]:
+        with self._lock:
+            entry = self._procs.pop(proc_id, None)
+        if entry is None:
+            raise ToolError("not_found", f"Unknown background process '{proc_id}'.")
+        if entry.job is not None:
+            try:
+                entry.job.close()
+            except Exception:
+                pass
+        if entry.process.poll() is None:
+            try:
+                entry.process.kill()
+            except OSError:
+                pass
+        try:
+            entry.process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        if entry.process.stdout is not None:
+            try:
+                entry.process.stdout.close()
+            except OSError:
+                pass
+        with entry.lock:
+            raw = bytes(entry.buffer)
+        return {
+            "id": entry.proc_id,
+            "command": entry.command,
+            "stopped": True,
+            "exit_code": entry.process.poll(),
+            "output": scrub_sensitive_text(check_tail(readable_output(raw)))[-2000:],
+        }
+
+    def list_processes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            ids = list(self._procs)
+        return [self.status(pid) for pid in ids]
+
+    def stop_all(self) -> None:
+        with self._lock:
+            ids = list(self._procs)
+        for pid in ids:
+            try:
+                self.stop(pid)
+            except Exception:
+                pass

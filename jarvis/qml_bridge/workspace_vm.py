@@ -147,7 +147,12 @@ class WorkspaceVM(QObject):
         saved_perm = app_state.window_layout.get("code_permission_mode") if app_state is not None else None
         self._code_permission_mode: str = saved_perm if saved_perm in {"plan", "ask", "auto_edit"} else "ask"
         self._last_agent_workspace: Any | None = None
+        self._coding_agent: Any | None = None
+        self._coding_agent_folder: str = ""
+        self._coding_turn_count: int = 0
+        self._code_stream_prefix: str = ""
         self._triage_run_id: str = ""
+        self.destroyed.connect(self._close_coding_agent)
 
         # Diagnostics summary
         self._diagnostics_rows: list[dict[str, str]] = []
@@ -187,6 +192,8 @@ class WorkspaceVM(QObject):
         adapter.permission_resolved.connect(self._on_permission_resolved)
         adapter.phase_changed.connect(self._on_phase_changed)
         adapter.tool_progress.connect(self._on_tool_progress)
+        if hasattr(adapter, "token_delta"):
+            adapter.token_delta.connect(self._on_token_delta)
         adapter.recovery_completed.connect(self._load_saved_runs)
         adapter.remote_event.connect(self._on_remote_event)
         adapter.run_completed.connect(self._on_run_completed)
@@ -467,6 +474,10 @@ class WorkspaceVM(QObject):
         srv = getattr(self._context, "bridge_server", None) if self._context is not None else None
         dev = getattr(srv, "dev_bridge", None) if srv is not None else None
         return bool(dev.is_connected()) if dev is not None else False
+
+    @Property(int, notify=codeEditChanged)
+    def codingSessionTurns(self) -> int:
+        return self._coding_turn_count
 
     @Property("QVariantList", notify=interruptedRunsChanged)
     def interruptedRuns(self) -> list[dict[str, Any]]:
@@ -843,9 +854,33 @@ class WorkspaceVM(QObject):
     def setCodeFolder(self, folder: str) -> None:
         if not folder.strip():
             return
-        self._code_folder = str(Path(folder.strip()))
+        new_folder = str(Path(folder.strip()))
+        if self._coding_agent_folder and new_folder != self._coding_agent_folder:
+            self._close_coding_agent()
+        self._code_folder = new_folder
         if self._app_state is not None:
             self._app_state.window_layout.update({"code_folder": self._code_folder})
+        self.codeEditChanged.emit()
+
+    def _close_coding_agent(self) -> None:
+        agent, self._coding_agent = self._coding_agent, None
+        self._coding_agent_folder = ""
+        self._coding_turn_count = 0
+        if agent is not None:
+            try:
+                agent.close()
+            except Exception:
+                pass
+
+    @Slot()
+    def resetCodingAgent(self) -> None:
+        """Close the active multi-turn coding session (stopping any background servers) and start fresh."""
+        if self._code_run_id:
+            return
+        self._close_coding_agent()
+        self._last_agent_workspace = None
+        self._code_result = ""
+        self._code_stream_prefix = ""
         self.codeEditChanged.emit()
 
     @Slot(str)
@@ -860,7 +895,7 @@ class WorkspaceVM(QObject):
 
     @Slot(str, result=bool)
     def startCodingAgent(self, goal: str) -> bool:
-        """Run the unified CodingAgent (edits, shell, MCP, web, Chrome Dev Bridge, Vision) on the chosen folder."""
+        """Run or continue a multi-turn unified CodingAgent session on the chosen folder."""
         if self._code_run_id:
             return False
         if not goal.strip():
@@ -872,18 +907,25 @@ class WorkspaceVM(QObject):
         if problem:
             self._show_banner(problem, "warning")
             return False
-        self._code_stage, self._code_result = "Starting agent", ""
+        clean_goal = goal.strip()
+        if self._coding_agent is not None and self._coding_agent_folder != self._code_folder:
+            self._close_coding_agent()
+        prefix = (self._code_result.rstrip() + "\n\n---\n\n") if (self._coding_agent is not None and self._code_result.strip()) else ""
+        self._code_stream_prefix = f"{prefix}> {clean_goal}\n\n"
+        self._code_stage = "Starting agent"
+        self._code_result = self._code_stream_prefix
         self._code_run_id, self._code_run_folder = uuid4().hex, self._code_folder
-        self._last_agent_workspace = None
         bridge_server = getattr(self._context, "bridge_server", None)
         self._context.adapter.submit_coding_agent(
             self._context.config,
             self._context.state,
             self._context.runtime,
             Path(self._code_folder),
-            goal.strip(),
+            clean_goal,
             permission_mode=self._code_permission_mode,
             bridge_server=bridge_server,
+            existing_agent=self._coding_agent,
+            keep_alive=True,
             run_id=self._code_run_id,
         )
         self.codeEditChanged.emit()
@@ -961,13 +1003,28 @@ class WorkspaceVM(QObject):
         if self._code_run_id and getattr(event, "run_id", None) == self._code_run_id:
             self._set_code_stage(str(getattr(event, "detail", "") or self._code_stage))
 
+    def _on_token_delta(self, event: Any) -> None:
+        if self._code_run_id and getattr(event, "run_id", None) == self._code_run_id:
+            chunk = str(getattr(event, "text", "") or "")
+            if chunk:
+                self._code_result += chunk
+                self.codeEditChanged.emit()
+
     def _finish_code_edit(self, event: Any, result: str) -> bool:
         if not self._code_run_id or getattr(event, "run_id", None) != self._code_run_id:
             return False
         raw_res = getattr(event, "result", None)
-        if isinstance(raw_res, dict) and "workspace" in raw_res:
-            self._last_agent_workspace = raw_res["workspace"]
-        self._code_run_id, self._code_stage, self._code_result = "", "", result
+        if isinstance(raw_res, dict) and "agent" in raw_res:
+            self._coding_agent = raw_res["agent"]
+            self._coding_agent_folder = self._code_run_folder
+            self._coding_turn_count += 1
+            self._last_agent_workspace = raw_res.get("workspace")
+            final_display = self._code_stream_prefix + result
+        else:
+            if isinstance(raw_res, dict) and "workspace" in raw_res:
+                self._last_agent_workspace = raw_res["workspace"]
+            final_display = result
+        self._code_run_id, self._code_stage, self._code_result = "", "", final_display
         self.codeEditChanged.emit()
         self.refreshTasks()
         if self._chat_vm is not None:
