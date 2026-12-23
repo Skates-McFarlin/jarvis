@@ -193,6 +193,15 @@ Item {
                         }
                     }
 
+                    ToolTimeline {
+                        objectName: "toolTimeline"
+                        visible: steps.length > 0
+                        Layout.fillWidth: true
+                        activity: model.toolActivity || ({})
+                        working: msgDelegate.msgIsStreaming
+                        onToggled: ChatVM.toggleToolActivity(msgDelegate.rowIndex)
+                    }
+
                     // Structured Markdown blocks (prose vs syntax-highlighted CodeBlock)
                     // Each streamed token replaces the block list. Feeding that list (or its length) to the
                     // Repeater rebuilds every block, which collapses the message's height for a frame and
@@ -238,6 +247,7 @@ Item {
                         permission: msgDelegate.msgPermission
                         rowIndex: msgDelegate.rowIndex
                         onApproveClicked: (reqId) => ChatVM.approvePermission(reqId)
+                        onAlwaysClicked: (reqId) => ChatVM.approvePermissionAlways(reqId)
                         onRejectClicked: (reqId) => ChatVM.denyPermission(reqId)
                         onToggleDiffClicked: (r) => ChatVM.togglePermissionDiff(r)
                         onReviewClicked: (reqId) => ArtifactVM.open(reqId)
@@ -335,7 +345,9 @@ Item {
         width: Math.min(440, parent.width - 48)
         spacing: 12
 
+        // A low window, or an open command menu, leaves less room.
         Rectangle {
+            visible: root.height >= 380
             Layout.alignment: Qt.AlignHCenter
             width: 44
             height: 44
@@ -363,6 +375,7 @@ Item {
 
         Text {
             textFormat: Text.PlainText
+            visible: root.height >= 380
             Layout.fillWidth: true
             text: "Local-first assistant with indexed project knowledge, persistent memory, and gated tool approvals."
             color: Theme.textSecondary
@@ -370,6 +383,45 @@ Item {
             font.pixelSize: Theme.fontSizeSm
             wrapMode: Text.Wrap
             horizontalAlignment: Text.AlignHCenter
+        }
+
+        StarterCard {
+            objectName: "starterCode"
+            visible: root.height >= 260
+            Layout.fillWidth: true
+            Layout.topMargin: 6
+            iconName: "code"
+            text: "Code in a project folder"
+            note: WorkspaceVM.codeFolderName ? "Turn on Code mode in " + WorkspaceVM.codeFolderName
+                                             : "Choose a folder and turn on Code mode"
+            onClicked: CodingVM.startCoding()
+        }
+        StarterCard {
+            objectName: "starterChrome"
+            visible: root.height >= 260
+            Layout.fillWidth: true
+            iconName: "globe"
+            text: "Inspect active Chrome tab"
+            note: WorkspaceVM.chromeDevConnected ? "Check layout, errors and broken images with the coding agent"
+                                                 : "Chrome is not connected. Click to set it up"
+            onClicked: CodingVM.startChromeInspection()
+        }
+        StarterCard {
+            objectName: "starterKnowledge"
+            visible: root.height >= 260
+            Layout.fillWidth: true
+            iconName: "knowledge"
+            text: "Search local Knowledge"
+            note: WorkspaceVM.knowledgeRootCount > 0 ? "Ask about the files you added"
+                                                     : "Add a folder of documents or code first"
+            onClicked: {
+                if (WorkspaceVM.knowledgeRootCount > 0) {
+                    ComposerVM.setCodeMode(false)
+                    ComposerVM.draft("Search my knowledge for ")
+                } else {
+                    AppState.showWorkspaceTab("knowledge")
+                }
+            }
         }
     }
 

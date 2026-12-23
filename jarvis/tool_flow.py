@@ -255,6 +255,7 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
                     stage=stage,
                     status=code,
                     detail=attempt.channel,
+                    target=short_target(target),
                     tool_call_id=attempt.id,
                 )
             else:

@@ -482,6 +482,12 @@
   color: #FED7AA;
 }
 
+.ctx-pill.errors {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: var(--danger-soft);
+  color: #FECACA;
+}
+
 .ctx-pill.pinned {
   border-color: rgba(79, 139, 255, 0.35);
   background: var(--accent-soft);

@@ -1,4 +1,11 @@
-import { bridgeFetch, getSettings, isDevInspectableUrl, isSensitiveUrl } from "./shared/api.js";
+import {
+  bridgeFetch,
+  getSettings,
+  isDevInspectableUrl,
+  isLocalDevUrl,
+  isSensitiveUrl,
+  listConsoleErrors,
+} from "./shared/api.js";
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -44,7 +51,26 @@ async function buildTabMeta(tab) {
     isReddit,
     subreddit,
     blocked,
+    isLocalDev: !tab.incognito && isLocalDevUrl(tab.url, denylist),
   };
+}
+
+/** Console errors of the open localhost page. Empty for any other page, and while the Dev Bridge is paused. */
+async function readConsoleErrors() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const { denylist, devBridgeEnabled } = await getSettings();
+  if (!tab?.id || tab.incognito || !devBridgeEnabled || !isLocalDevUrl(tab.url, denylist)) {
+    return { url: "", errors: [] };
+  }
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: "MAIN",
+    func: () => {
+      const state = window.__jarvisDevState;
+      return state ? { consoleErrors: state.consoleErrors, pageErrors: state.pageErrors } : null;
+    },
+  });
+  return { url: tab.url, errors: listConsoleErrors(results?.[0]?.result) };
 }
 
 async function broadcastActiveTab(windowId) {
@@ -156,6 +182,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const meta = tab ? await buildTabMeta(tab) : null;
       sendResponse({ ok: true, meta });
     })();
+    return true;
+  }
+
+  if (msg?.type === "GET_CONSOLE_ERRORS") {
+    readConsoleErrors()
+      .then((data) => sendResponse({ ok: true, ...data }))
+      .catch(() => sendResponse({ ok: true, url: "", errors: [] })); // The page is loading or was closed.
     return true;
   }
 

@@ -784,6 +784,18 @@ class McpManager:
     def server_names(self) -> tuple[str, ...]:
         return tuple(sorted(self._sessions))
 
+    def overview(self) -> list[dict[str, Any]]:
+        """Each configured server with what it may offer, and its tools once they were listed. Starts nothing."""
+        rows = []
+        legacy = [("mcp", self._legacy)] if self._legacy is not None else []
+        with self._cache_lock:
+            cache = {name: list(tools) for name, tools in self._tool_cache.items()}
+        for name, session in [*legacy, *sorted(self._sessions.items())]:
+            config = session.config
+            rows.append({"name": name, "transport": config.transport, "allowed": len(config.allowed_tools),
+                         "resources": len(config.resources), "tools": cache.get(name)})
+        return rows
+
     def session(self, server: str) -> McpSession:
         session = self._sessions.get(server)
         if session is None:

@@ -399,11 +399,20 @@ class _RuntimeSubmissionsMixin:
         surface_kind: str = "workspace",
         task_id: int | None = None,
         auto_save_session: bool = True,
+        resume_session: str = "",
+        on_agent: Callable[[Any], None] | None = None,
+        page_errors: dict[str, Any] | None = None,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
-        """Run the unified CodingAgent in a background worker with live streaming, steering, Qt approval gates, Chrome Dev Bridge, and Vision."""
+        """Run the unified CodingAgent in a background worker with live streaming, steering, Qt approval gates, Chrome Dev Bridge, and Vision.
+
+        on_agent receives a new agent on the worker thread before it starts, and its owner then closes it. So a
+        stopped or failed first turn still leaves its edits to undo and its background processes to stop.
+        page_errors is what a web page logged. It reaches the model as untrusted data beside the goal.
+        """
         from .agent_loop import CodingAgent
+        from .agent_steps import step_label, step_outcome
         from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
         from .bridge_api import bridge_port
         from .chrome_dev_bridge import ChromeDevClient
@@ -418,6 +427,8 @@ class _RuntimeSubmissionsMixin:
             emitter.run_started(kind=resolved_kind, prompt=goal, task_id=resolved_task_id, tool_call_id=tool_call_id)
             agent: CodingAgent | None = existing_agent
             created_here = existing_agent is None
+            ready = False
+            steps = 0
             try:
                 emitter.phase_changed("Running coding agent", tool_call_id=tool_call_id)
 
@@ -429,26 +440,28 @@ class _RuntimeSubmissionsMixin:
                     return [text for _, text in taken]
 
                 def on_agent_event(ev: dict[str, Any]) -> None:
-                    kind = ev.get("type")
+                    nonlocal steps
+                    kind, tool = ev.get("type"), str(ev.get("tool") or "")
                     if kind == "step":
-                        emitter.tool_progress(
-                            "coding_agent", "progress", "running",
-                            f"Step {ev.get('step')} of {ev.get('max_steps')}",
-                            tool_call_id=tool_call_id,
-                        )
+                        emitter.phase_changed(f"Step {ev.get('step')}/{ev.get('max_steps')}",
+                                              tool_call_id=tool_call_id)
                     elif kind == "tool_start":
-                        emitter.tool_progress(
-                            str(ev.get("tool") or "coding_agent"), "progress", "running",
-                            f"Running {ev.get('tool')}",
-                            tool_call_id=tool_call_id,
-                        )
-                    elif kind == "checks":
+                        # Tools run one at a time, so the next tool_end belongs to this step.
+                        steps += 1
+                        emitter.tool_progress(tool, "step", "running", step_label(tool, ev.get("arguments")),
+                                              tool_call_id=f"{tool_call_id}:{steps}")
+                    elif kind == "tool_end":
+                        outcome, note = step_outcome(tool, str(ev.get("status") or ""), ev.get("payload"))
+                        label = step_label(tool, ev.get("arguments"), outcome)
+                        emitter.tool_progress(tool, "step", outcome, f"{label} · {note}" if note else label,
+                                              tool_call_id=f"{tool_call_id}:{steps}")
+                    elif kind == "checks" and ev.get("checks"):
+                        steps += 1
+                        names = ", ".join(str(check.get("name") or "check") for check in ev["checks"])
                         verdict = "passed" if ev.get("verified") else "failed"
-                        emitter.tool_progress(
-                            "stop_hooks", "progress", verdict,
-                            f"Project checks {verdict}",
-                            tool_call_id=tool_call_id,
-                        )
+                        emitter.tool_progress("stop_hooks", "step", "done" if ev.get("verified") else "failed",
+                                              f"Project checks {verdict}: {names}"[:200],
+                                              tool_call_id=f"{tool_call_id}:{steps}")
                     elif kind == "steered":
                         emitter.phase_changed("Applied user redirect", tool_call_id=tool_call_id)
 
@@ -483,6 +496,12 @@ class _RuntimeSubmissionsMixin:
                         steering_source=take_steering,
                         auto_save_session=auto_save_session,
                     )
+                    if resume_session:
+                        agent.resume_session(resume_session)
+                    ready = True
+                    if on_agent is not None:
+                        on_agent(agent)
+                        created_here = False
                 else:
                     agent.config = config
                     agent.runtime = runtime
@@ -497,9 +516,11 @@ class _RuntimeSubmissionsMixin:
                     if agent.permission_mode != permission_mode:
                         agent.set_permission_mode(permission_mode)  # type: ignore[arg-type]
 
+                agent.task_id = resolved_task_id
                 result = agent.run(
                     goal,
                     on_text=lambda chunk: emitter.token_delta(chunk, tool_call_id=tool_call_id),
+                    page_errors=page_errors,
                 )
                 diff_text = agent.workspace.session_diff()
                 if state is not None and resolved_task_id is not None:
@@ -535,7 +556,7 @@ class _RuntimeSubmissionsMixin:
                 else:
                     self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
             finally:
-                if agent is not None and created_here and not keep_alive:
+                if agent is not None and created_here and not (keep_alive and ready):
                     agent.close()
 
         return self._launch(resolved_kind, work, turn_id=turn_id, run_id=run_id)

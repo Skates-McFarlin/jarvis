@@ -12,6 +12,13 @@ Rectangle {
 
     signal copyRequested(string text)
 
+    // A long block can fold to its header.
+    readonly property int lineCount: rawText.replace(/\n+$/, "").split("\n").length
+    readonly property bool canFold: lineCount > 12
+    property bool folded: false
+    readonly property bool bodyShown: !(folded && canFold)
+    readonly property bool isDiff: language === "diff" || language === "patch"
+
     implicitHeight: col.implicitHeight
     radius: Theme.radiusMd
     color: Theme.bgElevated
@@ -49,11 +56,54 @@ Rectangle {
                 }
 
                 AbstractButton {
+                    id: foldBtn
+                    objectName: "codeFoldButton"
+                    visible: root.canFold
+                    implicitHeight: 22
+                    implicitWidth: foldRow.implicitWidth + 12
+                    hoverEnabled: true
+                    Accessible.name: root.folded ? "Show code" : "Hide code"
+                    onClicked: root.folded = !root.folded
+
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: foldBtn.hovered ? Theme.bgHover : "transparent"
+                    }
+                    contentItem: RowLayout {
+                        id: foldRow
+                        spacing: 4
+                        Text {
+                            textFormat: Text.PlainText
+                            text: root.lineCount + " lines"
+                            color: foldBtn.hovered ? Theme.textPrimary : Theme.textSecondary
+                            font.family: Theme.fontSans
+                            font.pixelSize: Theme.fontSizeXs
+                        }
+                        LucideIcon {
+                            name: root.folded ? "chevron_down" : "chevron_up"
+                            size: 12
+                            color: foldBtn.hovered ? Theme.textPrimary : Theme.textSecondary
+                        }
+                    }
+                }
+
+                AbstractButton {
                     id: copyBtn
+                    objectName: "codeCopyButton"
+                    property bool copied: false
                     implicitHeight: 22
                     implicitWidth: copyRow.implicitWidth + 12
                     hoverEnabled: true
-                    onClicked: root.copyRequested(root.rawText)
+                    onClicked: {
+                        root.copyRequested(root.rawText)
+                        copied = true
+                        copiedTimer.restart()
+                    }
+                    Timer {
+                        id: copiedTimer
+                        interval: 1600
+                        onTriggered: copyBtn.copied = false
+                    }
 
                     background: Rectangle {
                         radius: Theme.radiusSm
@@ -64,14 +114,14 @@ Rectangle {
                         anchors.centerIn: parent
                         spacing: 4
                         LucideIcon {
-                            name: "copy"
+                            name: copyBtn.copied ? "check" : "copy"
                             size: 12
-                            color: copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
+                            color: copyBtn.copied ? Theme.success : copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
                         }
                         Text {
                             textFormat: Text.PlainText
-                            text: "Copy"
-                            color: copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
+                            text: copyBtn.copied ? "Copied" : "Copy"
+                            color: copyBtn.copied ? Theme.success : copyBtn.hovered ? Theme.textPrimary : Theme.textSecondary
                             font.family: Theme.fontSans
                             font.pixelSize: Theme.fontSizeXs
                         }
@@ -88,8 +138,16 @@ Rectangle {
             }
         }
 
+        DiffText {
+            visible: root.isDiff && root.bodyShown
+            Layout.fillWidth: true
+            maximumHeight: 420
+            text: root.isDiff ? root.rawText : ""
+        }
+
         // Scrollable code content
         Flickable {
+            visible: !root.isDiff && root.bodyShown
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(420, codeText.implicitHeight + 20)
             contentWidth: Math.max(width, codeText.implicitWidth + 24)

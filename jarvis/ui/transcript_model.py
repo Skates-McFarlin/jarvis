@@ -301,6 +301,8 @@ class TranscriptListModel(QAbstractListModel):
             msg.text = final_text
         msg.is_streaming = False
         msg.status = status
+        if msg.tool_activity is not None:
+            msg.tool_activity.settle()
         msg.version += 1
         idx = self.index(row, 0)
         self.dataChanged.emit(
@@ -359,6 +361,13 @@ class TranscriptListModel(QAbstractListModel):
             msg.tool_activity = ToolActivitySummary()
         msg.tool_activity.add_item(item)
         return self._bump_row(row)
+
+    def toggle_tool_activity(self, row: int) -> None:
+        msg = self.message_at(row)
+        if msg is not None and msg.tool_activity is not None:
+            activity = msg.tool_activity
+            activity.expanded = not (msg.is_streaming if activity.expanded is None else activity.expanded)
+            self._bump_row(row)
 
     def attach_permission_card(self, row: int, card: PermissionCard) -> int:
         if row < 0 or row >= len(self._messages):

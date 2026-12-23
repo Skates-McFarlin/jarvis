@@ -76,6 +76,8 @@ class PermissionRequestedEvent(RuntimeEvent):
     gate_notes: tuple[str, ...] = ()
     # The content as an object the user can edit before approving. See artifacts.py.
     artifact: dict[str, Any] | None = None
+    # The session rule that "always allow" would add, or empty when the run keeps none.
+    always_rule: str = ""
 
 
 @dataclass(frozen=True)
@@ -294,7 +296,8 @@ class EventEmitter:
                              idempotency_key: str | None = None, payload: Any = None,
                              tool_call_id: str | None = None,
                              gate_notes: tuple[str, ...] = (),
-                             artifact: dict[str, Any] | None = None) -> PermissionRequestedEvent:
+                             artifact: dict[str, Any] | None = None,
+                             always_rule: str = "") -> PermissionRequestedEvent:
         return self.emit(PermissionRequestedEvent(
             turn_id=self.turn_id,
             run_id=self.run_id,
@@ -308,6 +311,7 @@ class EventEmitter:
             payload=payload,
             gate_notes=tuple(gate_notes),
             artifact=artifact,
+            always_rule=always_rule,
         ))
 
     def steering_applied(self, taken: list[tuple[str, str]]) -> SteeringAppliedEvent:
@@ -484,6 +488,7 @@ class PermissionGate:
         request_id: str | None = None,
         artifact: dict[str, Any] | None = None,
         withdraw: Callable[[], bool] | None = None,
+        always_rule: str = "",
     ) -> PermissionDecision:
         """withdraw ends the wait without an answer once it returns True, as when the user redirects the run."""
         request_id = request_id or uuid4().hex
@@ -509,6 +514,7 @@ class PermissionGate:
             tool_call_id=tool_call_id,
             gate_notes=tuple(gate_notes),
             artifact=artifact,
+            always_rule=always_rule,
         )
 
         deadline = None if timeout is None else (time.monotonic() + timeout)

@@ -14,6 +14,7 @@ from PySide6.QtQml import QmlElement, QmlSingleton
 from ..app_context import ShellContext
 from ..attachments import AttachedFile
 from ..config import JarvisError
+from ..guidance import list_skills
 from ..steering import with_steering
 
 QML_IMPORT_NAME = "Jarvis.Bridge"
@@ -40,6 +41,27 @@ _READ_SECONDS = 0.5
 _ATTACHED = re.compile(r"\s*\[Attached: [^\n]+\]\s*\Z")
 
 
+# The commands of `jarvis agent`, with what each does here. Those in _WITH_ARGUMENT also take a word after them.
+_COMMANDS = (
+    ("plan", "Only read, and say what would change"),
+    ("ask", "Ask before every edit and command"),
+    ("auto", "Turn on Code and apply edits at once"),
+    ("diff", "Show everything this coding session changed"),
+    ("undo", "Put back the file from before the latest edit"),
+    ("compact", "Shorten earlier tool results of the coding session"),
+    ("sessions", "List saved coding sessions"),
+    ("resume", "Continue the latest coding session"),
+    ("rules", "List what is always allowed. /rules clear removes it"),
+    ("mcp", "List MCP servers and their tools"),
+    ("chrome", "Show the Chrome connection"),
+    ("reset", "Start an empty chat with a fresh coding agent"),
+    ("code", "Turn Code mode on or off"),
+)
+_WITH_ARGUMENT = ("resume", "rules")
+_SLASH = re.compile(r"/([a-z0-9_-]*)\Z", re.IGNORECASE)
+_STEP = re.compile(r"Step \d+/\d+\Z")
+
+
 def _with_names(text: str, files: list[AttachedFile]) -> str:
     return f"{text}\n\n[Attached: {', '.join(file.name for file in files)}]".strip() if files else text
 
@@ -63,6 +85,9 @@ class ComposerVM(QObject):
     queueChanged = Signal()
     planModeChanged = Signal()
     codeModeChanged = Signal()
+    menuChanged = Signal()
+    progressChanged = Signal()
+    focusRequested = Signal()
     voiceRequested = Signal()
     screenshotRequested = Signal()
     attachFileRequested = Signal()
@@ -95,15 +120,23 @@ class ComposerVM(QObject):
         self._elsewhere: set[str] = set()
         # Starts another code edit in the folder of the last one. Set by the window.
         self.follow_code_edit: Callable[[str], bool] | None = None
-        self._workspace_vm: Any | None = None
+        # Runs Code mode turns. It sets itself with set_coding_vm.
+        self._coding_vm: Any | None = None
         # Plan mode belongs to the open chat. For a chat that is not saved yet, it is kept here until the first send.
         self._plan_mode = False
         # Code mode routes turns in the main chat canvas through the unified CodingAgent.
         self._code_mode = False
-        self._chat_coding_agent: Any | None = None
-        self._chat_coding_agent_key: tuple[int, str] | None = None
-        self._chat_code_turns: dict[str, tuple[int, str]] = {}
-        self.destroyed.connect(self._close_chat_coding_agent)
+        # The / menu closes with Esc until the text changes.
+        self._menu: list[dict[str, str]] = []
+        self._menu_closed = False
+        self.textChanged.connect(self._update_menu)
+        self.editingChanged.connect(self._update_menu)
+        # What the current run is doing, and since when. The clock shows that a slow step is still going.
+        self._step, self._doing, self._doing_since = "", "", 0.0
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self.progressChanged.emit)
+        self.isBusyChanged.connect(self._on_busy_changed)
         self._drain_timer = QTimer(self)
         self._drain_timer.setSingleShot(True)
         self._drain_timer.timeout.connect(self._send_next)
@@ -124,6 +157,9 @@ class ComposerVM(QObject):
             adapter.run_error.connect(self._on_run_error)
             # A terminal command can also change the open chat's plan mode.
             adapter.phase_changed.connect(self._on_phase_changed)
+            adapter.phase_changed.connect(self._on_progress_phase)
+            adapter.tool_progress.connect(self._on_progress_tool)
+            adapter.token_delta.connect(self._on_progress_text)
 
     # -- Properties --------------------------------------------------------
 
@@ -178,18 +214,8 @@ class ComposerVM(QObject):
         """True when composer turns run through the unified CodingAgent in the main chat canvas."""
         return self._code_mode
 
-    def set_workspace_vm(self, workspace_vm: Any) -> None:
-        self._workspace_vm = workspace_vm
-
-    def _close_chat_coding_agent(self) -> None:
-        agent = self._chat_coding_agent
-        self._chat_coding_agent = None
-        self._chat_coding_agent_key = None
-        if agent is not None:
-            try:
-                agent.close()
-            except Exception:
-                pass
+    def set_coding_vm(self, coding_vm: Any) -> None:
+        self._coding_vm = coding_vm
 
     @Slot(bool)
     def setCodeMode(self, on: bool) -> None:
@@ -198,10 +224,14 @@ class ComposerVM(QObject):
             return
         self._code_mode = enabled
         self.codeModeChanged.emit()
-        if enabled and self._workspace_vm is not None:
-            folder = str(getattr(self._workspace_vm, "codeFolder", "") or "")
-            if not folder or not Path(folder).is_dir():
-                self._workspace_vm.requestCodeFolderSelection()
+        if enabled and self._coding_vm is not None and not self._coding_vm.folder:
+            self._coding_vm.chooseFolder()
+
+    def showCodeMode(self) -> None:
+        """Turn Code mode on without asking for a folder, which sending asks for."""
+        if not self._code_mode:
+            self._code_mode = True
+            self.codeModeChanged.emit()
 
     @Property("QVariantList", notify=queueChanged)
     def queue(self) -> list[dict[str, str]]:
@@ -216,6 +246,7 @@ class ComposerVM(QObject):
         if value == self._text:
             return
         self._text = value
+        self._menu_closed = False
         self.textChanged.emit()
 
     @Slot(str)
@@ -318,6 +349,8 @@ class ComposerVM(QObject):
         prompt = self._text.strip()
         if not prompt and not self._attachments:
             return
+        if self._run_command(prompt):
+            return
         if self._refuse_while_loading():
             return
         replaces = self._editing_turn
@@ -353,6 +386,130 @@ class ComposerVM(QObject):
         if self._app_state is not None:
             self._app_state.showBanner(text, "warning")
 
+    # -- Slash commands ----------------------------------------------------
+
+    @Property("QVariantList", notify=menuChanged)
+    def menu(self) -> list[dict[str, str]]:
+        """The commands and skills that match a message of only / and a part of a name."""
+        return list(self._menu)
+
+    def _skills(self) -> dict[str, str]:
+        """The user's saved skills. The coding agent does not use them."""
+        if self._code_mode or self._context is None:
+            return {}
+        return {skill.name.lower(): skill.description for skill in list_skills(self._context.config)}
+
+    @Slot()
+    def _update_menu(self) -> None:
+        match = None if self._menu_closed or self.isEditing else _SLASH.match(self._text)
+        rows = []
+        if match is not None:
+            skills = self._skills()
+            rows = [{"name": name, "hint": hint, "kind": "command"} for name, hint in _COMMANDS if name not in skills]
+            rows += [{"name": name, "hint": hint or "Skill", "kind": "skill"} for name, hint in skills.items()]
+            rows = [row for row in rows if row["name"].startswith(match[1].lower())]
+        if rows != self._menu:
+            self._menu = rows
+            self.menuChanged.emit()
+
+    @Slot()
+    def closeMenu(self) -> None:
+        self._menu_closed = True
+        self._update_menu()
+
+    @Slot(int)
+    def chooseMenuItem(self, index: int) -> None:
+        """Run a command from the menu. A skill needs a request, so its name is only filled in."""
+        if not 0 <= index < len(self._menu):
+            return
+        row = self._menu[index]
+        if row["kind"] == "skill":
+            self.draft(f"/{row['name']} ")
+        else:
+            self._run_command(f"/{row['name']}")
+
+    @Slot(str)
+    def draft(self, text: str) -> None:
+        """Put text in the composer for the user to finish, and place the cursor after it."""
+        self.setText(text)
+        self.focusRequested.emit()
+
+    def _run_command(self, text: str) -> bool:
+        """Run a message that is a slash command. Anything else, such as "/plan a trip", is a normal message."""
+        name, _, argument = text.removeprefix("/").partition(" ")
+        name, argument = name.lower(), argument.strip()
+        coding = self._coding_vm
+        if (not text.startswith("/") or coding is None or self.isEditing or name in self._skills()
+                or name not in dict(_COMMANDS) or argument and name not in _WITH_ARGUMENT
+                or name == "rules" and argument not in ("", "clear") or len(argument.split()) > 1):
+            return False
+        self.setText("")
+        if name in ("plan", "ask", "auto"):
+            if name == "auto":
+                self.setCodeMode(True)
+            if self._code_mode:
+                coding.setPermissionMode("auto_edit" if name == "auto" else name)
+            else:
+                self.setPlanMode(name == "plan")
+        elif name == "resume":
+            coding.resumeSession(argument or "last")
+        elif name == "rules" and argument:
+            coding.clearRules()
+        elif name in ("sessions", "rules", "mcp", "chrome"):
+            self._app_state.showWorkspaceTab("agent")
+        elif name == "code":
+            self.setCodeMode(not self._code_mode)
+        else:
+            {"diff": coding.showDiff, "undo": coding.undoLastEdit, "compact": coding.compactContext,
+             "reset": coding.newSession}[name]()
+        return True
+
+    # -- What the current run is doing -------------------------------------
+
+    @Property(str, notify=progressChanged)
+    def progress(self) -> str:
+        """Such as "Step 3/24 · Running pytest -q · 12 s", or an empty string when nothing runs."""
+        if not self.isBusy:
+            return ""
+        seconds = int(time.monotonic() - self._doing_since) if self._doing_since else 0
+        spent = "" if seconds < 3 else (f"{seconds} s" if seconds < 60 else f"{seconds // 60} min {seconds % 60} s")
+        return " · ".join(part for part in (self._step, self._doing or "Working", spent) if part)
+
+    def _show_progress(self, event: Any, doing: str, step: str | None = None) -> None:
+        run = next((run for run in self._working_runs() if run.turn_id == event.turn_id), None)
+        if run is None or doing == self._doing and step in (None, self._step):
+            return
+        self._step = self._step if step is None else step
+        self._doing, self._doing_since = doing, time.monotonic()
+        self.progressChanged.emit()
+
+    @Slot(object)
+    def _on_progress_phase(self, event: Any) -> None:
+        if _STEP.match(event.phase):
+            self._show_progress(event, "Thinking", event.phase)
+        else:
+            self._show_progress(event, event.phase.rstrip("…"))
+
+    @Slot(object)
+    def _on_progress_tool(self, event: Any) -> None:
+        item = self._chat_vm.timeline_item(event) if self._chat_vm is not None else None
+        if item is not None and item.status == "running":
+            self._show_progress(event, item.detail)
+
+    @Slot(object)
+    def _on_progress_text(self, event: Any) -> None:
+        if event.text:
+            self._show_progress(event, "Writing")
+
+    @Slot()
+    def _on_busy_changed(self) -> None:
+        if self.isBusy and not self._clock.isActive():
+            self._step, self._doing, self._doing_since = "", "", time.monotonic()
+            self._clock.start()
+        elif not self.isBusy:
+            self._clock.stop()
+        self.progressChanged.emit()
+
     # -- Messages sent while a run works -----------------------------------
 
     def _working_runs(self) -> list[Any]:
@@ -373,8 +530,8 @@ class ComposerVM(QObject):
 
     def _enqueue(self, text: str, kind: str, files: list[AttachedFile]) -> None:
         run = self._run_to_steer()
-        if files:
-            kind = "follow_up"  # A working run takes only text, so files wait for a turn of their own.
+        if files or self._code_mode and self._coding_vm is not None and self._coding_vm.pageErrors:
+            kind = "follow_up"  # A working run takes only text, so files and page errors wait for their own turn.
         item = {"id": uuid4().hex, "text": text, "files": files, "kind": kind,
                 "run_id": run.run_id if run is not None else "",
                 "code_edit": run is not None and run.kind == "workspace" and kind == "redirect",
@@ -417,17 +574,6 @@ class ComposerVM(QObject):
 
     @Slot(object)
     def _on_run_completed(self, event: Any) -> None:
-        code_key = self._chat_code_turns.pop(getattr(event, "turn_id", ""), None)
-        if code_key is not None:
-            raw_res = getattr(event, "result", None)
-            if isinstance(raw_res, dict) and "agent" in raw_res:
-                if self._chat_coding_agent is not None and self._chat_coding_agent is not raw_res["agent"]:
-                    self._close_chat_coding_agent()
-                self._chat_coding_agent = raw_res["agent"]
-                self._chat_coding_agent_key = code_key
-                if self._workspace_vm is not None and "workspace" in raw_res:
-                    self._workspace_vm._last_agent_workspace = raw_res["workspace"]
-                    self._workspace_vm.codeEditChanged.emit()
         self._turn_ended(event.turn_id)
         self._drain_timer.start(0)
 
@@ -456,7 +602,6 @@ class ComposerVM(QObject):
         self._drain_timer.start(0)
 
     def _turn_ended(self, turn_id: str) -> None:
-        self._chat_code_turns.pop(turn_id, None)
         task = self._turn_tasks.pop(turn_id, None)
         if turn_id in self._elsewhere:
             self._elsewhere.discard(turn_id)
@@ -464,8 +609,6 @@ class ComposerVM(QObject):
 
     @Slot(int)
     def _on_conversation_deleted(self, task_id: int) -> None:
-        if self._chat_coding_agent_key is not None and self._chat_coding_agent_key[0] == task_id:
-            self._close_chat_coding_agent()
         self._queue = [item for item in self._queue if item["task"] != task_id]
         self.queueChanged.emit()
 
@@ -536,16 +679,12 @@ class ComposerVM(QObject):
                 self._app_state.showBanner(str(exc), "warning")
                 return
 
-        use_code_mode = bool(self._code_mode and not files and replaces < 0)
-        code_folder = ""
-        if use_code_mode:
-            code_folder = str(getattr(self._workspace_vm, "codeFolder", "") or "") if self._workspace_vm is not None else ""
-            if not code_folder or not Path(code_folder).is_dir():
-                self.setText(text)
-                self._warn("Choose a project folder first to run Code mode.")
-                if self._workspace_vm is not None:
-                    self._workspace_vm.requestCodeFolderSelection()
-                return
+        use_code_mode = bool(self._code_mode and self._coding_vm is not None and not files and replaces < 0)
+        if use_code_mode and not self._coding_vm.folder:
+            self.setText(text)
+            self._warn("Choose a project folder first to run Code mode.")
+            self._coding_vm.chooseFolder()
+            return
 
         if self._chat_vm is not None:
             task_id = self.ensure_chat(prompt, role=self._role_preset)
@@ -561,31 +700,7 @@ class ComposerVM(QObject):
         self._turn_tasks[turn_id] = task_id
         runtime_mode = mode or _MODE_TO_RUNTIME.get(self._mode, "fast")
         if use_code_mode:
-            key = (task_id, code_folder)
-            existing = self._chat_coding_agent if self._chat_coding_agent_key == key else None
-            if self._chat_coding_agent is not None and existing is None:
-                self._close_chat_coding_agent()
-            perm_mode = "plan" if self._plan_mode else (
-                str(getattr(self._workspace_vm, "codePermissionMode", "ask") or "ask")
-                if self._workspace_vm is not None else "ask"
-            )
-            self._chat_code_turns[turn_id] = key
-            self._context.adapter.submit_coding_agent(
-                self._context.config,
-                self._context.state,
-                self._context.runtime,
-                Path(code_folder),
-                prompt,
-                permission_mode=perm_mode,
-                mode=runtime_mode,
-                bridge_server=getattr(self._context, "bridge_server", None),
-                existing_agent=existing,
-                keep_alive=True,
-                surface_kind="chat",
-                task_id=task_id,
-                auto_save_session=True,
-                turn_id=turn_id,
-            )
+            self._coding_vm.submit(task_id, prompt, turn_id, runtime_mode)
             return
         self._context.adapter.submit_turn(
             self._context.turns,

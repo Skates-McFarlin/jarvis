@@ -31,6 +31,8 @@ class ConfirmRequest:
     artifact: dict | None = None
     # When this returns True the request is taken back, because the user sent new directions instead of an answer.
     withdraw: Callable[[], bool] | None = None
+    # The rule that "always allow" would add for the rest of the session. Empty when the caller keeps no rules.
+    rule: str = ""
 
 
 @dataclass(frozen=True)

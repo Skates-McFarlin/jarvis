@@ -32,6 +32,8 @@ MAX_SHELL_TIMEOUT = 180.0
 
 # Shell chaining, redirection, or subshell expansion operators.
 _SHELL_META_RE = re.compile(r"[;&|<>`]|(?:\$\()")
+# PowerShell also runs what is in parentheses and on every further line, so neither may skip approval.
+_HIDDEN_COMMAND_RE = re.compile(r"[(\r\n]")
 
 # Catastrophic or credential-exfiltration commands refused unconditionally.
 _BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -91,6 +93,11 @@ def classify_command(command: str) -> tuple[CommandRisk, str]:
         if head.endswith((".exe", ".cmd", ".bat")):
             head = head[:-4]
         args = tokens[1:]
+        if _HIDDEN_COMMAND_RE.search(stripped):
+            # A check runs without a shell, so it stays safe. Anything else could run a second command.
+            if _resolve_run_check(tokens) is not None:
+                return "check", f"Allowlisted project check ({head})."
+            return "mutating", "General shell command (may run more than one command)."
         if head == "git" and args:
             sub = args[0].lower()
             if sub in _READ_ONLY_GIT_SUBCOMMANDS:
@@ -107,6 +114,15 @@ def classify_command(command: str) -> tuple[CommandRisk, str]:
             return "check", f"Allowlisted project check ({head})."
 
     return "mutating", "General shell command (may modify files, install packages, or run arbitrary code)."
+
+
+def command_rule(command: str) -> str:
+    """The always-allow rule for a command: its program, or the exact text when it could run a second command."""
+    stripped = command.strip()
+    tokens = _tokenize_simple(stripped)
+    if not tokens or _HIDDEN_COMMAND_RE.search(stripped):
+        return f"run_command:={stripped}"
+    return f"run_command:{Path(tokens[0]).name.lower()}"
 
 
 def _powershell_exe() -> str:

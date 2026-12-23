@@ -76,6 +76,22 @@ export function isDevInspectableUrl(rawUrl, extraDenylist = []) {
   return true;
 }
 
+/** True for a page served from this computer, where the early hook records console errors. */
+export function isLocalDevUrl(rawUrl, extraDenylist = []) {
+  if (!isDevInspectableUrl(rawUrl, extraDenylist)) return false;
+  return ["localhost", "127.0.0.1"].includes(new URL(rawUrl).hostname.toLowerCase());
+}
+
+/** The distinct errors a page logged, oldest first, from the state that content/dev_early_hook.js keeps. */
+export function listConsoleErrors(state) {
+  const entries = [...(state?.consoleErrors || []), ...(state?.pageErrors || [])].sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  const texts = entries.map((e) => {
+    const where = e.source ? ` (${e.source}:${e.line || 0}:${e.col || 0})` : "";
+    return `${String(e.message || "").trim()}${where}`;
+  });
+  return [...new Set(texts.filter(Boolean))].slice(-20);
+}
+
 export async function getSettings() {
   const stored = await chrome.storage.local.get({
     bridgePort: DEFAULT_PORT,

@@ -53,6 +53,9 @@ let activeTabMeta = null;
 let autoIncludeActiveTab = true;
 let pinnedAttachments = [];
 let activeAbort = null;
+// Errors the open localhost page has logged.
+let consoleReport = { url: "", errors: [] };
+const CONSOLE_POLL_MS = 3000;
 
 function showToast(msg, isError = false) {
   els.toast.textContent = msg;
@@ -101,6 +104,14 @@ function renderContextStrip() {
     pills.push(`<span class="ctx-pill" style="cursor:default;opacity:0.7">Local ${escapeHtml(activeSpaceName())}</span>`);
   }
 
+  const errorCount = consoleReport.errors.length;
+  if (errorCount) {
+    pills.push(`
+      <button class="ctx-pill errors" id="consoleErrorsPill" title="Send these errors to Code mode in Jarvis Desktop:\n${escapeHtml(consoleReport.errors.join("\n").slice(0, 600))}">
+        <span class="ctx-pill-text">${errorCount} console error${errorCount === 1 ? "" : "s"} · Send to Jarvis</span>
+      </button>`);
+  }
+
   // 2. Explicitly folded quotes / Board cards
   pinnedAttachments.forEach((item, idx) => {
     const tok = formatTokens(estimateTokens(item.selection || item.text));
@@ -115,6 +126,7 @@ function renderContextStrip() {
   els.contextStrip.innerHTML = pills.join("");
   els.saveBoardBtn.classList.toggle("hidden", !activeTabMeta || activeTabMeta.blocked);
 
+  document.getElementById("consoleErrorsPill")?.addEventListener("click", sendConsoleErrors);
   document.getElementById("autoTabPill")?.addEventListener("click", () => {
     autoIncludeActiveTab = !autoIncludeActiveTab;
     renderContextStrip();
@@ -126,6 +138,33 @@ function renderContextStrip() {
       renderContextStrip();
     });
   });
+}
+
+/** Read the console errors of the open page again, and redraw only when they changed. */
+function refreshConsoleErrors() {
+  if (document.hidden) return;
+  if (!activeTabMeta?.isLocalDev) {
+    showConsoleErrors({ url: "", errors: [] });
+    return;
+  }
+  chrome.runtime.sendMessage({ type: "GET_CONSOLE_ERRORS" }, (res) => {
+    if (!chrome.runtime.lastError && res?.ok) showConsoleErrors({ url: res.url, errors: res.errors });
+  });
+}
+
+function showConsoleErrors(report) {
+  if (JSON.stringify(report) === JSON.stringify(consoleReport)) return;
+  consoleReport = report;
+  renderContextStrip();
+}
+
+async function sendConsoleErrors() {
+  try {
+    const res = await bridgeFetch("/v1/dev/console", { method: "POST", body: consoleReport });
+    showToast(`Sent ${res.accepted} error${res.accepted === 1 ? "" : "s"}. Finish the message in Jarvis Desktop.`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 function renderWelcomeLenses() {
@@ -181,6 +220,7 @@ async function refreshActiveTabMeta() {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB_META" }, (res) => {
       activeTabMeta = res?.ok ? res.meta : null;
+      refreshConsoleErrors();
       renderContextStrip();
       renderWelcomeLenses();
       resolve(activeTabMeta);
@@ -551,6 +591,7 @@ els.saveSettingsBtn.addEventListener("click", async () => {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === "ACTIVE_TAB_CHANGED") {
     activeTabMeta = msg.meta;
+    refreshConsoleErrors();
     renderContextStrip();
     if (!els.welcomeView.classList.contains("hidden")) {
       renderWelcomeLenses();
@@ -583,5 +624,7 @@ async function consumePendingSession() {
     }
   }
 }
+
+setInterval(refreshConsoleErrors, CONSOLE_POLL_MS);
 
 Promise.all([refreshBridgeState(), refreshActiveTabMeta()]).then(consumePendingSession);

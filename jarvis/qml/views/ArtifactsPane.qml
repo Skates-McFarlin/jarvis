@@ -21,21 +21,23 @@ Item {
     }
 
     // ----------------------------------------------------------------------
-    // Nothing open: start a code edit, or pick an artifact
+    // Nothing open: the coding agent's changes, then everything to check
     // ----------------------------------------------------------------------
     ColumnLayout {
         anchors.fill: parent
         visible: !ArtifactVM.isOpen
         spacing: 10
 
+        // A code edit that continues from a terminal or an earlier start of Jarvis
         Rectangle {
+            visible: WorkspaceVM.codeEditActive || WorkspaceVM.codeEditResult.length > 0
             Layout.fillWidth: true
-            implicitHeight: codeCol.implicitHeight + 20
+            implicitHeight: editCol.implicitHeight + 20
             radius: Theme.radiusSm
             color: Theme.bgElevated
 
             ColumnLayout {
-                id: codeCol
+                id: editCol
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
@@ -43,92 +45,9 @@ Item {
                 spacing: 8
 
                 RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Text {
-                        textFormat: Text.PlainText
-                        text: "Edit code"
-                        color: Theme.textPrimary
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fontSizeSm
-                        font.weight: Font.DemiBold
-                        Layout.fillWidth: true
-                    }
-                    PillBadge {
-                        Layout.maximumWidth: 200
-                        text: WorkspaceVM.codeFolderName || "Choose folder"
-                        iconName: "folder"
-                        clickable: !WorkspaceVM.codeEditActive
-                        tooltipText: WorkspaceVM.codeFolder || "Choose the project folder"
-                        onClicked: WorkspaceVM.chooseCodeFolder()
-                    }
-                }
-
-                PanelTextArea {
-                    id: codeGoal
-                    Layout.fillWidth: true
-                    enabled: !WorkspaceVM.codeEditActive
-                    placeholderText: "Describe the task. Unified agent uses edits, shell, MCP, Chrome Dev Bridge, and Vision."
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Repeater {
-                        model: [
-                            { id: "plan", label: "Plan" },
-                            { id: "ask", label: "Ask" },
-                            { id: "auto_edit", label: "Auto-edit" }
-                        ]
-                        delegate: PillBadge {
-                            text: modelData.label
-                            tone: WorkspaceVM.codePermissionMode === modelData.id ? "accent" : "neutral"
-                            clickable: !WorkspaceVM.codeEditActive
-                            onClicked: WorkspaceVM.setCodePermissionMode(modelData.id)
-                        }
-                    }
-                    Item { Layout.fillWidth: true }
-                    PillBadge {
-                        text: WorkspaceVM.chromeDevConnected ? "Chrome live" : "Chrome offline"
-                        tone: WorkspaceVM.chromeDevConnected ? "success" : "neutral"
-                        tooltipText: "Chrome Dev Bridge lets the coding agent inspect active tabs, console errors, and screenshots."
-                    }
-                }
-
-                RowLayout {
+                    visible: WorkspaceVM.codeEditActive
                     Layout.fillWidth: true
                     spacing: 8
-                    SmallButton {
-                        visible: !WorkspaceVM.codeEditActive
-                        text: WorkspaceVM.codingSessionTurns > 0 ? "Send follow-up" : "Run agent"
-                        tone: "primary"
-                        onClicked: {
-                            if (WorkspaceVM.startCodingAgent(codeGoal.text)) {
-                                codeGoal.text = ""
-                            }
-                        }
-                    }
-                    SmallButton {
-                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.codingSessionTurns === 0
-                        text: "Classic diff"
-                        onClicked: WorkspaceVM.startCodeEdit(codeGoal.text)
-                    }
-                    SmallButton {
-                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.codingSessionTurns > 0
-                        text: "New session"
-                        onClicked: WorkspaceVM.resetCodingAgent()
-                    }
-                    SmallButton {
-                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.canUndoCodeEdit
-                        text: "Undo"
-                        onClicked: WorkspaceVM.undoLastCodeEdit()
-                    }
-                    SmallButton {
-                        visible: WorkspaceVM.codeEditActive
-                        text: "Stop"
-                        tone: "danger"
-                        onClicked: WorkspaceVM.stopCodeEdit()
-                    }
                     Text {
                         textFormat: Text.PlainText
                         text: WorkspaceVM.codeEditStage
@@ -138,8 +57,12 @@ Item {
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
+                    SmallButton {
+                        text: "Stop"
+                        tone: "danger"
+                        onClicked: WorkspaceVM.stopCodeEdit()
+                    }
                 }
-
                 DiffText {
                     visible: WorkspaceVM.codeEditResult.length > 0
                     Layout.fillWidth: true
@@ -147,6 +70,89 @@ Item {
                     text: WorkspaceVM.codeEditResult
                 }
             }
+        }
+
+        // Files the coding agent changed in this session
+        RowLayout {
+            visible: CodingVM.changedFiles.length > 0
+            Layout.fillWidth: true
+            spacing: 8
+            Text {
+                textFormat: Text.PlainText
+                text: "Changed files"
+                elide: Text.ElideRight
+                color: Theme.textMuted
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                font.weight: Font.DemiBold
+                Layout.fillWidth: true
+            }
+            SmallButton {
+                visible: CodingVM.canUndo
+                text: "Undo last edit"
+                onClicked: CodingVM.undoLastEdit()
+            }
+        }
+        ListView {
+            objectName: "changedFiles"
+            visible: count > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(contentHeight, pane.height * 0.45)
+            clip: true
+            spacing: 4
+            model: CodingVM.changedFiles
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            delegate: Rectangle {
+                id: changedFile
+                required property var modelData
+                width: ListView.view.width
+                height: 32
+                radius: Theme.radiusSm
+                color: changedMouse.containsMouse ? Theme.bgHover : Theme.bgElevated
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    spacing: 8
+                    Text {
+                        textFormat: Text.PlainText
+                        text: changedFile.modelData.path
+                        color: Theme.textPrimary
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.fontSizeXs
+                        elide: Text.ElideLeft
+                        Layout.fillWidth: true
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: (changedFile.modelData.change ? changedFile.modelData.change + " " : "") + changedFile.modelData.stats
+                        color: Theme.textMuted
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.fontSizeXs
+                    }
+                }
+                MouseArea {
+                    id: changedMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: ArtifactVM.openText(changedFile.modelData.path, changedFile.modelData.diff)
+                }
+            }
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: CodingVM.changedFiles.length > 0 && ArtifactVM.entries.length > 0
+            text: "Approvals and files"
+            elide: Text.ElideRight
+            color: Theme.textMuted
+            font.family: Theme.fontSans
+            font.pixelSize: Theme.fontSizeXs
+            font.weight: Font.DemiBold
+            Layout.fillWidth: true
         }
 
         ListView {
@@ -210,12 +216,12 @@ Item {
 
             Text {
                 textFormat: Text.PlainText
-                visible: parent.count === 0
+                visible: parent.count === 0 && CodingVM.changedFiles.length === 0
                 width: parent.width - 24
                 anchors.centerIn: parent
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
-                text: "Code diffs, email drafts and CSV lists appear here for you to check."
+                text: "Code changes, email drafts and CSV lists appear here for you to check. To change code, turn on Code under the message box."
                 color: Theme.textMuted
                 font.family: Theme.fontSans
                 font.pixelSize: Theme.fontSizeSm
@@ -673,6 +679,11 @@ Item {
                 text: ArtifactVM.hasChanges ? "Approve with changes" : "Approve"
                 tone: "primary"
                 onClicked: ArtifactVM.approve()
+            }
+            SmallButton {
+                visible: Boolean(pane.current.alwaysLabel) && pane.current.status === "pending"
+                text: "Always allow (session)"
+                onClicked: ArtifactVM.approveAlways()
             }
             SmallButton {
                 visible: Boolean(pane.current.isRequest) && pane.current.status === "pending"

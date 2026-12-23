@@ -124,6 +124,7 @@ Item {
                     width: resultsList.width - 12
                     x: 6
                     height: 44
+                    opacity: model.isEnabled === false ? 0.5 : 1
                     radius: Theme.radiusSm
                     color: (index === OverlayVM.paletteSelectedIndex)
                            ? Theme.bgSelected

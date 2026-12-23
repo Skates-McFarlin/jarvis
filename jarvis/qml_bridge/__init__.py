@@ -9,6 +9,7 @@ from __future__ import annotations
 from .app_state import AppState
 from .artifact_vm import ArtifactVM
 from .chat_vm import ChatVM, QmlTranscriptModel, parse_structured_blocks
+from .coding_vm import CodingVM
 from .composer_vm import ComposerVM
 from .overlay_vm import OverlayVM
 from .quick_vm import QuickVM
@@ -18,6 +19,7 @@ __all__ = [
     "AppState",
     "ArtifactVM",
     "ChatVM",
+    "CodingVM",
     "ComposerVM",
     "OverlayVM",
     "QmlTranscriptModel",

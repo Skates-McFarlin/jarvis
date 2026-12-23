@@ -613,7 +613,7 @@ class RuntimeController(_RuntimeSubmissionsMixin):
                 emitter, tool=request.tool, summary=request.summary, details=request.details,
                 content=request.content, task_id=task_id, durable=durable, cancel=request.cancel,
                 tool_call_id=tool_call_id, gate_notes=(UNTRUSTED_NOTE,) if request.sources else (),
-                artifact=request.artifact, withdraw=request.withdraw,
+                artifact=request.artifact, withdraw=request.withdraw, always_rule=request.rule,
             )
             if decision.approved:
                 emitter.phase_changed("Working", tool_call_id=tool_call_id)

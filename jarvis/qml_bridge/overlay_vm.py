@@ -48,6 +48,7 @@ class OverlayVM(QObject):
         app_state: Any | None = None,
         chat_vm: Any | None = None,
         composer_vm: Any | None = None,
+        coding_vm: Any | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -55,6 +56,7 @@ class OverlayVM(QObject):
         self._app_state = app_state
         self._chat_vm = chat_vm
         self._composer_vm = composer_vm
+        self._coding_vm = coding_vm
 
         # Reuse existing virtualized PaletteListModel with roleNames()
         self._palette_model = PaletteListModel(self)
@@ -224,6 +226,7 @@ class OverlayVM(QObject):
             PaletteItem("tab:memory", "Open Persistent Memory", "Inspect and filter stored memories", "Workspace", "memory", "open_tab", payload="memory", priority=24, keywords=("memory", "preferences")),
             PaletteItem("tab:tasks", "Open Tasks", "View objectives and agent runs", "Workspace", "tasks", "open_tab", payload="tasks", priority=23, keywords=("tasks", "runs", "agent")),
             PaletteItem("tab:artifacts", "Open Artifacts", "Review code diffs, email drafts and CSV rows", "Workspace", "artifacts", "open_tab", payload="artifacts", priority=22, keywords=("artifacts", "diffs", "approvals", "permissions")),
+            PaletteItem("tab:agent", "Open Coding Agent", "MCP servers, Chrome, background processes, saved sessions and rules", "Workspace", "code", "open_tab", payload="agent", priority=22, keywords=("agent", "mcp", "chrome", "bridge", "process", "sessions", "rules")),
             PaletteItem("tab:diagnostics", "Open Hardware & Diagnostics", "Inspect GPU VRAM, quantization, and governor profile", "Workspace", "diagnostics", "open_tab", payload="diagnostics", priority=21, keywords=("diagnostics", "vram", "gpu", "model")),
             # Actions
             PaletteItem("action:new", "New Conversation", "Start a fresh conversation", "Action", "plus", "new_chat", shortcut="Ctrl+N", priority=35, keywords=("new", "chat", "conversation")),
@@ -238,6 +241,8 @@ class OverlayVM(QObject):
             PaletteItem("theme:light", "Theme: Light", "Light surface palette", "Theme", "sun", "set_theme", payload="light", priority=9, keywords=("light", "theme")),
             PaletteItem("theme:high_contrast", "Theme: High Contrast", "High-contrast accessibility theme", "Theme", "contrast", "set_theme", payload="high_contrast", priority=8, keywords=("contrast", "accessibility", "theme")),
         ]
+
+        items += self._coding_items()
 
         # Append registered local models from ModelRegistry
         if self._context is not None and getattr(self._context, "model_registry", None) is not None:
@@ -294,6 +299,39 @@ class OverlayVM(QObject):
             except Exception:
                 pass
         return items
+
+    def _coding_items(self) -> list[PaletteItem]:
+        coding, composer = self._coding_vm, self._composer_vm
+        if coding is None or composer is None:
+            return []
+
+        def item(key: str, title: str, subtitle: str, icon: str, payload: Any = None, *, on: bool = True,
+                 badge: str = "", words: tuple[str, ...] = ()) -> PaletteItem:
+            return PaletteItem(f"coding:{key}", title, subtitle, "Coding", icon, f"coding_{key.partition(':')[0]}",
+                               badge=badge, payload=payload, enabled=on, priority=34, keywords=("code", "coding", *words))
+
+        idle, mode = not coding.running, coding.permissionMode
+        rows = [
+            item("toggle", "Turn Code Mode Off" if composer.codeMode else "Turn Code Mode On",
+                 "Toggle Code Mode: the coding agent answers in the chat", "code", words=("toggle", "agent")),
+            item("folder", "Choose Project Folder", coding.folder or "No folder chosen", "folder", on=idle,
+                 words=("workspace", "repo")),
+        ]
+        rows += [item(f"mode:{key}", f"Permission Mode: {label}", hint, "shield", key, on=idle,
+                      badge="Current" if mode == key else "", words=("permission", "switch"))
+                 for key, label, hint in (("plan", "Plan", "The coding agent only reads"),
+                                          ("ask", "Ask", "Approve every edit and command"),
+                                          ("auto_edit", "Auto-edit", "Edits apply at once and can be undone"))]
+        return rows + [
+            item("undo", "Undo Last Edit", "Put back the file from before the coding agent's latest edit", "diffs",
+                 on=coding.canUndo, words=("revert",)),
+            item("compact", "Compact Context", "Shorten earlier tool results of this coding session", "layout",
+                 on=idle and coding.hasSession, words=("context", "tokens")),
+            item("resume", "Resume Last Session", "Continue the latest saved coding session of this project", "tasks",
+                 on=idle, words=("continue", "session")),
+            item("new", "New Coding Session", "Empty chat and a fresh coding agent", "plus", on=idle,
+                 words=("session", "reset")),
+        ]
 
     @Slot()
     def openPalette(self) -> None:
@@ -363,6 +401,8 @@ class OverlayVM(QObject):
             self._app_state.setThemeMode(str(payload))
         elif kind == "select_model" and self._app_state is not None:
             self._app_state.selectModel(str(payload))
+        elif kind.startswith("coding_") and self._coding_vm is not None:
+            self._run_coding_command(kind.removeprefix("coding_"), payload)
         elif kind == "voice_hud":
             self.triggerVoiceHud()
         elif kind == "screen_capture":
@@ -371,6 +411,16 @@ class OverlayVM(QObject):
             self.voiceSettingsRequested.emit()
         elif kind == "voice_replay":
             self.replayLast()
+
+    def _run_coding_command(self, name: str, payload: Any) -> None:
+        coding = self._coding_vm
+        if name == "toggle":
+            self._composer_vm.setCodeMode(not self._composer_vm.codeMode)
+        elif name == "mode":
+            coding.setPermissionMode(str(payload))
+        else:
+            {"folder": coding.chooseFolder, "undo": coding.undoLastEdit, "compact": coding.compactContext,
+             "resume": coding.resumeLastSession, "new": coding.newSession}[name]()
 
     # -- Voice & Vision HUD Slots ------------------------------------------
 

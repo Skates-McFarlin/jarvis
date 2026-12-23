@@ -10,6 +10,7 @@ Rectangle {
     property int rowIndex: -1
 
     signal approveClicked(string requestId)
+    signal alwaysClicked(string requestId)
     signal rejectClicked(string requestId)
     signal toggleDiffClicked(int row)
     signal reviewClicked(string requestId)
@@ -20,6 +21,8 @@ Rectangle {
     readonly property var fileChanges: permission && permission.fileChanges ? permission.fileChanges : []
     // The content is reviewed and answered in the Artifacts pane, where it can be edited.
     readonly property bool hasArtifact: Boolean(permission && permission.hasArtifact)
+    // What "always allow" would cover. Empty when the run asks each time.
+    readonly property string alwaysLabel: permission && permission.alwaysLabel ? permission.alwaysLabel : ""
     readonly property bool diffExpanded: Boolean(permission && permission.diffExpanded)
 
     implicitHeight: col.implicitHeight + 24
@@ -98,37 +101,10 @@ Rectangle {
         }
 
         // Diff / UIA action details
-        Rectangle {
+        DiffText {
             visible: card.diffExpanded && !card.hasArtifact
             Layout.fillWidth: true
-            implicitHeight: diffText.implicitHeight + 16
-            radius: Theme.radiusSm
-            color: Theme.bgCanvas
-            border.width: 1
-            border.color: Theme.borderSubtle
-
-            Text {
-                textFormat: Text.PlainText
-                id: diffText
-                anchors.fill: parent
-                anchors.margins: 8
-                text: {
-                    var out = []
-                    if (card.permission && card.permission.details) {
-                        out.push(card.permission.details)
-                    }
-                    for (var i = 0; i < card.fileChanges.length; i++) {
-                        var fc = card.fileChanges[i]
-                        out.push(fc.path + " (+" + (fc.addedLines || 0) + " / -" + (fc.removedLines || 0) + ")")
-                        if (fc.diffText) out.push(fc.diffText)
-                    }
-                    return out.join("\n")
-                }
-                color: Theme.textSecondary
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.fontSizeXs
-                wrapMode: Text.WrapAnywhere
-            }
+            text: visible && card.permission.preview ? card.permission.preview : ""
         }
 
         SmallButton {
@@ -166,6 +142,32 @@ Rectangle {
             }
 
             Button {
+                id: alwaysButton
+                objectName: "alwaysAllowButton"
+                visible: card.alwaysLabel.length > 0
+                text: "Always Allow (Session)"
+                onClicked: card.alwaysClicked(card.requestId)
+                background: Rectangle {
+                    radius: Theme.radiusSm
+                    color: alwaysButton.hovered ? Theme.bgHover : "transparent"
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+                }
+                contentItem: Text {
+                    textFormat: Text.PlainText
+                    text: alwaysButton.text
+                    color: Theme.textPrimary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeSm
+                    font.weight: Font.Medium
+                    leftPadding: 12
+                    rightPadding: 12
+                    topPadding: 5
+                    bottomPadding: 5
+                }
+            }
+
+            Button {
                 text: "Reject"
                 onClicked: card.rejectClicked(card.requestId)
                 background: Rectangle {
@@ -189,6 +191,17 @@ Rectangle {
             }
 
             Item { Layout.fillWidth: true }
+        }
+
+        Text {
+            textFormat: Text.PlainText
+            visible: card.isPending && !card.hasArtifact && card.alwaysLabel.length > 0
+            text: "Always allow covers " + card.alwaysLabel + " until this coding session ends."
+            color: Theme.textMuted
+            font.family: Theme.fontSans
+            font.pixelSize: Theme.fontSizeXs
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
         }
     }
 }

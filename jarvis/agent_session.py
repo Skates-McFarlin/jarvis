@@ -59,6 +59,7 @@ def save_agent_session(
     always_allow: set[str] | list[str],
     compactions: int = 0,
     title: str = "",
+    task_id: int | None = None,
 ) -> Path:
     sid = _validate_session_id(session_id)
     folder = sessions_dir(state_dir)
@@ -71,6 +72,9 @@ def save_agent_session(
             prev = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(prev, dict) and isinstance(prev.get("created_at"), (int, float)):
                 created_at = float(prev["created_at"])
+            # A terminal that continues a chat's session keeps the link to that chat.
+            if task_id is None and isinstance(prev, dict) and isinstance(prev.get("task_id"), int):
+                task_id = prev["task_id"]
         except Exception:
             pass
 
@@ -88,6 +92,7 @@ def save_agent_session(
         "workspace_root": str(Path(workspace_root).resolve()),
         "permission_mode": permission_mode,
         "title": scrub_sensitive_text(title or "Coding session"),
+        "task_id": task_id,
         "created_at": created_at,
         "updated_at": now,
         "modified_files": list(dict.fromkeys(modified_files)),
@@ -133,6 +138,7 @@ def list_agent_sessions(
             "workspace_root": ws,
             "permission_mode": str(data.get("permission_mode") or "ask"),
             "title": str(data.get("title") or "Coding session"),
+            "task_id": data.get("task_id") if isinstance(data.get("task_id"), int) else None,
             "updated_at": float(data.get("updated_at") or 0.0),
             "message_count": len(data.get("messages") or ()),
             "modified_files": list(data.get("modified_files") or ()),

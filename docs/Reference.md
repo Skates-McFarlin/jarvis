@@ -50,11 +50,57 @@ The third completion commits the task and increments the project’s context gen
 
 Copy `jarvis.toml` to `jarvis.local.toml` for project-local tweaks. Change `local.project` for an independent sprint. Relative state and fixture paths are relative to the configuration file. The default SQLite database and server logs are under `.jarvis/`. Any `--config` or `--backend` selector goes before the subcommand.
 
+## Code mode
+
+Press **Code** under the message box to have the coding agent answer in the chat. The strip above the message box shows its controls:
+
+| Control | What it does |
+| --- | --- |
+| Folder | Chooses the project folder. The agent works only inside it. |
+| **Plan**, **Ask**, **Auto-edit** | Plan only reads. Ask waits for your approval before each edit and each command, except commands that only read. Auto-edit applies edits at once and still asks before commands that can change something. |
+| Chrome | Shows whether the Chrome extension is connected. |
+| **Undo** | Puts back the file from before the latest edit. |
+| **New session** | Starts an empty chat with a fresh agent. Files already written are kept. |
+
+While a message runs, the line above the message box shows the step, what it is doing and for how long, such as "Step 3/24 · Running pytest -q · 12 s". Press Esc in the message box to stop it.
+
+Each reply lists its steps, such as "Read app.py" and "Ran pytest -q". The list folds into one line when the reply is done. It is not saved, so a chat you open again shows only the messages.
+
+An approval card shows the diff or the command. **Always Allow (Session)** also approves later actions of the same kind, and the card names what that covers. A command is covered by its program, such as every `npm` command. A command with parentheses or several lines is covered only in its exact form, because it could run a second command. These rules end with the coding session.
+
+**Artifacts** lists every file changed in the session with its full diff. **Coding agent**, also on the right, shows:
+
+- the Chrome connection, with a button that copies the pairing token. The connection needs `enabled = true` under `[bridge]`.
+- the MCP servers. **Connect and list tools** starts them and lists what they offer.
+- background processes, such as a development server, with **Stop**.
+- what is always allowed, to remove one by one or all at once.
+- saved sessions. **Resume here** continues one with your next message, including one started with `jarvis agent` in a terminal. **Copy terminal command** continues it there instead.
+
+Ctrl+K has the same commands: turn Code mode on or off, choose the folder, switch the permission mode, undo, compact the context and resume the last session.
+
+### Slash commands
+
+Type `/` in the message box for a menu. The arrow keys move in it, Enter or Tab runs the command and Esc closes it. The commands match those of `jarvis agent`:
+
+| Command | What it does |
+| --- | --- |
+| `/plan`, `/ask`, `/auto` | Switch the permission mode. `/auto` also turns Code mode on. With Code mode off, `/plan` and `/ask` turn [plan mode](#plan-mode) on and off. |
+| `/diff`, `/undo` | Open everything the session changed, or undo the latest edit |
+| `/compact`, `/reset` | Shorten earlier tool results, or start an empty chat with a fresh agent |
+| `/sessions`, `/resume` | List saved sessions, or continue the latest one. `/resume ID` continues another. |
+| `/rules`, `/rules clear` | List or remove what is always allowed |
+| `/mcp`, `/chrome` | Open the **Coding agent** panel |
+| `/code` | Turn Code mode on or off |
+
+Any other text goes to the model, also when it starts with one of these words, such as "/plan a trip". Outside Code mode the menu lists your [skills](#skills) too, and a skill with the same name as a command replaces it.
+
+### Console errors from Chrome
+
+When the open tab is a page on `localhost` or `127.0.0.1` that has logged errors, the Jarvis side panel in Chrome shows how many. Click the count to send them to the window. Code mode opens with a drafted message and the errors attached, and nothing runs until you send it. The model gets the errors as untrusted data, because the page wrote them. This needs the window open and Chrome paired. After an update, reload the extension in `chrome://extensions`, and then the page.
+
 ## Review changes to a local project
 
-Open **Artifacts**, choose the project folder, describe the change and press **Propose edits**. Nothing is written until you approve the diff. You can [edit the proposed files](#the-artifacts-pane) or leave some out first. **Stop** ends the run. The result stays in the pane and in the task's chat.
-
-The same review is available from a terminal with a local text model running. Jarvis reads small source ranges, shows the proposed diff and project checks, and asks before it changes anything. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
+This review runs in a terminal with a local text model running. If it is interrupted, you can [resume it](#resume-a-run) in the window, where its diff opens in the [Artifacts pane](#the-artifacts-pane). Jarvis reads small source ranges, shows the proposed diff and project checks, and asks before it changes anything. The result lists files changed, the applied diff, and check exit codes. A stopped run or a failed check retains edits already written and records them on the task.
 Jarvis also requires the [project's own tests and linter](#checks-before-work-is-complete) to pass.
 
 ```powershell

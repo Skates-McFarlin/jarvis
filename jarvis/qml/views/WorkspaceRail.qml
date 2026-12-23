@@ -32,6 +32,7 @@ Rectangle {
                 { id: "memory", icon: "memory", tip: "Persistent Memory" },
                 { id: "tasks", icon: "tasks", tip: "Tasks & Agent Runs" },
                 { id: "artifacts", icon: "artifacts", tip: "Artifacts: Diffs, Drafts & Lists" },
+                { id: "agent", icon: "code", tip: "Coding Agent: Chrome, MCP, Processes & Sessions" },
                 { id: "diagnostics", icon: "diagnostics", tip: "Hardware & Diagnostics" }
             ]
 

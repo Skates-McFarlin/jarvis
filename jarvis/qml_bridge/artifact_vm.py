@@ -153,7 +153,8 @@ class ArtifactVM(QObject):
         return {"id": item["id"], "title": item["title"], "status": item["status"], "kind": artifact.get("kind", "text"),
                 "name": artifact.get("name", ""), "details": item["details"], "columns": item["columns"],
                 "canEdit": self._can_edit(), "canEditText": self._can_edit() and bool(
-                    artifacts.editable_fields(artifact)), "isRequest": item["source"] == "request"}
+                    artifacts.editable_fields(artifact)), "isRequest": item["source"] == "request",
+                "alwaysLabel": item.get("always", "")}
 
     @Property(bool, notify=currentChanged)
     def isOpen(self) -> bool:
@@ -194,7 +195,7 @@ class ArtifactVM(QObject):
             artifact = self._artifact(entry_id)
             self._show({"id": entry_id, "title": request["title"], "status": request["status"], "source": "request",
                         "details": self._notes(request["details"], artifact), "artifact": artifact,
-                        "tool": request["tool"]})
+                        "tool": request["tool"], "always": request.get("alwaysLabel", "")})
 
     @Slot(str, str)
     def openText(self, title: str, text: str) -> None:
@@ -314,6 +315,13 @@ class ArtifactVM(QObject):
                 self._banner(str(exc), "warning")
                 return
         self._workspace_vm.answer_request(item["id"], True, changes)
+
+    @Slot()
+    def approveAlways(self) -> None:
+        """Approve, and let the coding agent do the same kind of action for the rest of its session."""
+        item = self._current
+        if item is not None and item.get("always") and item["status"] == "pending":
+            self._workspace_vm.answer_request(item["id"], True, {"always": True})
 
     @Slot()
     def reject(self) -> None:

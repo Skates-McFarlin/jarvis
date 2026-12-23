@@ -335,6 +335,9 @@ class QtRuntimeAdapter(QObject):
         surface_kind: str = "workspace",
         task_id: int | None = None,
         auto_save_session: bool = True,
+        resume_session: str = "",
+        on_agent: Any = None,
+        page_errors: Any = None,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
@@ -354,6 +357,9 @@ class QtRuntimeAdapter(QObject):
             surface_kind=surface_kind,
             task_id=task_id,
             auto_save_session=auto_save_session,
+            resume_session=resume_session,
+            on_agent=on_agent,
+            page_errors=page_errors,
             turn_id=turn_id,
             run_id=run_id,
         )

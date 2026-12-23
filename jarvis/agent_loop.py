@@ -21,7 +21,7 @@ from typing import Any, Callable, Literal
 
 from . import stop_hooks
 from .agent_session import load_agent_session, new_session_id, save_agent_session
-from .agent_shell import BackgroundProcessManager, DEFAULT_SHELL_TIMEOUT, classify_command, run_shell_command
+from .agent_shell import BackgroundProcessManager, DEFAULT_SHELL_TIMEOUT, classify_command, command_rule, run_shell_command
 from .cancellation import check_turn
 from .config import Config, JarvisError
 from .context_budget import (
@@ -542,6 +542,8 @@ class CodingAgent:
         self.bg_processes = BackgroundProcessManager()
         self._last_prompt = ""
         self.session_id: str = session_id or new_session_id()
+        # The conversation that shows this session, when there is one.
+        self.task_id: int | None = None
         self.auto_save_session = bool(auto_save_session)
         self.steering_source = steering_source
         self._steering_lock = threading.Lock()
@@ -663,6 +665,7 @@ class CodingAgent:
             modified_files=self.workspace.modified_paths,
             always_allow=self.always_allow,
             compactions=self.compactions,
+            task_id=self.task_id,
         )
 
     def resume_session(self, session_id: str) -> dict[str, Any]:
@@ -778,6 +781,7 @@ class CodingAgent:
             tuple(sorted(self.taint.sources)),
             self.cancel,
             details,
+            rule=key,
         )
         with pause_turn_limit():
             answer = self.confirm(req)
@@ -886,12 +890,11 @@ class CodingAgent:
                 or (risk == "check" and self.permission_mode == "ask")
             )
             if needs_confirm:
-                head = Path(command.strip().split()[0]).name.lower() if command.strip() else "shell"
                 self._require_approval(
                     "run_command",
                     f"Run shell command ({risk})",
                     f"cwd: {self.workspace.folder.root}\n$ {command}\n\n{reason}",
-                    rule_key=f"run_command:{head}",
+                    rule_key=command_rule(command),
                 )
             self.taint.mark("tool")
             return run_shell_command(command, self.workspace.folder.root, self.cancel, timeout=timeout), "tool_output"
@@ -908,6 +911,7 @@ class CodingAgent:
                 "start_background_process",
                 "Start background process",
                 f"cwd: {self.workspace.folder.root}\n$ {command}\n\nProcess will be terminated automatically when the session closes.",
+                rule_key=f"start_background_process:={command.strip()}",
             )
             self.taint.mark("tool")
             return self.bg_processes.start(command, self.workspace.folder.root), "tool_output"
@@ -1204,14 +1208,22 @@ class CodingAgent:
         prompt: str,
         *,
         on_text: Callable[[str], None] | None = None,
+        page_errors: dict[str, Any] | None = None,
     ) -> AgentTurnResult:
-        """Execute one full user turn in the unified loop, continuing cleanly across tool calls and check repairs."""
+        """Execute one full user turn in the unified loop, continuing cleanly across tool calls and check repairs.
+
+        page_errors is what a web page logged to its console. The page wrote it, so it is untrusted data.
+        """
         if not prompt or not prompt.strip():
             raise JarvisError("Provide a nonempty request.")
         started = time.monotonic()
         self._last_prompt = prompt.strip()
         self._refresh_mcp_tools()
         self.messages.append({"role": "user", "content": self._last_prompt})
+        if page_errors:
+            self.taint.mark("web")
+            self.messages.append(untrusted_message(page_errors, source="webpage",
+                                                   label="Untrusted console errors of the user's page (JSON data):"))
 
         start_modified_count = len(self.workspace.modified_paths)
         recorded_calls: list[dict[str, Any]] = []
@@ -1390,7 +1402,8 @@ class CodingAgent:
                         src_kind = "tool_output"
                         ok_status = code
                 recorded_calls.append({"tool": fn_name, "status": ok_status})
-                self._emit({"type": "tool_end", "tool": fn_name, "status": ok_status})
+                self._emit({"type": "tool_end", "tool": fn_name, "arguments": parsed, "status": ok_status,
+                            "payload": payload})
                 fitted, _ = fit_tool_output(payload, per_tool_budget, query=prompt)
                 if use_native:
                     self.messages.append(untrusted_message(fitted, source=src_kind, role="tool", tool_call_id=cid))

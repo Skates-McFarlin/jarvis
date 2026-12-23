@@ -37,6 +37,7 @@ Rectangle {
                     if (AppState.activeWorkspaceTab === "memory") return "Memory"
                     if (AppState.activeWorkspaceTab === "tasks") return "Tasks"
                     if (AppState.activeWorkspaceTab === "artifacts") return "Artifacts"
+                    if (AppState.activeWorkspaceTab === "agent") return "Coding agent"
                     return "Diagnostics"
                 }
                 color: Theme.textPrimary
@@ -52,7 +53,10 @@ Rectangle {
                 iconSize: 14
                 buttonSize: 26
                 tooltipText: "Refresh"
-                onClicked: WorkspaceVM.refreshAll()
+                onClicked: {
+                    WorkspaceVM.refreshAll()
+                    if (AppState.activeWorkspaceTab === "agent") CodingVM.refresh()
+                }
             }
 
             IconButton {
@@ -86,6 +90,13 @@ Rectangle {
         ArtifactsPane {
             objectName: "artifactsPane"
             visible: AppState.activeWorkspaceTab === "artifacts"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+        }
+
+        AgentTab {
+            objectName: "agentTab"
+            visible: AppState.activeWorkspaceTab === "agent"
             Layout.fillWidth: true
             Layout.fillHeight: true
         }

@@ -33,7 +33,7 @@ QML_IMPORT_MAJOR_VERSION = 1
 
 _LAYOUT_MODES = ("compact", "standard", "expanded")
 _THEME_MODES = ("dark", "light", "high_contrast")
-_WORKSPACE_TABS = ("knowledge", "memory", "tasks", "artifacts", "diagnostics")
+_WORKSPACE_TABS = ("knowledge", "memory", "tasks", "artifacts", "agent", "diagnostics")
 
 
 @QmlElement

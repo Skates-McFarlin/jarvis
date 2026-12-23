@@ -12,6 +12,7 @@ from uuid import uuid4
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..agent_steps import rule_label
 from ..app_context import ShellContext
 from ..diagnostics import export_diagnostic_bundle, request_dump_summary
 from ..config import JarvisError
@@ -146,17 +147,11 @@ class WorkspaceVM(QObject):
         self._code_result: str = ""
         saved_perm = app_state.window_layout.get("code_permission_mode") if app_state is not None else None
         self._code_permission_mode: str = saved_perm if saved_perm in {"plan", "ask", "auto_edit"} else "ask"
-        self._last_agent_workspace: Any | None = None
-        self._coding_agent: Any | None = None
-        self._coding_agent_folder: str = ""
-        self._coding_turn_count: int = 0
-        self._code_stream_prefix: str = ""
         self._triage_run_id: str = ""
         self._chrome_dev_connected: bool = False
         self._chrome_poll_timer = QTimer(self)
         self._chrome_poll_timer.setInterval(4000)
         self._chrome_poll_timer.timeout.connect(self._poll_chrome_dev_status)
-        self.destroyed.connect(self._close_coding_agent)
 
         # Diagnostics summary
         self._diagnostics_rows: list[dict[str, str]] = []
@@ -205,8 +200,6 @@ class WorkspaceVM(QObject):
         adapter.permission_resolved.connect(self._on_permission_resolved)
         adapter.phase_changed.connect(self._on_phase_changed)
         adapter.tool_progress.connect(self._on_tool_progress)
-        if hasattr(adapter, "token_delta"):
-            adapter.token_delta.connect(self._on_token_delta)
         adapter.recovery_completed.connect(self._load_saved_runs)
         adapter.remote_event.connect(self._on_remote_event)
         adapter.run_completed.connect(self._on_run_completed)
@@ -478,19 +471,10 @@ class WorkspaceVM(QObject):
         return self._code_permission_mode
 
     @Property(bool, notify=codeEditChanged)
-    def canUndoCodeEdit(self) -> bool:
-        ws = self._last_agent_workspace
-        return bool(ws is not None and getattr(ws, "checkpoints", None))
-
-    @Property(bool, notify=codeEditChanged)
     def chromeDevConnected(self) -> bool:
         srv = getattr(self._context, "bridge_server", None) if self._context is not None else None
         dev = getattr(srv, "dev_bridge", None) if srv is not None else None
         return bool(dev.is_connected()) if dev is not None else False
-
-    @Property(int, notify=codeEditChanged)
-    def codingSessionTurns(self) -> int:
-        return self._coding_turn_count
 
     @Property("QVariantList", notify=interruptedRunsChanged)
     def interruptedRuns(self) -> list[dict[str, Any]]:
@@ -867,33 +851,9 @@ class WorkspaceVM(QObject):
     def setCodeFolder(self, folder: str) -> None:
         if not folder.strip():
             return
-        new_folder = str(Path(folder.strip()))
-        if self._coding_agent_folder and new_folder != self._coding_agent_folder:
-            self._close_coding_agent()
-        self._code_folder = new_folder
+        self._code_folder = str(Path(folder.strip()))
         if self._app_state is not None:
             self._app_state.window_layout.update({"code_folder": self._code_folder})
-        self.codeEditChanged.emit()
-
-    def _close_coding_agent(self) -> None:
-        agent, self._coding_agent = self._coding_agent, None
-        self._coding_agent_folder = ""
-        self._coding_turn_count = 0
-        if agent is not None:
-            try:
-                agent.close()
-            except Exception:
-                pass
-
-    @Slot()
-    def resetCodingAgent(self) -> None:
-        """Close the active multi-turn coding session (stopping any background servers) and start fresh."""
-        if self._code_run_id:
-            return
-        self._close_coding_agent()
-        self._last_agent_workspace = None
-        self._code_result = ""
-        self._code_stream_prefix = ""
         self.codeEditChanged.emit()
 
     @Slot(str)
@@ -905,61 +865,6 @@ class WorkspaceVM(QObject):
         if self._app_state is not None:
             self._app_state.window_layout.update({"code_permission_mode": cleaned})
         self.codeEditChanged.emit()
-
-    @Slot(str, result=bool)
-    def startCodingAgent(self, goal: str) -> bool:
-        """Run or continue a multi-turn unified CodingAgent session on the chosen folder."""
-        if self._code_run_id:
-            return False
-        if not goal.strip():
-            problem = "Describe what you want the coding agent to do."
-        elif not self._code_folder or not Path(self._code_folder).is_dir():
-            problem = "Choose the project folder first."
-        else:
-            problem = self._busy_reason()
-        if problem:
-            self._show_banner(problem, "warning")
-            return False
-        clean_goal = goal.strip()
-        if self._coding_agent is not None and self._coding_agent_folder != self._code_folder:
-            self._close_coding_agent()
-        prefix = (self._code_result.rstrip() + "\n\n---\n\n") if (self._coding_agent is not None and self._code_result.strip()) else ""
-        self._code_stream_prefix = f"{prefix}> {clean_goal}\n\n"
-        self._code_stage = "Starting agent"
-        self._code_result = self._code_stream_prefix
-        self._code_run_id, self._code_run_folder = uuid4().hex, self._code_folder
-        bridge_server = getattr(self._context, "bridge_server", None)
-        self._context.adapter.submit_coding_agent(
-            self._context.config,
-            self._context.state,
-            self._context.runtime,
-            Path(self._code_folder),
-            clean_goal,
-            permission_mode=self._code_permission_mode,
-            bridge_server=bridge_server,
-            existing_agent=self._coding_agent,
-            keep_alive=True,
-            auto_save_session=True,
-            run_id=self._code_run_id,
-        )
-        self.codeEditChanged.emit()
-        return True
-
-    @Slot(result=bool)
-    def undoLastCodeEdit(self) -> bool:
-        """Revert the most recent file edit checkpoint made by the unified coding agent."""
-        ws = self._last_agent_workspace
-        if ws is None or not getattr(ws, "checkpoints", None):
-            return False
-        try:
-            reverted = ws.undo_last_checkpoint()
-        except Exception as exc:
-            self._show_banner(f"Undo failed: {exc}", "warning")
-            return False
-        self._code_result = f"Reverted {reverted['path']} ({reverted['status']})."
-        self._show_banner(self._code_result, "info")
-        self.codeEditChanged.emit()
-        return True
 
     @Slot(str, result=bool)
     def startCodeEdit(self, goal: str) -> bool:
@@ -1017,28 +922,10 @@ class WorkspaceVM(QObject):
         if self._code_run_id and getattr(event, "run_id", None) == self._code_run_id:
             self._set_code_stage(str(getattr(event, "detail", "") or self._code_stage))
 
-    def _on_token_delta(self, event: Any) -> None:
-        if self._code_run_id and getattr(event, "run_id", None) == self._code_run_id:
-            chunk = str(getattr(event, "text", "") or "")
-            if chunk:
-                self._code_result += chunk
-                self.codeEditChanged.emit()
-
     def _finish_code_edit(self, event: Any, result: str) -> bool:
         if not self._code_run_id or getattr(event, "run_id", None) != self._code_run_id:
             return False
-        raw_res = getattr(event, "result", None)
-        if isinstance(raw_res, dict) and "agent" in raw_res:
-            self._coding_agent = raw_res["agent"]
-            self._coding_agent_folder = self._code_run_folder
-            self._coding_turn_count += 1
-            self._last_agent_workspace = raw_res.get("workspace")
-            final_display = self._code_stream_prefix + result
-        else:
-            if isinstance(raw_res, dict) and "workspace" in raw_res:
-                self._last_agent_workspace = raw_res["workspace"]
-            final_display = result
-        self._code_run_id, self._code_stage, self._code_result = "", "", final_display
+        self._code_run_id, self._code_stage, self._code_result = "", "", result
         self.codeEditChanged.emit()
         self.refreshTasks()
         if self._chat_vm is not None:
@@ -1252,6 +1139,7 @@ class WorkspaceVM(QObject):
             "details": str(getattr(event, "details", "") or ""),
             "status": "pending",
             "expanded": True,
+            "alwaysLabel": rule_label(event.always_rule) if getattr(event, "always_rule", "") else "",
         }
         self._approvals = [a for a in self._approvals if a["requestId"] != req_id]
         self._approvals.insert(0, entry)

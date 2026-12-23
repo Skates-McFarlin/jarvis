@@ -51,6 +51,8 @@ MAX_REQUEST_BYTES = 1024 * 1024
 MAX_FOLDED_PAGES = 12
 MAX_PAGE_CHARS = 48000
 INLINE_FOLD_TOKEN_LIMIT = 3000
+MAX_CONSOLE_ERRORS = 20
+MAX_CONSOLE_ERROR_CHARS = 500
 _EXT_ID_RE = re.compile(r"^[a-p]{32}$")
 _EXT_ORIGIN_RE = re.compile(r"^chrome-extension://([a-p]{32})$")
 
@@ -141,6 +143,24 @@ class BridgeAuth:
             return False
         paired = data.get("extension_ids") or []
         return (ext_id in paired) if paired else True
+
+
+def console_report(body: dict[str, Any]) -> dict[str, Any]:
+    """The errors a page on this computer logged, cut to size. Raises JarvisError when it is another site or empty."""
+    url, _ = sanitize_http_url(str(body.get("url") or ""), allow_empty=False)
+    parts = urlsplit(url)
+    if parts.hostname not in ("localhost", "127.0.0.1"):
+        raise JarvisError("Console errors can only be sent from a page on localhost.")
+    raw = body.get("errors")
+    errors: list[str] = []
+    for item in raw if isinstance(raw, list) else ():
+        text = item.replace("\0", "").strip()[:MAX_CONSOLE_ERROR_CHARS] if isinstance(item, str) else ""
+        if text and text not in errors:
+            errors.append(text)
+    if not errors:
+        raise JarvisError("This page has no console errors.")
+    # A query string can hold a token, and the errors do not need it.
+    return {"url": f"{parts.scheme}://{parts.netloc}{parts.path}", "errors": errors[-MAX_CONSOLE_ERRORS:]}
 
 
 def _format_folded_attachments(folded_pages: Any) -> list[dict[str, str]]:
@@ -252,6 +272,8 @@ class BridgeServer:
         self.web_memory = WebMemoryIndex(config.state_dir, config.project)
         self.dev_bridge = ChromeDevBridge()
         self.turns_factory = turns_factory
+        # Takes a page's console errors. The window sets it, on any thread.
+        self.on_console_report: Callable[[dict[str, Any]], None] | None = None
         self.host = host
         self.port = bridge_port(config) if port is None else int(port)
         self.auth = auth if auth is not None else BridgeAuth(config.state_dir)
@@ -263,6 +285,10 @@ class BridgeServer:
         if self._httpd is not None:
             return int(self._httpd.server_address[1])
         return self.port
+
+    @property
+    def is_running(self) -> bool:
+        return self._httpd is not None
 
     @property
     def base_url(self) -> str:
@@ -530,6 +556,13 @@ class BridgeServer:
                             pinned=bool(body.get("pinned", False)),
                         )
                         self._send_json(HTTPStatus.CREATED, {"card": card}, origin=origin)
+                        return
+                    if path == "/v1/dev/console":
+                        report = console_report(body)
+                        if server_ref.on_console_report is None:
+                            raise JarvisError("Open the Jarvis window to send console errors to it.")
+                        server_ref.on_console_report(report)
+                        self._send_json(HTTPStatus.OK, {"accepted": len(report["errors"])}, origin=origin)
                         return
                     if path == "/v1/fold/session":
                         self._handle_fold_session(body, origin)

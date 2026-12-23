@@ -10,6 +10,7 @@ from PySide6.QtCore import Property, QModelIndex, QObject, QPersistentModelIndex
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QmlElement, QmlSingleton
 
+from ..agent_steps import chat_tool_state, plain_tool_name, rule_label
 from ..app_context import ShellContext
 from ..config import JarvisError
 from ..context_budget import estimate_tokens
@@ -54,7 +55,8 @@ def parse_structured_blocks(text: str, *, theme_mode: str = "dark") -> list[dict
                 {
                     "kind": "code",
                     "language": block.language or "text",
-                    "rawText": block.raw_text,
+                    # Without the fence lines, which are neither shown nor copied.
+                    "rawText": block.code_text or block.raw_text,
                     "htmlBody": block.html_body,
                     "codeIndex": code_idx,
                     "lineCount": max(1, block.raw_text.count("\n") + 1),
@@ -180,6 +182,8 @@ class QmlTranscriptModel(TranscriptListModel):
             "decisionReason": card.decision_reason,
             "diffExpanded": card.diff_expanded,
             "hasArtifact": card.has_artifact,
+            "preview": card.preview,
+            "alwaysLabel": rule_label(card.always_rule) if card.always_rule else "",
             "fileChanges": [
                 {
                     "path": fc.path,
@@ -199,13 +203,13 @@ class QmlTranscriptModel(TranscriptListModel):
             return {"count": 0, "expanded": False, "items": []}
         return {
             "count": len(ta.items),
-            "expanded": ta.expanded,
+            "expanded": msg.is_streaming if ta.expanded is None else ta.expanded,
+            "failed": sum(item.status == "failed" for item in ta.items),
             "items": [
                 {
                     "tool": item.tool,
-                    "label": str(getattr(item, "label", "") or item.stage or item.tool),
+                    "label": item.detail or plain_tool_name(item.tool),
                     "status": item.status,
-                    "detail": item.detail,
                 }
                 for item in ta.items
             ],
@@ -217,9 +221,6 @@ class QmlTranscriptModel(TranscriptListModel):
             parts.append(msg.status)
         if n := sum(not c.diff for c in msg.citations):
             parts.append(f"{n} {'doc' if n == 1 else 'docs'} cited")
-        if msg.tool_activity and msg.tool_activity.items:
-            n = len(msg.tool_activity.items)
-            parts.append(f"{n} {'tool' if n == 1 else 'tools'}")
         return " · ".join(parts)
 
     def data(
@@ -273,7 +274,8 @@ class QmlTranscriptModel(TranscriptListModel):
             self.dataChanged.emit(
                 idx,
                 idx,
-                [self.TextRole, self.BlocksRole, self.StatusRole, self.StreamingRole, self.RoutingSummaryRole],
+                [self.TextRole, self.BlocksRole, self.StatusRole, self.StreamingRole, self.RoutingSummaryRole,
+                 self.ToolActivityRole],
             )
         return row
 
@@ -683,6 +685,18 @@ class ChatVM(QObject):
         self._context.adapter.approve_permission(request_id)
 
     @Slot(str)
+    def approvePermissionAlways(self, request_id: str) -> None:
+        """Approve, and let the coding agent do the same kind of action for the rest of its session."""
+        row = self._transcript_model.row_for_permission(request_id)
+        card = self._transcript_model.messages()[row].permission if row >= 0 else None
+        if self._context is not None and card is not None and card.always_rule:
+            self._context.adapter.approve_permission(request_id, "", {"always": True})
+
+    @Slot(int)
+    def toggleToolActivity(self, row: int) -> None:
+        self._transcript_model.toggle_tool_activity(row)
+
+    @Slot(str)
     def denyPermission(self, request_id: str) -> None:
         if self._context is None or not request_id:
             return
@@ -745,15 +759,33 @@ class ChatVM(QObject):
         if turn_id in self._background_run_turn_ids:
             return
         row = self._transcript_model.row_for_turn(turn_id) if turn_id else self._transcript_model.rowCount() - 1
-        if row >= 0:
-            item = ToolActivityItem(
-                tool=str(getattr(event, "tool", "") or "tool"),
-                stage=str(getattr(event, "stage", "") or getattr(event, "label", "") or ""),
-                status=str(getattr(event, "status", "") or "running"),
-                target=str(getattr(event, "target", "") or ""),
-                detail=str(getattr(event, "detail", "") or ""),
-            )
+        item = self.timeline_item(event)
+        if row >= 0 and item is not None:
             self._transcript_model.record_tool_activity(row, item)
+
+    @staticmethod
+    def timeline_item(event: Any) -> ToolActivityItem | None:
+        """One row of the step list, or None for bookkeeping such as the choice of a tool."""
+        tool, stage, status = event.tool, event.stage, event.status
+        if not tool or stage in ("route", "answer", "history") or (stage, status) == ("proposal", "repaired"):
+            return None
+        target = str(event.target or "")
+        if stage in ("step", "skill_run"):  # These events name their own label and state.
+            label, state = event.detail, status
+            if stage == "skill_run" and state != "running":
+                state = chat_tool_state(state)
+        else:
+            label = plain_tool_name(tool)
+            if stage == "progress":
+                label = f"{label}: {event.detail}" if event.detail else label
+            elif stage == "outcome" and target:
+                label = f"{label} · {target}"
+            working = stage in ("progress", "execute", "confirm") or status in ("received", "parsed")
+            state = "running" if working else chat_tool_state(status)
+            if state == "failed":
+                label = f"{label} · {status.replace('_', ' ')}"
+        return ToolActivityItem(tool=tool, stage=stage, status=state, target=target, detail=label,
+                                call_id=str(event.tool_call_id or ""))
 
     @Slot(object)
     def _on_permission_requested(self, event: Any) -> None:

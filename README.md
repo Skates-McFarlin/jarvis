@@ -13,7 +13,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Work by voice.** Push to talk or say "Hey Jarvis", with speech recognition and speech output running locally. Talk over an answer to interrupt it.
 - **Read your screen.** Ask about a window and Jarvis reads its buttons, fields and text directly from Windows, so any chat model can answer. Text recognition or a local vision model covers monitors and apps that draw their own content.
 - **Ask before acting.** Code diffs, email drafts and CSV lists open in the **Artifacts** pane, where you can edit them or leave parts out before you approve. Tools are limited to folders you choose.
-- **Unified local coding agent.** Run `python -m jarvis agent .` (or click **Run agent** in the **Artifacts** pane) for an incremental coding harness with `Plan`, `Ask`, and `Auto-edit` modes, undo checkpoints, ripgrep search, AST symbol outlines, approval-gated shell commands, direct native MCP tool projection (stdio and Streamable HTTP), and live Chrome Dev Bridge + Vision inspection.
+- **Unified local coding agent.** Run `python -m jarvis agent .` (or turn on **Code** under the message box) for an incremental coding harness with `Plan`, `Ask`, and `Auto-edit` modes, undo checkpoints, ripgrep search, AST symbol outlines, approval-gated shell commands, direct native MCP tool projection (stdio and Streamable HTTP), and live Chrome Dev Bridge + Vision inspection.
 - **Plan first.** Press **Plan** to keep Jarvis read-only until you approve its steps. Code edits are complete only when the project's tests and linter pass, and email batches only when every row has a valid draft.
 - **Pick up where it stopped.** Replies, email batches, code edits and approvals are saved step by step, so a crash or restart does not lose finished work. Scheduled jobs such as a morning mail triage can run without the window.
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
@@ -71,11 +71,11 @@ Type a message and press **Enter**. **Shift+Enter** starts a new line. While Jar
 
 Point to a message to edit it, or to a reply to regenerate it. The old version is kept, and the arrows under the reply switch between versions.
 
-The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, open **Artifacts**, choose a project folder and describe the change.
+The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, press **Code** under the message box, choose a project folder and describe the change. Type `/` in the message box for commands such as `/undo`, and press Esc to stop a reply. See [Code mode](docs/Reference.md#code-mode).
 
 To delete a chat, point to it in the history list and click the bin icon. Deleted chats cannot be restored.
 
-**Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Artifacts and Diagnostics.
+**Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Artifacts, Coding agent and Diagnostics.
 
 To ask about your own files, open **Knowledge** and add a folder. Jarvis reads Markdown, text, PDF, Word, HTML and most source code. It skips dependency folders, build output and large data files. The first folder also downloads a small search model.
 

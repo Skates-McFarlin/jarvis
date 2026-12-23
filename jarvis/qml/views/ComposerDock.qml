@@ -40,6 +40,45 @@ Item {
             anchors.margins: 10
             spacing: 8
 
+            CodeStrip {
+                objectName: "codeStrip"
+                visible: ComposerVM.codeMode
+                Layout.fillWidth: true
+            }
+
+            // What the current run is doing
+            RowLayout {
+                objectName: "runProgress"
+                visible: ComposerVM.progress.length > 0
+                Layout.fillWidth: true
+                spacing: 6
+
+                Rectangle {
+                    Layout.leftMargin: 4
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: Theme.accent
+                }
+                Text {
+                    textFormat: Text.PlainText
+                    text: ComposerVM.progress
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    elide: Text.ElideMiddle
+                    Layout.fillWidth: true
+                }
+                Text {
+                    textFormat: Text.PlainText
+                    text: "Esc to stop"
+                    color: Theme.textMuted
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    Layout.rightMargin: 4
+                }
+            }
+
             // Attachment chips row
             Flow {
                 visible: ComposerVM.attachments.length > 0
@@ -126,6 +165,13 @@ Item {
                 }
             }
 
+            SlashMenu {
+                id: slashMenu
+                objectName: "slashMenu"
+                visible: count > 0
+                Layout.fillWidth: true
+            }
+
             // Multi-line input area
             Flickable {
                 Layout.fillWidth: true
@@ -143,7 +189,7 @@ Item {
                     width: parent.width
                     text: ComposerVM.text
                     placeholderText: ComposerVM.isBusy ? "Enter redirects this run · Alt+Enter sends after it"
-                                                       : "Message Jarvis… (Ctrl+K for commands)"
+                                                       : "Message Jarvis… (/ for commands)"
                     placeholderTextColor: Theme.textMuted
                     color: Theme.textPrimary
                     selectionColor: Theme.accentSoft
@@ -155,12 +201,39 @@ Item {
                     background: Item {}
 
                     onTextChanged: ComposerVM.setText(text)
+                    Connections {
+                        target: ComposerVM
+                        function onFocusRequested() {
+                            inputField.forceActiveFocus()
+                            inputField.cursorPosition = inputField.length
+                        }
+                    }
+                    // Esc closes the menu first, then stops the run, then leaves an edit.
+                    Keys.onEscapePressed: (event) => {
+                        if (slashMenu.visible) ComposerVM.closeMenu()
+                        else if (ComposerVM.isBusy) ComposerVM.cancel()
+                        else if (ComposerVM.isEditing) ComposerVM.cancelEditing()
+                        else event.accepted = false
+                    }
+                    Keys.onUpPressed: (event) => {
+                        if (slashMenu.visible) slashMenu.decrementCurrentIndex()
+                        else event.accepted = false
+                    }
+                    Keys.onDownPressed: (event) => {
+                        if (slashMenu.visible) slashMenu.incrementCurrentIndex()
+                        else event.accepted = false
+                    }
+                    Keys.onTabPressed: (event) => {
+                        if (slashMenu.visible) ComposerVM.chooseMenuItem(slashMenu.currentIndex)
+                        else event.accepted = false
+                    }
                     Keys.onReturnPressed: (event) => {
                         if (event.modifiers & Qt.ShiftModifier) {
                             event.accepted = false
                         } else {
                             event.accepted = true
-                            if (event.modifiers & Qt.AltModifier) ComposerVM.sendAfter()
+                            if (slashMenu.visible) ComposerVM.chooseMenuItem(slashMenu.currentIndex)
+                            else if (event.modifiers & Qt.AltModifier) ComposerVM.sendAfter()
                             else ComposerVM.send()
                         }
                     }
@@ -274,7 +347,7 @@ Item {
                 // Thinking toggle: instant on/off without reloading the model
                 PillBadge {
                     objectName: "thinkingTogglePill"
-                    visible: AppState.supportsThinking
+                    visible: AppState.supportsThinking && container.width > 360
                     text: AppState.thinkingEnabled ? "Think" : "No Think"
                     iconName: AppState.thinkingEnabled ? "sparkle" : ""
                     tone: AppState.thinkingEnabled ? "accent" : "neutral"
@@ -288,6 +361,7 @@ Item {
                 // Plan mode: only read until a plan is approved
                 PillBadge {
                     objectName: "planModePill"
+                    visible: !ComposerVM.codeMode  // The strip above has the coding agent's modes.
                     text: "Plan"
                     iconName: ComposerVM.planMode ? "check" : ""
                     tone: ComposerVM.planMode ? "accent" : "neutral"
@@ -301,9 +375,7 @@ Item {
                 // Code mode: route main chat turns through the unified CodingAgent
                 PillBadge {
                     objectName: "codeModePill"
-                    text: ComposerVM.codeMode && WorkspaceVM.codeFolderName
-                          ? ("Code · " + WorkspaceVM.codeFolderName)
-                          : "Code"
+                    text: "Code"
                     iconName: ComposerVM.codeMode ? "check" : ""
                     tone: ComposerVM.codeMode ? "accent" : "neutral"
                     clickable: true
@@ -316,7 +388,7 @@ Item {
 
                 // Clickable Role Preset Badge
                 PillBadge {
-                    visible: !container.narrow
+                    visible: container.width > 540
                     text: ComposerVM.roleTag
                     tone: "accent"
                     clickable: true
@@ -329,7 +401,7 @@ Item {
                 // Model pill (hidden in narrow compact widths to prevent clipping)
                 PillBadge {
                     id: modelPill
-                    visible: !dock.compactMode && container.width > 540
+                    visible: !dock.compactMode && container.width > 660
                     text: AppState.modelName
                     iconName: "cpu"
                     tone: modelPickerPopup.visible ? "accent" : "neutral"
@@ -623,7 +695,7 @@ Item {
 
                     ToolTip.visible: hovered
                     ToolTip.delay: 400
-                    ToolTip.text: ComposerVM.isBusy ? "Stop generating" : "Send (Enter)"
+                    ToolTip.text: ComposerVM.isBusy ? "Stop (Esc)" : "Send (Enter)"
 
                     background: Rectangle {
                         radius: width / 2

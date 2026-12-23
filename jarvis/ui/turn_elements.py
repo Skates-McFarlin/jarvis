@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+import re
 from typing import Any, Literal
 
 from ..runtime_events import PermissionRequestedEvent
@@ -59,6 +60,8 @@ class ToolActivityItem:
     status: str = ""
     target: str = ""
     detail: str = ""
+    # Events with the same id describe one step, so the later one updates the row.
+    call_id: str = ""
 
 
 @dataclass(slots=True)
@@ -66,10 +69,21 @@ class ToolActivitySummary:
     """Collapsible tool-activity and execution-result summary attached to a turn."""
 
     items: list[ToolActivityItem] = field(default_factory=list)
-    expanded: bool = False
+    # None until the user opens or closes it. Until then it is open while the turn works.
+    expanded: bool | None = None
 
     def add_item(self, item: ToolActivityItem) -> None:
-        self.items.append(item)
+        """Add a step, or update the last one when it is still running and this is news about it."""
+        last = self.items[-1] if self.items else None
+        if (last is not None and item.call_id and last.status == "running"
+                and (last.call_id, last.tool) == (item.call_id, item.tool)):
+            self.items[-1] = item
+        else:
+            self.items.append(item)
+
+    def settle(self) -> None:
+        """Mark steps that never reported an end, because the turn stopped, as stopped."""
+        self.items = [replace(item, status="stopped") if item.status == "running" else item for item in self.items]
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,11 +169,22 @@ class PermissionCard:
     gate_notes: tuple[str, ...] = ()
     # The content is an artifact, so the card only links to the Artifacts pane.
     has_artifact: bool = False
+    # The session rule "always allow" would add, or empty when this run keeps none.
+    always_rule: str = ""
+
+    @property
+    def preview(self) -> str:
+        """The request's text with each diff once. details often repeats the diffs of file_changes."""
+        if not any(change.diff_text for change in self.file_changes):
+            return self.details
+        intro = re.split(r"^(?:--- |@@)", self.details, maxsplit=1, flags=re.MULTILINE)[0].strip()
+        return "\n\n".join(part for part in [intro, *(change.diff_text for change in self.file_changes)] if part)
 
     @classmethod
     def from_event(cls, event: PermissionRequestedEvent) -> PermissionCard:
         gate_notes = tuple(getattr(event, "gate_notes", ()) or ())
         has_artifact = getattr(event, "artifact", None) is not None
+        always_rule = str(getattr(event, "always_rule", "") or "")
         file_changes = [] if has_artifact else parse_file_changes_from_payload(event.payload, event.details)
         return cls(
             request_id=event.request_id,
@@ -170,6 +195,8 @@ class PermissionCard:
             idempotency_key=event.idempotency_key,
             file_changes=file_changes,
             gate_notes=gate_notes,
-            diff_expanded=UNTRUSTED_NOTE in gate_notes,
+            # A coding agent's edit is shown at once, so nobody has to approve it unseen.
+            diff_expanded=UNTRUSTED_NOTE in gate_notes or bool(always_rule),
             has_artifact=has_artifact,
+            always_rule=always_rule,
         )
