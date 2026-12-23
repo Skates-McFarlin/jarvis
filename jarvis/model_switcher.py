@@ -181,6 +181,7 @@ class ModelSwitcher:
         # Set when a load and its rollback both failed. The registry still names the rollback model,
         # which startup should load, but no server runs it, so asking for it must load it again.
         self._model_unloaded = False
+        self._vision_loaded = False
         # The settings the server was last loaded with. Recovery may have lowered them below the saved ones.
         self._running_profile: ModelProfile = self.registry.active_profile
         self._active_harness: HarnessSettings = COMPACT_HARNESS
@@ -213,6 +214,43 @@ class ModelSwitcher:
         """The HarnessSettings currently applied to runtime services."""
         return self._active_harness
 
+    @property
+    def vision_loaded(self) -> bool:
+        """True when the currently loaded server instance has a vision projector attached."""
+        return self._vision_loaded
+
+    @staticmethod
+    def _profile_loads_mmproj(profile: ModelProfile, *, vision_active: bool) -> bool:
+        return bool(
+            profile.mmproj_path
+            and profile.capabilities.vision
+            and (
+                profile.tuning.mmproj_placement in {"gpu", "cpu"}
+                or (profile.tuning.mmproj_placement == "ondemand" and vision_active)
+            )
+        )
+
+    def ensure_vision_loaded(self, *, reason: str = "vision_turn") -> SwitchDecision | None:
+        """Reload the active model with vision_active=True when mmproj_placement is 'ondemand'."""
+        with self._lock:
+            if self._closing.is_set() or isinstance(self._lifecycle, NoOpBackendLifecycle):
+                return None
+            profile = self.registry.active_profile
+            if (
+                not profile.capabilities.vision
+                or not profile.mmproj_path
+                or profile.tuning.mmproj_placement != "ondemand"
+            ):
+                return None
+            if self._vision_loaded and not self._model_unloaded:
+                return None
+            return self.request_switch(
+                profile.id,
+                force_reload=True,
+                reason=reason,
+                vision_active=True,
+            )
+
     def set_harness_override(self, mode: str) -> HarnessSettings:
         """Set manual harness override ('auto' | 'compact' | 'expanded') and resync services atomically."""
         normalized = str(mode or "auto").strip().lower()
@@ -233,6 +271,24 @@ class ModelSwitcher:
                 self._config = replace(self._config, harness_override=normalized)  # type: ignore[arg-type]
             self._sync_services_locked(self._running_profile)
             return self._active_harness
+
+    def set_thinking_enabled(self, enabled: bool) -> bool:
+        """Toggle thinking on/off immediately on the active model without reloading llama-server."""
+        want = bool(enabled)
+        with self._lock:
+            active = self.registry.active_profile
+            if not active.capabilities.thinking_mode:
+                want = False
+            if active.tuning.thinking_enabled != want:
+                updated_tuning = replace(active.tuning, thinking_enabled=want)
+                active = self.registry.update_tuning(active.id, updated_tuning)
+            if self._running_profile.id == active.id and self._running_profile.tuning.thinking_enabled != want:
+                self._running_profile = replace(
+                    self._running_profile,
+                    tuning=replace(self._running_profile.tuning, thinking_enabled=want),
+                )
+            self._sync_services_locked(self._running_profile if self._running_profile.id == active.id else active)
+            return want
 
     # These two read without the lock: a switch holds it for the whole model load, and the window
     # reads them while it runs. Reading one attribute is atomic, so the snapshot is safe.
@@ -554,6 +610,9 @@ class ModelSwitcher:
             # When its load failed, no server runs it: the decision says so and a request for it reloads.
             self.registry.set_active_model(rollback_profile.id, mark_known_good=False)
             self._model_unloaded = not rollback_ok
+            self._vision_loaded = (
+                self._profile_loads_mmproj(rollback_profile, vision_active=False) if rollback_ok else False
+            )
             budget = self._sync_services_locked(
                 rollback_profile, server_context=self._read_loaded_context() if rollback_ok else None
             )
@@ -583,6 +642,7 @@ class ModelSwitcher:
         # Load succeeded: persist active + last known good and synchronize services.
         self.registry.set_active_model(target_profile.id, mark_known_good=True)
         self._model_unloaded = False
+        self._vision_loaded = self._profile_loads_mmproj(target_profile, vision_active=vision_active)
         budget = self._sync_services_locked(target_profile, server_context=self._read_loaded_context())
         status = "reloaded" if (force_reload and target_profile.id == previous_profile.id) else "switched"
         decision = SwitchDecision(

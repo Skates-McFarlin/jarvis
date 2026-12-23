@@ -317,6 +317,37 @@ class QtRuntimeAdapter(QObject):
             idempotency_key=idempotency_key,
         )
 
+    def submit_coding_agent(
+        self,
+        config: Any,
+        state: Any,
+        runtime: Any,
+        root: Any,
+        goal: str,
+        *,
+        permission_mode: str = "ask",
+        mode: str = "fast",
+        max_steps: int = 24,
+        bridge_server: Any = None,
+        enable_vision: bool = True,
+        turn_id: str | None = None,
+        run_id: str | None = None,
+    ) -> RunHandle:
+        return self.controller.submit_coding_agent(
+            config,
+            state,
+            runtime,
+            root,
+            goal,
+            permission_mode=permission_mode,
+            mode=mode,
+            max_steps=max_steps,
+            bridge_server=bridge_server,
+            enable_vision=enable_vision,
+            turn_id=turn_id,
+            run_id=run_id,
+        )
+
     def submit_screen_review(
         self,
         turns: Any,

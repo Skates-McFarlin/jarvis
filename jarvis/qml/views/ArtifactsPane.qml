@@ -68,7 +68,31 @@ Item {
                     id: codeGoal
                     Layout.fillWidth: true
                     enabled: !WorkspaceVM.codeEditActive
-                    placeholderText: "Describe the change. You see the diff before any file is touched."
+                    placeholderText: "Describe the task. Unified agent uses edits, shell, MCP, Chrome Dev Bridge, and Vision."
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Repeater {
+                        model: [
+                            { id: "plan", label: "Plan" },
+                            { id: "ask", label: "Ask" },
+                            { id: "auto_edit", label: "Auto-edit" }
+                        ]
+                        delegate: PillBadge {
+                            text: modelData.label
+                            tone: WorkspaceVM.codePermissionMode === modelData.id ? "accent" : "neutral"
+                            clickable: !WorkspaceVM.codeEditActive
+                            onClicked: WorkspaceVM.setCodePermissionMode(modelData.id)
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    PillBadge {
+                        text: WorkspaceVM.chromeDevConnected ? "Chrome live" : "Chrome offline"
+                        tone: WorkspaceVM.chromeDevConnected ? "success" : "neutral"
+                        tooltipText: "Chrome Dev Bridge lets the coding agent inspect active tabs, console errors, and screenshots."
+                    }
                 }
 
                 RowLayout {
@@ -76,9 +100,19 @@ Item {
                     spacing: 8
                     SmallButton {
                         visible: !WorkspaceVM.codeEditActive
-                        text: "Propose edits"
+                        text: "Run agent"
                         tone: "primary"
+                        onClicked: WorkspaceVM.startCodingAgent(codeGoal.text)
+                    }
+                    SmallButton {
+                        visible: !WorkspaceVM.codeEditActive
+                        text: "Classic diff"
                         onClicked: WorkspaceVM.startCodeEdit(codeGoal.text)
+                    }
+                    SmallButton {
+                        visible: !WorkspaceVM.codeEditActive && WorkspaceVM.canUndoCodeEdit
+                        text: "Undo"
+                        onClicked: WorkspaceVM.undoLastCodeEdit()
                     }
                     SmallButton {
                         visible: WorkspaceVM.codeEditActive

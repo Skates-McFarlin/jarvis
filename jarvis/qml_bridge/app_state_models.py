@@ -70,9 +70,12 @@ def build_available_models_list(
         source_label = infer_model_source(gguf_path)
         if downloaded and gguf_path is not None:
             try:
-                total_bytes = gguf_path.stat().st_size
-                if mmproj_path is not None and mmproj_path.is_file():
-                    total_bytes += mmproj_path.stat().st_size
+                if hasattr(registry, "list_downloaded_files"):
+                    total_bytes = sum(p.stat().st_size for p in registry.list_downloaded_files(prof.id))
+                else:
+                    total_bytes = gguf_path.stat().st_size
+                    if mmproj_path is not None and mmproj_path.is_file():
+                        total_bytes += mmproj_path.stat().st_size
                 size_label = f"{total_bytes / (1024 ** 3):.1f} GB"
             except OSError:
                 size_label = f"~{prof.estimated_weights_mib / 1024.0:.1f} GB"
@@ -83,6 +86,13 @@ def build_available_models_list(
             size_label = f"~{est_mib / 1024.0:.1f} GB"
         dl_state = downloader.get_state(prof.id) if downloader is not None else None
         downloading = bool(dl_state is not None and dl_state.status == "downloading")
+        can_delete = bool(
+            downloaded
+            and not downloading
+            and prof.id != active.id
+            and hasattr(registry, "can_delete_downloaded_model")
+            and registry.can_delete_downloaded_model(prof.id)
+        )
         item = {
             "id": str(prof.id),
             "name": str(prof.name),
@@ -96,6 +106,7 @@ def build_available_models_list(
             "fitLabel": fit_label,
             "fitLevel": fit_level,
             "downloaded": downloaded,
+            "canDelete": can_delete,
             "sourceLabel": source_label,
             "sizeLabel": size_label,
             "downloadable": bool(prof.download_repo and prof.download_gguf_file),
@@ -130,8 +141,8 @@ def build_tuning_dict(
         fit = registry.estimate_fit(profile.id)
         fit_summary = fit.summary_text()
         fit_status = str(getattr(fit, "overall_status", "ok") or "ok")
-        est_vram = int(getattr(fit, "total_vram_mib", 0) or 0)
-        est_ram = int(getattr(fit, "total_ram_mib", 0) or 0)
+        est_vram = int(getattr(fit, "estimated_vram_mib", 0) or 0)
+        est_ram = int(getattr(fit, "estimated_ram_mib", 0) or 0)
     except Exception:
         pass
     return {
@@ -141,8 +152,9 @@ def build_tuning_dict(
         "totalLayers": int(getattr(profile, "total_layers", 36) or 36),
         "moeLayers": int(getattr(profile, "moe_layers", 0) or 0),
         "maxContextLimit": int(getattr(profile, "max_context_limit", 32768) or 32768),
-        "hasVision": bool(caps.vision),
+        "hasVision": bool(profile.capabilities.vision and profile.mmproj_path),
         "hasThinking": bool(caps.thinking_mode),
+        "supportsThinking": bool(profile.capabilities.thinking_mode),
         "maxCpuThreads": max_threads,
         "gpuLayers": int(t.gpu_layers),
         "moeCpuOffloadAll": bool(t.moe_cpu_offload_all),
@@ -157,6 +169,9 @@ def build_tuning_dict(
         "ubatchSize": int(t.ubatch_size),
         "cpuThreads": int(t.cpu_threads),
         "useMmap": bool(t.use_mmap),
+        "lazyMode": str(getattr(t, "lazy_mode", "off") or "off"),
+        "specType": str(getattr(t, "spec_type", None) or "none"),
+        "specDraftNMax": int(getattr(t, "spec_draft_n_max", 2) or 2),
         "thinkingEnabled": bool(t.thinking_enabled),
         "fitSummary": fit_summary,
         "fitStatus": fit_status,
@@ -171,6 +186,19 @@ def build_tuning_dict(
 def tuning_from_map(base: ModelTuningConfig, raw: dict[str, Any]) -> ModelTuningConfig:
     batch = int(raw.get("batchSize", base.batch_size))
     ubatch = min(batch, int(raw.get("ubatchSize", base.ubatch_size)))
+    use_mmap = bool(raw.get("useMmap", base.use_mmap))
+    if "lazyMode" in raw:
+        lazy_mode = str(raw.get("lazyMode") or "off").strip().lower() or "off"
+    else:
+        lazy_mode = str(base.lazy_mode or "off").strip().lower() or "off"
+    if not use_mmap:
+        lazy_mode = "off"
+    if "specType" in raw:
+        raw_spec = str(raw.get("specType") or "").strip().lower()
+        spec_type = None if raw_spec in {"", "none"} else raw_spec
+    else:
+        spec_type = base.spec_type
+    spec_draft_n_max = int(raw.get("specDraftNMax", base.spec_draft_n_max))
     return ModelTuningConfig(
         gpu_layers=int(raw.get("gpuLayers", base.gpu_layers)),
         moe_cpu_offload_all=bool(raw.get("moeCpuOffloadAll", base.moe_cpu_offload_all)),
@@ -184,9 +212,12 @@ def tuning_from_map(base: ModelTuningConfig, raw: dict[str, Any]) -> ModelTuning
         batch_size=batch,
         ubatch_size=ubatch,
         cpu_threads=int(raw.get("cpuThreads", base.cpu_threads)),
-        use_mmap=bool(raw.get("useMmap", base.use_mmap)),
+        use_mmap=use_mmap,
         thinking_enabled=bool(raw.get("thinkingEnabled", base.thinking_enabled)),
         harness_override=str(raw.get("harnessOverride", base.harness_override) or "auto"),
+        lazy_mode=lazy_mode,
+        spec_type=spec_type,
+        spec_draft_n_max=spec_draft_n_max,
     )
 
 
@@ -235,8 +266,8 @@ def preview_model_tuning(
         return {
             "fitSummary": fit.summary_text(),
             "fitStatus": str(getattr(fit, "overall_status", "ok") or "ok"),
-            "estimatedVramMib": int(getattr(fit, "total_vram_mib", 0) or 0),
-            "estimatedRamMib": int(getattr(fit, "total_ram_mib", 0) or 0),
+            "estimatedVramMib": int(getattr(fit, "estimated_vram_mib", 0) or 0),
+            "estimatedRamMib": int(getattr(fit, "estimated_ram_mib", 0) or 0),
             "error": "",
         }
     except Exception as exc:

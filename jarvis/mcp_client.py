@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import itertools
 import json
 import os
@@ -31,6 +32,7 @@ from .browser_mcp import (
     validate_browser_tools,
 )
 from .config import JarvisError
+from .mcp_http import HttpMcpSession
 from .mcp_config import (
     CMD_METACHARS_RE,
     CONTROL_CHARS_RE,
@@ -682,19 +684,41 @@ class McpSession:
         return _validate_text_payload(combined, self.config.max_text_bytes)
 
 
+def projected_mcp_tool_name(server: str, tool: str) -> str:
+    """Map an MCP (server, tool) pair to a valid OpenAI/llama.cpp function name (<= 64 chars)."""
+    safe_tool = re.sub(r"[^A-Za-z0-9_-]", "_", tool)
+    base = f"mcp__{server}__{safe_tool}"
+    if len(base) <= 64 and safe_tool == tool:
+        return base
+    digest = hashlib.sha256(f"{server}\0{tool}".encode("utf-8")).hexdigest()[:8]
+    prefix = base[: 64 - 9].rstrip("_")
+    return f"{prefix}_{digest}"
+
+
+def _sanitize_projected_schema(schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return {"type": "object", "properties": {}}
+    clean = dict(schema)
+    if not isinstance(clean.get("properties"), dict):
+        clean["properties"] = {}
+    return clean
+
+
 class McpManager:
     """Registry and session manager for legacy [tools.mcp] and multi-server [tools.mcp_servers.*]."""
 
     def __init__(
         self,
-        sessions: dict[str, McpSession],
+        sessions: dict[str, McpSession | HttpMcpSession],
         *,
         legacy: McpSession | None = None,
     ) -> None:
         self._sessions = dict(sessions)
         self._legacy = legacy
-        self._aliases: dict[str, tuple[McpSession, str]] = {}
-        all_sessions: list[McpSession] = []
+        self._aliases: dict[str, tuple[McpSession | HttpMcpSession, str]] = {}
+        self._tool_cache: dict[str, list[dict[str, Any]]] = {}
+        self._cache_lock = threading.Lock()
+        all_sessions: list[McpSession | HttpMcpSession] = []
         if legacy is not None:
             all_sessions.append(legacy)
         all_sessions.extend(self._sessions.values())
@@ -729,7 +753,7 @@ class McpManager:
                 max_frame_bytes=max_frame_bytes,
             )
             legacy_session = McpSession(legacy_cfg)
-        sessions: dict[str, McpSession] = {}
+        sessions: dict[str, McpSession | HttpMcpSession] = {}
         if has_multi:
             raw_servers = tools_opts["mcp_servers"]
             if not isinstance(raw_servers, dict):
@@ -744,7 +768,7 @@ class McpManager:
                     max_frame_bytes=max_frame_bytes,
                 )
                 if cfg is not None:
-                    sessions[cfg.name] = McpSession(cfg)
+                    sessions[cfg.name] = HttpMcpSession(cfg) if cfg.transport == "http" else McpSession(cfg)
         if legacy_session is None and not sessions:
             return None
         return cls(sessions, legacy=legacy_session)
@@ -804,11 +828,68 @@ class McpManager:
 
     def list_tools(self, server: str | None = None, *, cancel=None) -> list[dict[str, Any]]:
         if server is not None:
-            return self.session(server).list_tools(cancel=cancel)
+            tools = self.session(server).list_tools(cancel=cancel)
+            with self._cache_lock:
+                self._tool_cache[server] = list(tools)
+            return tools
         found: list[dict[str, Any]] = []
         for name in sorted(self._sessions):
-            found.extend(self._sessions[name].list_tools(cancel=cancel))
+            tools = self._sessions[name].list_tools(cancel=cancel)
+            with self._cache_lock:
+                self._tool_cache[name] = list(tools)
+            found.extend(tools)
         return found
+
+    def projected_tools(
+        self,
+        *,
+        read_only_only: bool = False,
+        cancel=None,
+        refresh: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]]]:
+        """Project allowlisted MCP server tools directly into native OpenAI/llama.cpp function definitions.
+
+        Returns (definitions, dispatch_map) where dispatch_map[projected_name] = (server, real_tool_name).
+        Servers that are temporarily unreachable are skipped gracefully so the rest of the turn succeeds.
+        """
+        definitions: list[dict[str, Any]] = []
+        dispatch: dict[str, tuple[str, str]] = {}
+        for server_name in sorted(self._sessions):
+            session = self._sessions[server_name]
+            if not session.config.allowed_tools:
+                continue
+            with self._cache_lock:
+                cached = None if refresh else self._tool_cache.get(server_name)
+            if cached is None:
+                try:
+                    cached = session.list_tools(cancel=cancel)
+                except (ToolError, OSError):
+                    continue
+                with self._cache_lock:
+                    self._tool_cache[server_name] = list(cached)
+            for item in cached:
+                real_name = str(item.get("name") or "")
+                if not real_name or not session.config.is_allowed_tool(real_name):
+                    continue
+                is_ro = bool(session.config.is_read_only_tool(real_name))
+                if read_only_only and not is_ro:
+                    continue
+                fn_name = projected_mcp_tool_name(server_name, real_name)
+                if fn_name in dispatch:
+                    continue
+                mode_tag = "read-only" if is_ro else "requires approval"
+                desc = str(item.get("description") or "").strip()
+                full_desc = f"[MCP {server_name}, {mode_tag}] {desc}" if desc else f"[MCP {server_name}, {mode_tag}] {real_name}"
+                definitions.append({
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "description": full_desc[:512],
+                        "parameters": _sanitize_projected_schema(item.get("inputSchema")),
+                    },
+                })
+                dispatch[fn_name] = (server_name, real_name)
+        return definitions, dispatch
 
     def call_tool(self, server: str, tool: str, arguments: dict[str, Any], *, cancel=None) -> str:
         return self.session(server).call_tool(tool, arguments, cancel=cancel)

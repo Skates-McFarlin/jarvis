@@ -1,4 +1,4 @@
-import { bridgeFetch, getSettings, isSensitiveUrl } from "./shared/api.js";
+import { bridgeFetch, getSettings, isDevInspectableUrl, isSensitiveUrl } from "./shared/api.js";
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -264,4 +264,179 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     })();
     return true;
   }
+
+  if (msg?.type === "GET_DEV_BRIDGE_STATUS") {
+    (async () => {
+      const { devBridgeEnabled, bridgeToken } = await getSettings();
+      sendResponse({
+        ok: true,
+        enabled: Boolean(devBridgeEnabled),
+        paired: Boolean(bridgeToken),
+        polling: devBridgePolling,
+      });
+    })();
+    return true;
+  }
+
+  if (msg?.type === "SET_DEV_BRIDGE_ENABLED") {
+    (async () => {
+      const enabled = Boolean(msg.enabled);
+      await chrome.storage.local.set({ devBridgeEnabled: enabled });
+      if (enabled) {
+        startDevBridgePoller();
+      }
+      sendResponse({ ok: true, enabled });
+    })();
+    return true;
+  }
 });
+
+// --- Bidirectional Chrome Dev Bridge Poller (Phase 3) ---
+
+let devBridgePolling = false;
+const DEV_BRIDGE_ALARM = "jarvis-dev-bridge-keepalive";
+
+async function resolveDevTab(tabId) {
+  let tab = null;
+  if (typeof tabId === "number") {
+    tab = await chrome.tabs.get(tabId);
+  } else {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    tab = active || null;
+  }
+  if (!tab || !tab.id) {
+    throw new Error("No target Chrome tab found.");
+  }
+  if (tab.incognito) {
+    throw new Error("Incognito tabs are never inspected by Jarvis.");
+  }
+  const { denylist } = await getSettings();
+  if (!isDevInspectableUrl(tab.url, denylist)) {
+    throw new Error("This page is protected or non-HTTP and cannot be inspected by Jarvis Dev Bridge.");
+  }
+  return tab;
+}
+
+async function handleDevBridgeCommand(cmd) {
+  const { action, params = {} } = cmd;
+  if (action === "list_tabs") {
+    const tabs = await chrome.tabs.query({});
+    const { denylist } = await getSettings();
+    const visible = tabs
+      .filter((t) => !t.incognito && t.url && isDevInspectableUrl(t.url, denylist))
+      .map((t) => ({
+        id: t.id,
+        window_id: t.windowId,
+        title: (t.title || t.url || "").slice(0, 200),
+        url: t.url,
+        active: Boolean(t.active),
+      }));
+    return { tabs: visible.slice(0, 40), count: visible.length };
+  }
+
+  if (action === "inspect_tab") {
+    const tab = await resolveDevTab(params.tab_id);
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content/dev_inspect.js"],
+    });
+    const selector = typeof params.selector === "string" ? params.selector : "";
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (sel) => (typeof window.__jarvisRunDevInspect === "function" ? window.__jarvisRunDevInspect(sel) : null),
+      args: [selector],
+    });
+    const inspected = results?.[0]?.result;
+    if (!inspected) {
+      throw new Error("Could not inspect DOM on this tab.");
+    }
+    return { tab_id: tab.id, ...inspected };
+  }
+
+  if (action === "capture_tab_screenshot") {
+    const tab = await resolveDevTab(params.tab_id);
+    if (!tab.active) {
+      await chrome.tabs.update(tab.id, { active: true });
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    const prefix = "data:image/png;base64,";
+    if (!dataUrl || !dataUrl.startsWith(prefix)) {
+      throw new Error("Chrome returned an unexpected screenshot format.");
+    }
+    return {
+      tab_id: tab.id,
+      url: tab.url,
+      title: tab.title || "",
+      png_base64: dataUrl.slice(prefix.length),
+    };
+  }
+
+  throw new Error(`Unsupported Dev Bridge action: ${action}`);
+}
+
+async function pollDevBridgeLoop() {
+  if (devBridgePolling) return;
+  devBridgePolling = true;
+  let backoffMs = 1500;
+  try {
+    while (true) {
+      const { bridgeToken, devBridgeEnabled } = await getSettings();
+      if (!bridgeToken || !devBridgeEnabled) {
+        return;
+      }
+      let nextResp;
+      try {
+        nextResp = await bridgeFetch("/v1/dev/commands/next?wait=15", { method: "GET" });
+        backoffMs = 1500;
+      } catch (err) {
+        if (err?.code === "unpaired" || err?.code === "unauthorized") {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(15000, backoffMs * 2);
+        continue;
+      }
+      const cmd = nextResp?.command;
+      if (!cmd || !cmd.id) {
+        continue;
+      }
+      let ok = false;
+      let data = {};
+      let error = "";
+      try {
+        data = await handleDevBridgeCommand(cmd);
+        ok = true;
+      } catch (err) {
+        error = err?.message || "Dev Bridge command failed.";
+      }
+      try {
+        await bridgeFetch(`/v1/dev/commands/${cmd.id}/result`, {
+          method: "POST",
+          body: { ok, data, error },
+        });
+      } catch {
+        // Bridge restarted mid-command; next poll will resync.
+      }
+    }
+  } finally {
+    devBridgePolling = false;
+  }
+}
+
+function startDevBridgePoller() {
+  chrome.alarms.create(DEV_BRIDGE_ALARM, { periodInMinutes: 1 });
+  pollDevBridgeLoop().catch(() => {});
+}
+
+chrome.runtime.onStartup.addListener(() => startDevBridgePoller());
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === DEV_BRIDGE_ALARM) {
+    pollDevBridgeLoop().catch(() => {});
+  }
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && (changes.bridgeToken || changes.devBridgeEnabled)) {
+    startDevBridgePoller();
+  }
+});
+startDevBridgePoller();

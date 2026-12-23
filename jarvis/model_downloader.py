@@ -224,25 +224,29 @@ class ModelDownloadManager:
         assert profile.download_repo and profile.download_gguf_file
         repo = profile.download_repo.strip("/")
 
-        def target(remote: str, local_name: str) -> tuple[str, Path, ModelFilePin]:
+        def target(remote: str, local_rel: Path | str) -> tuple[str, Path, ModelFilePin]:
             pin = MODEL_FILE_PINS.get((repo, remote))
             if pin is None:
                 raise JarvisError(f"Jarvis has no published checksum for {remote}, so it cannot download it safely.")
-            return f"{HF_BASE_URL}/{repo}/resolve/{pin.revision}/{remote}", self._model_dir / local_name, pin
+            return f"{HF_BASE_URL}/{repo}/resolve/{pin.revision}/{remote}", self._model_dir / local_rel, pin
 
-        gguf_local_name = Path(profile.gguf_path).name if profile.gguf_path else profile.download_gguf_file
-        if not gguf_local_name.lower().endswith(".gguf"):
-            gguf_local_name = profile.download_gguf_file
-        files = [target(profile.download_gguf_file, gguf_local_name)]
+        raw_gguf = Path(profile.gguf_path) if profile.gguf_path else Path(Path(profile.download_gguf_file).name)
+        gguf_subdir = raw_gguf.parent if (not raw_gguf.is_absolute() and str(raw_gguf.parent) not in {"", "."}) else Path()
+        gguf_local_name = raw_gguf.name if raw_gguf.name.lower().endswith(".gguf") else Path(profile.download_gguf_file).name
+        gguf_rel = gguf_subdir / gguf_local_name if gguf_subdir != Path() else Path(gguf_local_name)
+        files = [target(profile.download_gguf_file, gguf_rel)]
+
+        for extra_remote in getattr(profile, "download_extra_files", ()) or ():
+            extra_name = Path(extra_remote).name
+            extra_rel = gguf_subdir / extra_name if gguf_subdir != Path() else Path(extra_name)
+            files.append(target(extra_remote, extra_rel))
+
         if profile.download_mmproj_file and profile.capabilities.vision:
-            mm_local_name = (
-                Path(profile.mmproj_path).name
-                if profile.mmproj_path
-                else f"mmproj-{profile.id}.gguf"
-            )
-            if not mm_local_name.lower().endswith(".gguf"):
-                mm_local_name = f"mmproj-{profile.id}.gguf"
-            files.append(target(profile.download_mmproj_file, mm_local_name))
+            raw_mm = Path(profile.mmproj_path) if profile.mmproj_path else Path(f"mmproj-{profile.id}.gguf")
+            mm_name = raw_mm.name if raw_mm.name.lower().endswith(".gguf") else f"mmproj-{profile.id}.gguf"
+            mm_subdir = raw_mm.parent if (not raw_mm.is_absolute() and str(raw_mm.parent) not in {"", "."}) else gguf_subdir
+            mm_rel = mm_subdir / mm_name if mm_subdir != Path() else Path(mm_name)
+            files.append(target(profile.download_mmproj_file, mm_rel))
         return files
 
     def _fetch_file(
@@ -254,6 +258,7 @@ class ModelDownloadManager:
         report: Callable[..., None],
     ) -> None:
         """Download one file to dest, or raise and leave dest untouched."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_file() and dest.stat().st_size > 0:
             report(pin.size, verifying=True)
             if not _matches_pin(dest, pin, cancel_event):
@@ -332,7 +337,8 @@ class ModelDownloadManager:
                 finished += pin.size
 
             gguf_dest = targets[0][1]
-            mmproj_dest = targets[1][1] if len(targets) > 1 else None
+            has_mmproj = bool(profile.download_mmproj_file and profile.capabilities.vision)
+            mmproj_dest = targets[-1][1] if (has_mmproj and len(targets) > 1) else None
             completed_state = ModelDownloadState(
                 model_id=profile.id,
                 status="completed",

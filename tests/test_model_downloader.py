@@ -88,7 +88,7 @@ def downloads(tmp_path, monkeypatch):
 
 def test_every_downloadable_catalog_file_is_pinned() -> None:
     for profile in build_default_model_profiles(CPU_ONLY):
-        for name in (profile.download_gguf_file, profile.download_mmproj_file):
+        for name in (profile.download_gguf_file, *profile.download_extra_files, profile.download_mmproj_file):
             if name:
                 pin = MODEL_FILE_PINS[profile.download_repo, name]
                 assert re.fullmatch(r"[0-9a-f]{40}", pin.revision) and re.fullmatch(r"[0-9a-f]{64}", pin.sha256)

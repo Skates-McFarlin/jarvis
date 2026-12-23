@@ -101,6 +101,8 @@ class AppState(QObject):
         self._stream_chars: int = 0
         self._harness_tier: str = "compact"
         self._harness_override: str = "auto"
+        self._supports_thinking: bool = False
+        self._thinking_enabled: bool = False
 
         # Context Meter telemetry
         self._context_used_tokens: int = 0
@@ -166,6 +168,10 @@ class AppState(QObject):
                 active = registry.active_profile
                 self._active_model_id = str(active.id)
                 self._model_name = str(active.name)
+                self._supports_thinking = bool(getattr(active.capabilities, "thinking_mode", False))
+                self._thinking_enabled = bool(
+                    self._supports_thinking and getattr(active.tuning, "thinking_enabled", False)
+                )
                 running = getattr(switcher, "running_profile", None)
                 if running is None or running.id != active.id:
                     running = active
@@ -194,6 +200,8 @@ class AppState(QObject):
             self._model_name = str(getattr(cfg, "model", "") or "")
             self._harness_override = str(getattr(cfg, "harness_override", "auto") or "auto")
             self._harness_tier = str(getattr(cfg, "active_harness_tier", "compact") or "compact")
+            self._supports_thinking = False
+            self._thinking_enabled = False
 
         if gov is not None:
             profile = getattr(gov, "active_profile", None)
@@ -560,6 +568,14 @@ class AppState(QObject):
             return self.harnessTierLabel
         return f"{self.harnessTierLabel} (Manual)"
 
+    @Property(bool, notify=telemetryChanged)
+    def supportsThinking(self) -> bool:
+        return self._supports_thinking
+
+    @Property(bool, notify=telemetryChanged)
+    def thinkingEnabled(self) -> bool:
+        return self._thinking_enabled
+
     @Property(int, notify=contextBudgetChanged)
     def contextUsedTokens(self) -> int:
         return self._context_used_tokens
@@ -815,6 +831,59 @@ class AppState(QObject):
         if downloader is not None:
             downloader.cancel_download(cleaned)
             self._refresh_hardware_telemetry()
+
+    @Slot(str)
+    def deleteModel(self, model_id: str) -> None:
+        cleaned = model_id.strip()
+        if not cleaned or self._context is None:
+            return
+        registry = getattr(self._context, "model_registry", None)
+        downloader = getattr(self._context, "model_downloader", None)
+        if registry is None:
+            self.showBanner("Model registry is not available.", "warning")
+            return
+        if downloader is not None and downloader.is_downloading(cleaned):
+            self.showBanner("Cancel the download before removing this model.", "warning")
+            return
+        prof = registry.get(cleaned)
+        name = prof.name if prof is not None else cleaned
+        try:
+            _, freed_bytes = registry.delete_downloaded_model(cleaned)
+            freed_gb = freed_bytes / (1024 ** 3)
+            self.showBanner(f"Removed {name} ({freed_gb:.2f} GB freed)", "info")
+        except Exception as exc:
+            self.showBanner(f"Could not remove {name}: {exc}", "danger")
+        self._refresh_hardware_telemetry()
+
+    @Slot(bool)
+    def setThinkingEnabled(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if self._context is None:
+            self._thinking_enabled = want and self._supports_thinking
+            self.telemetryChanged.emit()
+            return
+        switcher = getattr(self._context, "model_switcher", None)
+        registry = getattr(self._context, "model_registry", None)
+        try:
+            if switcher is not None and hasattr(switcher, "set_thinking_enabled"):
+                applied = bool(switcher.set_thinking_enabled(want))
+            elif registry is not None:
+                active = registry.active_profile
+                applied = bool(want and active.capabilities.thinking_mode)
+                if active.tuning.thinking_enabled != applied:
+                    from dataclasses import replace as _replace
+                    registry.update_tuning(active.id, _replace(active.tuning, thinking_enabled=applied))
+            else:
+                applied = False
+            self._thinking_enabled = applied
+            self._refresh_hardware_telemetry()
+            self.showBanner("Thinking: On" if applied else "Thinking: Off", "info")
+        except Exception as exc:
+            self.showBanner(f"Could not update thinking mode: {exc}", "danger")
+
+    @Slot()
+    def toggleThinking(self) -> None:
+        self.setThinkingEnabled(not self._thinking_enabled)
 
     @Slot(str)
     def setHarnessOverride(self, mode: str) -> None:

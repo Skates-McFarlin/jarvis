@@ -184,6 +184,7 @@ class ShellContext:
             )
         # A run that waits for a model to load would otherwise hold up closing.
         resolved_adapter.controller.on_closing = ctx.model_switcher.cancel_loads
+        resolved_adapter.controller.model_switcher = ctx.model_switcher
         if config.backend == "llama":
             ctx._connect_recovery()
         return ctx

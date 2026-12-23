@@ -18,6 +18,7 @@ Rectangle {
     property int draftMaxContextLimit: 32768
     property int draftMaxCpuThreads: 16
     property bool draftHasVision: false
+    property bool draftSupportsThinking: false
 
     property int draftContextLength: 8192
     property int draftGpuLayers: 99
@@ -32,6 +33,9 @@ Rectangle {
     property int draftUbatchSize: 512
     property int draftCpuThreads: 4
     property bool draftUseMmap: true
+    property string draftLazyMode: "off"
+    property string draftSpecType: "none"
+    property int draftSpecDraftNMax: 2
     property bool draftThinkingEnabled: false
 
     // Live memory fit preview
@@ -50,6 +54,7 @@ Rectangle {
         draftMaxContextLimit = t.maxContextLimit || 32768
         draftMaxCpuThreads = t.maxCpuThreads || 16
         draftHasVision = !!t.hasVision
+        draftSupportsThinking = !!t.supportsThinking
 
         draftContextLength = t.contextLength || 8192
         draftGpuLayers = (t.gpuLayers !== undefined) ? t.gpuLayers : 99
@@ -64,6 +69,9 @@ Rectangle {
         draftUbatchSize = t.ubatchSize || 512
         draftCpuThreads = t.cpuThreads || 4
         draftUseMmap = (t.useMmap !== undefined) ? !!t.useMmap : true
+        draftLazyMode = t.lazyMode || "off"
+        draftSpecType = t.specType || "none"
+        draftSpecDraftNMax = t.specDraftNMax || 2
         draftThinkingEnabled = !!t.thinkingEnabled
 
         previewFitSummary = t.fitSummary || ""
@@ -88,6 +96,9 @@ Rectangle {
             ubatchSize: Math.min(draftBatchSize, draftUbatchSize),
             cpuThreads: draftCpuThreads,
             useMmap: draftUseMmap,
+            lazyMode: draftUseMmap ? draftLazyMode : "off",
+            specType: draftSpecType,
+            specDraftNMax: draftSpecDraftNMax,
             thinkingEnabled: draftThinkingEnabled
         }
     }
@@ -216,6 +227,34 @@ Rectangle {
                     selected: AppState.harnessOverride === modelData.id
                     onClicked: AppState.setHarnessOverride(modelData.id)
                 }
+            }
+        }
+
+        // 0b. Thinking Mode immediate toggle (no server reload)
+        RowLayout {
+            visible: card.draftSupportsThinking
+            Layout.fillWidth: true
+            spacing: 5
+
+            Text {
+                textFormat: Text.PlainText
+                text: "Thinking"
+                color: Theme.textSecondary
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeXs
+                Layout.fillWidth: true
+            }
+
+            OptionChip {
+                label: "On"
+                selected: AppState.thinkingEnabled
+                onClicked: AppState.setThinkingEnabled(true)
+            }
+
+            OptionChip {
+                label: "Off"
+                selected: !AppState.thinkingEnabled
+                onClicked: AppState.setThinkingEnabled(false)
             }
         }
 
@@ -538,7 +577,7 @@ Rectangle {
                 anchors.rightMargin: 2
                 Text {
                     textFormat: Text.PlainText
-                    text: (card.expandedAdvanced ? "▾ " : "▸ ") + "Advanced (Batch, Vision, mmap)"
+                    text: (card.expandedAdvanced ? "▾ " : "▸ ") + "Advanced (Batch, Vision, mmap, MTP)"
                     color: Theme.textMuted
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSizeXs
@@ -653,7 +692,86 @@ Rectangle {
                     selected: card.draftUseMmap
                     onClicked: {
                         card.draftUseMmap = !card.draftUseMmap
+                        if (!card.draftUseMmap) {
+                            card.draftLazyMode = "off"
+                        }
                         card.updatePreview()
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Text {
+                    textFormat: Text.PlainText
+                    text: "Lazy SSD Streaming (--lazy-mode)"
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    Layout.fillWidth: true
+                }
+                OptionChip {
+                    label: card.draftLazyMode === "on" ? "On" : "Off"
+                    selected: card.draftLazyMode === "on"
+                    enabledChip: card.draftUseMmap
+                    onClicked: {
+                        card.draftLazyMode = (card.draftLazyMode === "on") ? "off" : "on"
+                        card.updatePreview()
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                Text {
+                    textFormat: Text.PlainText
+                    text: "Speculative Decoding"
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    Layout.fillWidth: true
+                }
+                OptionChip {
+                    label: "Off"
+                    selected: card.draftSpecType !== "draft-mtp"
+                    onClicked: {
+                        card.draftSpecType = "none"
+                        card.updatePreview()
+                    }
+                }
+                OptionChip {
+                    label: "MTP"
+                    selected: card.draftSpecType === "draft-mtp"
+                    onClicked: {
+                        card.draftSpecType = "draft-mtp"
+                        card.updatePreview()
+                    }
+                }
+            }
+
+            RowLayout {
+                visible: card.draftSpecType === "draft-mtp"
+                Layout.fillWidth: true
+                spacing: 4
+                Text {
+                    textFormat: Text.PlainText
+                    text: "MTP Draft Tokens"
+                    color: Theme.textSecondary
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeXs
+                    Layout.fillWidth: true
+                }
+                Repeater {
+                    model: [1, 2, 3, 4]
+                    delegate: OptionChip {
+                        label: String(modelData)
+                        selected: card.draftSpecDraftNMax === modelData
+                        onClicked: {
+                            card.draftSpecDraftNMax = modelData
+                            card.updatePreview()
+                        }
                     }
                 }
             }

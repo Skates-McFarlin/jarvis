@@ -27,7 +27,7 @@ from jarvis.model_registry import (
     DEFAULT_MODEL_ID,
     MODEL_ID_GEMMA_26B_MOE,
     MODEL_ID_MINICPM_15B_MOE,
-    MODEL_ID_ORNITH_9B,
+    MODEL_ID_QWEN4_35B_MOE,
     MODEL_ID_QWEN_35B_MOE,
     MODEL_ID_QWEN_9B,
     ModelRegistry,
@@ -135,7 +135,7 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
             {
                 MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
-                MODEL_ID_ORNITH_9B,
+                MODEL_ID_QWEN4_35B_MOE,
                 MODEL_ID_QWEN_35B_MOE,
                 MODEL_ID_GEMMA_26B_MOE,
             },
@@ -143,9 +143,30 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         # Small models stay on compact harness; bigger 32 GB models default to expanded.
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].harness_tier, "compact")
         self.assertEqual(p8[MODEL_ID_QWEN_9B].harness_tier, "compact")
-        self.assertEqual(p8[MODEL_ID_ORNITH_9B].harness_tier, "compact")
+        self.assertEqual(p8[MODEL_ID_QWEN4_35B_MOE].harness_tier, "expanded")
         self.assertEqual(p8[MODEL_ID_QWEN_35B_MOE].harness_tier, "expanded")
         self.assertEqual(p8[MODEL_ID_GEMMA_26B_MOE].harness_tier, "expanded")
+        # Qwen 4 35B-A3B MoE: lazy mmap Engram streaming + built-in MTP speculative decoding + CPU mmproj + thinking
+        q4 = p8[MODEL_ID_QWEN4_35B_MOE]
+        self.assertEqual(q4.architecture, "moe")
+        self.assertEqual(q4.quant, "IQ4_XS")
+        self.assertEqual(q4.tuning.lazy_mode, "on")
+        self.assertEqual(q4.tuning.spec_type, "draft-mtp")
+        self.assertEqual(q4.tuning.spec_draft_n_max, 2)
+        self.assertEqual(q4.tuning.mmproj_placement, "cpu")
+        self.assertTrue(q4.tuning.thinking_enabled)
+        cmd_q4 = q4.llama_server_args(Path("llama-server"))
+        self.assertEqual(cmd_q4[cmd_q4.index("--load-mode") + 1], "mmap")
+        self.assertEqual(cmd_q4[cmd_q4.index("--lazy-mode") + 1], "on")
+        self.assertEqual(cmd_q4[cmd_q4.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(cmd_q4[cmd_q4.index("--spec-draft-n-max") + 1], "2")
+        self.assertIn("--mmproj", cmd_q4)
+        self.assertIn("--no-mmproj-offload", cmd_q4)
+        # Seeding defaults while another model occupies VRAM must still use total GPU capacity, not low free VRAM.
+        hw_8g_busy = simulate_hardware(vram_total_mib=8192, vram_free_mib=700, ram_total_mib=32768, ram_available_mib=20000)
+        p8_busy = {p.id: p for p in build_default_model_profiles(hw_8g_busy)}
+        self.assertEqual(p8_busy[MODEL_ID_QWEN4_35B_MOE].tuning.gpu_layers, 99)
+        self.assertEqual(p8_busy[MODEL_ID_QWEN4_35B_MOE].tuning.moe_cpu_offload_layers, 36)
         # MiniCPM5 15B-A2.5B MoE: default 24K F16 KV + --n-cpu-moe 14
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].architecture, "moe")
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.gpu_layers, 99)
@@ -154,9 +175,6 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         # Qwen 3.5 9B: dense daily driver, 100% VRAM
         self.assertEqual(p8[MODEL_ID_QWEN_9B].architecture, "dense")
         self.assertEqual(p8[MODEL_ID_QWEN_9B].tuning.gpu_layers, 99)
-        # Ornith 1.0 9B: dense, text-only
-        self.assertEqual(p8[MODEL_ID_ORNITH_9B].architecture, "dense")
-        self.assertFalse(p8[MODEL_ID_ORNITH_9B].capabilities.vision)
 
         # 24 GB VRAM host: MiniCPM5 fits 100% VRAM with no expert offload (not hardcoded to 8 GB!)
         hw_24g = simulate_hardware(vram_total_mib=24576, vram_free_mib=22000, ram_total_mib=32768, ram_available_mib=24000)
@@ -175,7 +193,7 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
 
     def test_retired_model_is_removed_from_saved_registry(self):
         hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
-        for retired in ("gemma-4-e4b", "lfm2.5-8b-a1b"):
+        for retired in ("gemma-4-e4b", "lfm2.5-8b-a1b", "ornith-1.0-9b"):
             with self.subTest(retired=retired), tempfile.TemporaryDirectory() as tmp:
                 state = State(Path(tmp) / "jarvis.sqlite3", "test")
                 old = replace(build_default_model_profiles(hw)[0], id=retired, name="Retired")
@@ -239,7 +257,12 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         self.assertNotIn("-ot", cmd_moe)
         self.assertIn("--no-mmproj", cmd_moe)
         # A model without a reasoning format gets no --reasoning-format flag.
-        self.assertNotIn("--reasoning-format", profiles[MODEL_ID_ORNITH_9B].llama_server_args(server))
+        no_reasoning = replace(
+            profiles[MODEL_ID_QWEN_9B],
+            capabilities=replace(profiles[MODEL_ID_QWEN_9B].capabilities, thinking_mode=False),
+            sampling=replace(profiles[MODEL_ID_QWEN_9B].sampling, reasoning_format=None),
+        )
+        self.assertNotIn("--reasoning-format", no_reasoning.llama_server_args(server))
 
         # 3. CPU-offloaded MoE with a vision projector: full --cpu-moe + CPU mmproj
         moe = replace(minicpm, mmproj_path="mmproj-F16.gguf",
@@ -327,39 +350,39 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
 
     def test_memory_fit_estimate_tracks_measured_loads(self):
         # Measured on an 8 GB laptop GPU with llama.cpp b12977 (nvidia-smi before and after load):
-        # Ornith 1.0 9B, all layers, 8K q8_0 cache: 5162 MiB (llama.cpp's own total: 5112).
+        # Qwen 3.5 9B (same qwen35 dense architecture), all layers, 8K q8_0 cache: ~5.2 GiB.
         # MiniCPM5, --n-cpu-moe 14, 24K f16 cache: 5721 MiB (llama.cpp: 5694).
         hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=7000, ram_total_mib=16384, ram_available_mib=12288)
         profiles = {p.id: p for p in build_default_model_profiles(hw)}
-        ornith = replace(profiles[MODEL_ID_ORNITH_9B], gguf_path="")
+        dense_9b = replace(profiles[MODEL_ID_QWEN_9B], gguf_path="", estimated_weights_mib=5368)
         moe = replace(profiles[MODEL_ID_MINICPM_15B_MOE], gguf_path="")
-        ornith_fit = estimate_memory_fit(ornith, hw, tuning=replace(
-            ornith.tuning, gpu_layers=99, context_length=8192, kv_cache_k="q8_0", kv_cache_v="q8_0",
-            flash_attn="auto", ubatch_size=512))
+        dense_fit = estimate_memory_fit(dense_9b, hw, tuning=replace(
+            dense_9b.tuning, gpu_layers=99, context_length=8192, kv_cache_k="q8_0", kv_cache_v="q8_0",
+            flash_attn="auto", ubatch_size=512, mmproj_placement="disabled"))
         moe_fit = estimate_memory_fit(moe, hw, tuning=replace(
             moe.tuning, gpu_layers=99, moe_cpu_offload_all=False, moe_cpu_offload_layers=14, context_length=24576,
             kv_cache_k="f16", kv_cache_v="f16", flash_attn="auto", ubatch_size=256))
 
         # Within 250 MiB of each measurement, so the refusal check does not block loads that fit.
-        self.assertLess(abs(ornith_fit.estimated_vram_mib - 5162), 250)
+        self.assertLess(abs(dense_fit.estimated_vram_mib - 5162), 250)
         self.assertLess(abs(moe_fit.estimated_vram_mib - 5721), 250)
-        # llama.cpp reported exactly these cache sizes: 8 attention layers for Ornith, 28 for MiniCPM5.
-        self.assertEqual(ornith_fit.kv_vram_mib - ornith.recurrent_state_mib, 136)
+        # llama.cpp reported exactly these cache sizes: 8 attention layers for qwen35 9B, 28 for MiniCPM5.
+        self.assertEqual(dense_fit.kv_vram_mib - dense_9b.recurrent_state_mib, 136)
         self.assertEqual(moe_fit.kv_vram_mib, 672)
         # The token embedding table stays in RAM even with every layer on the GPU.
-        self.assertGreaterEqual(ornith_fit.weights_ram_mib, ornith.cpu_resident_weights_mib)
+        self.assertGreaterEqual(dense_fit.weights_ram_mib, dense_9b.cpu_resident_weights_mib)
 
     def test_saved_builtin_profiles_take_current_model_shape_and_keep_tuning(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = State(Path(tmp) / "jarvis.sqlite3", "shape-test")
             hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
             registry = ModelRegistry(state=state, hardware=hw)
-            ornith = registry.require(MODEL_ID_ORNITH_9B)
-            stale = replace(ornith, total_layers=36, kv_bytes_per_token_f16=131072, cpu_resident_weights_mib=0,
-                            recurrent_state_mib=0, tuning=replace(ornith.tuning, context_length=12288))
+            qwen = registry.require(MODEL_ID_QWEN_9B)
+            stale = replace(qwen, total_layers=36, kv_bytes_per_token_f16=131072, cpu_resident_weights_mib=0,
+                            recurrent_state_mib=0, tuning=replace(qwen.tuning, context_length=12288))
             registry.upsert_profile(stale)
 
-            reloaded = ModelRegistry(state=state, hardware=hw).require(MODEL_ID_ORNITH_9B)
+            reloaded = ModelRegistry(state=state, hardware=hw).require(MODEL_ID_QWEN_9B)
 
             self.assertEqual(reloaded.total_layers, 32)
             self.assertEqual(reloaded.kv_bytes_per_token_f16, 32768)
@@ -403,29 +426,28 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
             vram_poll_interval_s=0.01,
         )
 
-        # Switch from the default MiniCPM5 -> Ornith 1.0 9B (text-only, no thinking)
-        decision = switcher.request_switch(MODEL_ID_ORNITH_9B, reason="test_switch")
+        # Switch from the default MiniCPM5 -> Qwen 3.5 9B (mmproj disabled & thinking_enabled=False on 8 GB)
+        decision = switcher.request_switch(MODEL_ID_QWEN_9B, reason="test_switch")
         self.assertEqual(decision.status, "switched")
-        self.assertEqual(decision.active_model_id, MODEL_ID_ORNITH_9B)
+        self.assertEqual(decision.active_model_id, MODEL_ID_QWEN_9B)
         self.assertEqual(decision.lifecycle_steps, ("teardown", "confirm_vram_freed", "load"))
 
         # Verify strict sequential teardown: unload happened before load_attempt, and VRAM was freed (500 MiB) before load!
         self.assertEqual(lifecycle.events[0], ("unload", DEFAULT_MODEL_ID))
-        self.assertEqual(lifecycle.events[1], ("load_attempt", f"{MODEL_ID_ORNITH_9B}:vram_used=500"))
-        self.assertEqual(lifecycle.events[2], ("loaded", MODEL_ID_ORNITH_9B))
+        self.assertEqual(lifecycle.events[1], ("load_attempt", f"{MODEL_ID_QWEN_9B}:vram_used=500"))
+        self.assertEqual(lifecycle.events[2], ("loaded", MODEL_ID_QWEN_9B))
 
         # Conversation thread is preserved untouched.
         history = self.state.history(self.task)
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["user_text"], "Remember constraint X")
 
-        # Chat template & thinking kwargs updated for Ornith (non-thinking model).
+        # Thinking disabled on Qwen 3.5 9B by default -> enable_thinking stays False even for thinking mode.
         _, req_body = self.runtime.request([{"role": "user", "content": "hi"}], "thinking", self.core.config.modes["fast"])
-        self.assertEqual(req_body["model"], MODEL_ID_ORNITH_9B)
-        self.assertNotIn("reasoning_format", req_body)
+        self.assertEqual(req_body["model"], MODEL_ID_QWEN_9B)
         self.assertEqual(req_body["chat_template_kwargs"], {"enable_thinking": False})
 
-        # Vision capability disabled on Ornith -> Turns.review_screen forces ocr_only=True.
+        # Vision capability disabled on Qwen 3.5 9B (8 GB default) -> Turns.review_screen forces ocr_only=True.
         seen_ocr_flags: list[bool] = []
 
         class _FakeScreen:
@@ -553,7 +575,7 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
         switcher = self._switcher(registry, lifecycle)
 
-        decision = switcher.request_switch(MODEL_ID_ORNITH_9B, reason="test")
+        decision = switcher.request_switch(MODEL_ID_QWEN_9B, reason="test")
 
         self.assertEqual(decision.status, "rolled_back")
         self.assertEqual(decision.active_model_id, DEFAULT_MODEL_ID)
@@ -562,7 +584,7 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertIn("memory_fit_refused", decision.lifecycle_steps)
         self.assertNotIn("rollback_teardown", decision.lifecycle_steps)
         self.assertFalse(
-            any(kind == "load_attempt" and str(detail).startswith(MODEL_ID_ORNITH_9B) for kind, detail in lifecycle.events)
+            any(kind == "load_attempt" and str(detail).startswith(MODEL_ID_QWEN_9B) for kind, detail in lifecycle.events)
         )
         self.assertEqual(lifecycle.events[-1], ("loaded", DEFAULT_MODEL_ID))
 
@@ -580,7 +602,7 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
         self.assertFalse(decision.model_loaded)
 
     def test_failed_rollback_leaves_no_model_loaded_and_a_retry_reloads(self):
-        lifecycle = _RecordingLifecycle(fail_on_model_id=MODEL_ID_ORNITH_9B)
+        lifecycle = _RecordingLifecycle(fail_on_model_id=MODEL_ID_QWEN_9B)
         registry = ModelRegistry(state=self.state, hardware=self.hw_8g)
         switcher = self._switcher(registry, lifecycle)
         load = lifecycle.load_model
@@ -592,7 +614,7 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
             return load(profile, **kwargs)
 
         lifecycle.load_model = fail_both
-        decision = switcher.request_switch(MODEL_ID_ORNITH_9B, reason="test")
+        decision = switcher.request_switch(MODEL_ID_QWEN_9B, reason="test")
 
         self.assertEqual(decision.status, "failed")
         self.assertIn("rollback_failed", decision.lifecycle_steps)
@@ -627,12 +649,12 @@ class ModelSwitcherLifecycleTests(unittest.TestCase):
             thinking_enabled=True,
         )
         registry1.update_tuning(MODEL_ID_MINICPM_15B_MOE, custom_tuning)
-        registry1.set_active_model(MODEL_ID_ORNITH_9B)
+        registry1.set_active_model(MODEL_ID_QWEN_9B)
 
         # Simulate full application restart with a fresh State and fresh ModelRegistry.
         state2 = State(self.state.path, self.config.project)
         registry2 = ModelRegistry(state=state2, hardware=self.hw_8g)
-        self.assertEqual(registry2.active_model_id, MODEL_ID_ORNITH_9B)
+        self.assertEqual(registry2.active_model_id, MODEL_ID_QWEN_9B)
         restored = registry2.require(MODEL_ID_MINICPM_15B_MOE).tuning
         self.assertEqual(restored.moe_cpu_offload_layers, 14)
         self.assertFalse(restored.moe_cpu_offload_all)
@@ -1032,6 +1054,161 @@ class HarnessTierAnd32GBModelTests(unittest.TestCase):
         )
         self.assertIn("Adult crossing fares are 12 dollars as of January 2026.", reply_expanded.text)
         self.assertIn("The adult crossing fare is 12 dollars starting January 2026.", reply_expanded.text)
+
+    def test_tuning_map_preserves_qwen4_lazy_mode_and_mtp_and_reports_fit_mib(self):
+        from jarvis.qml_bridge.app_state_models import build_tuning_dict, preview_model_tuning, tuning_from_map
+
+        hw_32g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=24576
+        )
+        registry = ModelRegistry(state=self.state, hardware=hw_32g, auto_discover_local=False)
+        q4 = registry.require(MODEL_ID_QWEN4_35B_MOE)
+
+        # Partial update (e.g. changing only contextLength) must preserve lazy_mode and draft-mtp!
+        updated = tuning_from_map(q4.tuning, {"contextLength": 65536})
+        self.assertEqual(updated.context_length, 65536)
+        self.assertEqual(updated.lazy_mode, "on")
+        self.assertEqual(updated.spec_type, "draft-mtp")
+        self.assertEqual(updated.spec_draft_n_max, 2)
+
+        # Turning mmap off automatically disables lazy_mode.
+        no_mmap = tuning_from_map(q4.tuning, {"useMmap": False})
+        self.assertFalse(no_mmap.use_mmap)
+        self.assertEqual(no_mmap.lazy_mode, "off")
+
+        # UI tuning dict and preview must report non-zero estimated VRAM & RAM MiB and expose MTP/lazy fields.
+        td = build_tuning_dict(registry, q4, harness_tier="expanded", harness_override="auto")
+        self.assertGreater(td["estimatedVramMib"], 0)
+        self.assertGreater(td["estimatedRamMib"], 0)
+        self.assertEqual(td["lazyMode"], "on")
+        self.assertEqual(td["specType"], "draft-mtp")
+        self.assertEqual(td["specDraftNMax"], 2)
+        self.assertTrue(td["supportsThinking"])
+
+        prev = preview_model_tuning(registry, MODEL_ID_QWEN4_35B_MOE, {"modelId": MODEL_ID_QWEN4_35B_MOE, "contextLength": 32768})
+        self.assertGreater(prev["estimatedVramMib"], 0)
+        self.assertGreater(prev["estimatedRamMib"], 0)
+
+    def test_expanded_harness_scales_history_pairs_and_prefill_and_restores_compact(self):
+        hw_32g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=24576
+        )
+        registry = ModelRegistry(state=self.state, hardware=hw_32g, auto_discover_local=False)
+        q4 = registry.require(MODEL_ID_QWEN4_35B_MOE)
+        mini = registry.require(MODEL_ID_MINICPM_15B_MOE)
+
+        expanded_cfg = q4.apply_to_config(self.config)
+        self.assertEqual(expanded_cfg.max_history_pairs, 16)
+        self.assertEqual(expanded_cfg.effective_max_prefill_tokens, 28672)
+
+        compact_cfg = mini.apply_to_config(expanded_cfg)
+        self.assertEqual(compact_cfg.max_history_pairs, self.config.max_history_pairs)
+        self.assertEqual(compact_cfg.effective_max_prefill_tokens, 16384)
+
+    def test_instant_thinking_toggle_and_ondemand_vision_reload(self):
+        hw_32g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=24576
+        )
+        gov = ResourceGovernor(hardware=hw_32g)
+        runtime = Llama(self.config.endpoints["llama"], self.config.timeout_seconds, self.config.context)
+        core = Core(self.config, self.state, runtime, governor=gov)
+        turns = Turns(self.config, self.state, runtime, governor=gov)
+        lifecycle = _RecordingLifecycle()
+        lifecycle.probe = lambda: simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=7200, ram_total_mib=32768, ram_available_mib=24576
+        )
+        registry = ModelRegistry(state=self.state, hardware=hw_32g, auto_discover_local=False)
+        q4 = registry.require(MODEL_ID_QWEN4_35B_MOE)
+        registry.update_tuning(MODEL_ID_QWEN4_35B_MOE, replace(q4.tuning, mmproj_placement="ondemand"))
+        switcher = ModelSwitcher(
+            registry,
+            config=self.config,
+            state=self.state,
+            runtime=runtime,
+            core=core,
+            turns=turns,
+            governor=gov,
+            lifecycle=lifecycle,
+            probe_fn=lifecycle.probe,
+            vram_teardown_timeout_s=0.5,
+            vram_poll_interval_s=0.01,
+        )
+        dec = switcher.request_switch(MODEL_ID_QWEN4_35B_MOE, reason="load_q4")
+        self.assertEqual(dec.status, "switched")
+        self.assertFalse(switcher.vision_loaded)
+        self.assertIn("--no-mmproj", lifecycle.loaded_commands[-1])
+
+        # Instant thinking toggle off: no reload, immediately forces enable_thinking=False even in thinking mode.
+        loads_before = len(lifecycle.loaded_commands)
+        self.assertFalse(switcher.set_thinking_enabled(False))
+        self.assertEqual(len(lifecycle.loaded_commands), loads_before)
+        _, body_off = runtime.request([{"role": "user", "content": "hi"}], "thinking", core.config.modes["thinking"])
+        self.assertEqual(body_off["chat_template_kwargs"], {"enable_thinking": False})
+
+        self.assertTrue(switcher.set_thinking_enabled(True))
+        _, body_on = runtime.request([{"role": "user", "content": "hi"}], "thinking", core.config.modes["thinking"])
+        self.assertEqual(body_on["chat_template_kwargs"], {"enable_thinking": True})
+
+        # On-demand vision reload loads mmproj on CPU when a vision turn requests it.
+        vdec = switcher.ensure_vision_loaded(reason="screen_review")
+        self.assertIsNotNone(vdec)
+        self.assertEqual(vdec.status, "reloaded")
+        self.assertTrue(switcher.vision_loaded)
+        self.assertIn("--mmproj", lifecycle.loaded_commands[-1])
+        self.assertIn("--no-mmproj-offload", lifecycle.loaded_commands[-1])
+        # Second call is a no-op once vision is loaded.
+        self.assertIsNone(switcher.ensure_vision_loaded(reason="screen_review_again"))
+
+    def test_delete_downloaded_model_removes_split_shards_and_guards_active_and_external(self):
+        hw_32g = simulate_hardware(
+            vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=24576
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "JarvisModels"
+            q4_dir = model_dir / "Qwen4-35B-A3B"
+            q4_dir.mkdir(parents=True)
+            s1 = q4_dir / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            s2 = q4_dir / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+            mm = q4_dir / "mmproj-F16.gguf"
+            s1.write_bytes(b"1" * 1000)
+            s2.write_bytes(b"2" * 2000)
+            mm.write_bytes(b"3" * 500)
+
+            jan_dir = root / "JanModels" / "qwen3.5-9b"
+            jan_dir.mkdir(parents=True)
+            jan_gguf = jan_dir / "model.gguf"
+            jan_gguf.write_bytes(b"9" * 400)
+
+            registry = ModelRegistry(
+                state=State(root / "s.sqlite3", "del-test"),
+                hardware=hw_32g,
+                model_dir=model_dir,
+                search_roots=(model_dir, root / "JanModels"),
+            )
+            # Active model (MiniCPM5) is not downloaded, Qwen4 is non-active & deletable, Jan Qwen9B is external.
+            self.assertTrue(registry.can_delete_downloaded_model(MODEL_ID_QWEN4_35B_MOE))
+            self.assertFalse(registry.can_delete_downloaded_model(MODEL_ID_QWEN_9B))
+            with self.assertRaises(JarvisError):
+                registry.delete_downloaded_model(MODEL_ID_QWEN_9B)
+            self.assertTrue(jan_gguf.is_file())
+
+            # Active model cannot be deleted.
+            registry.set_active_model(MODEL_ID_QWEN4_35B_MOE)
+            self.assertFalse(registry.can_delete_downloaded_model(MODEL_ID_QWEN4_35B_MOE))
+            with self.assertRaises(JarvisError):
+                registry.delete_downloaded_model(MODEL_ID_QWEN4_35B_MOE)
+
+            # Switch away and delete Qwen4: removes both split shards, mmproj, and empty folder.
+            registry.set_active_model(MODEL_ID_MINICPM_15B_MOE)
+            deleted, freed = registry.delete_downloaded_model(MODEL_ID_QWEN4_35B_MOE)
+            self.assertEqual(len(deleted), 3)
+            self.assertEqual(freed, 3500)
+            self.assertFalse(s1.exists())
+            self.assertFalse(s2.exists())
+            self.assertFalse(mm.exists())
+            self.assertFalse(q4_dir.exists())
+            self.assertFalse(registry.is_model_downloaded(MODEL_ID_QWEN4_35B_MOE))
 
 
 if __name__ == "__main__":

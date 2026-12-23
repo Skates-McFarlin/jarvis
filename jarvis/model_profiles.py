@@ -30,6 +30,8 @@ VALID_KV_TYPES = frozenset({"f16", "q8_0", "q4_0"})
 VALID_FLASH_ATTN = frozenset({"auto", "on", "off"})
 VALID_MMPROJ_PLACEMENTS = frozenset({"gpu", "cpu", "ondemand", "disabled"})
 VALID_MOE_OVERRIDE_MODES = frozenset({"flag", "ot"})
+VALID_LAZY_MODES = frozenset({"off", "on"})
+VALID_SPEC_TYPES = frozenset({"none", "draft-mtp"})
 
 # Qwen 3.5 9B layers alternate three linear-attention layers with one full-attention layer, and
 # only the 8 full-attention layers keep a per-token cache: 8 layers x 4 KV heads x (256 + 256) x 2 bytes.
@@ -37,18 +39,21 @@ _QWEN35_9B_KV_BYTES_PER_TOKEN_F16 = 8 * 4 * (256 + 256) * 2
 # Qwen 3.5 35B-A3B alternates 3 linear-attention layers with 1 full-attention layer across 40 layers:
 # 10 full-attention layers x 2 KV heads x (256 + 256) x 2 bytes.
 _QWEN35_35B_KV_BYTES_PER_TOKEN_F16 = 10 * 2 * (256 + 256) * 2
+# Qwen 4 35B-A3B uses 10 x (3 Gated DeltaNet -> 1 Qwen Sparse Attention) across 40 layers:
+# 10 sparse-attention layers x 2 KV heads x (256 + 256) x 2 bytes.
+_QWEN4_35B_KV_BYTES_PER_TOKEN_F16 = 10 * 2 * (256 + 256) * 2
 
 # Built-in model IDs in preferred display order.
 MODEL_ID_MINICPM_15B_MOE = "minicpm5-15b-a2.5b"
 MODEL_ID_QWEN_9B = "qwen-3.5-9b"
-MODEL_ID_ORNITH_9B = "ornith-1.0-9b"
+MODEL_ID_QWEN4_35B_MOE = "qwen4-35b-a3b"
 MODEL_ID_QWEN_35B_MOE = "qwen-3.5-35b-a3b"
 MODEL_ID_GEMMA_26B_MOE = "gemma-4-26b-a4b"
 
 DEFAULT_MODEL_ID = MODEL_ID_MINICPM_15B_MOE
 
 # Former built-in models, removed from saved registries on load.
-RETIRED_MODEL_IDS = ("gemma-4-e4b", "lfm2.5-8b-a1b")
+RETIRED_MODEL_IDS = ("gemma-4-e4b", "lfm2.5-8b-a1b", "ornith-1.0-9b")
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,7 @@ class ModelFilePin:
 
 
 _QWEN_REVISION = "3885219b6810b007914f3a7950a8d1b469d598a5"
+_QWEN4_REVISION = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 
 # Keyed by (repository, file). Kept out of ModelProfile so saved profiles cannot carry an old or edited hash.
 # Every downloadable catalog file needs an entry; the downloader refuses files without one.
@@ -72,6 +78,12 @@ MODEL_FILE_PINS: dict[tuple[str, str], ModelFilePin] = {
         _QWEN_REVISION, 5680522464, "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"),
     ("unsloth/Qwen3.5-9B-GGUF", "mmproj-F16.gguf"): ModelFilePin(
         _QWEN_REVISION, 918166080, "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"): ModelFilePin(
+        _QWEN4_REVISION, 20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"): ModelFilePin(
+        _QWEN4_REVISION, 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "mmproj-F16.gguf"): ModelFilePin(
+        _QWEN4_REVISION, 899283200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"),
 }
 
 
@@ -158,6 +170,9 @@ class ModelTuningConfig:
     use_mmap: bool = True
     thinking_enabled: bool = False
     harness_override: HarnessOverride = "auto"
+    lazy_mode: str = "off"  # "off" | "on" (--lazy-mode on for on-demand engram / PLE mmap streaming)
+    spec_type: str | None = None  # None | "draft-mtp" (built-in MTP speculative decoding)
+    spec_draft_n_max: int = 2
 
     def validate(
         self,
@@ -193,6 +208,12 @@ class ModelTuningConfig:
             raise JarvisError(f"CPU threads must be between 1 and {thread_cap}.")
         if str(self.harness_override).strip().lower() not in VALID_HARNESS_OVERRIDES:
             raise JarvisError("Harness override must be one of auto, compact, or expanded.")
+        if str(self.lazy_mode).strip().lower() not in VALID_LAZY_MODES:
+            raise JarvisError("Lazy mode must be 'off' or 'on'.")
+        if self.spec_type is not None and str(self.spec_type).strip().lower() not in VALID_SPEC_TYPES:
+            raise JarvisError("Speculative decoding type must be 'none' or 'draft-mtp'.")
+        if not (1 <= int(self.spec_draft_n_max) <= 16):
+            raise JarvisError("Speculative draft token count must be between 1 and 16.")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,6 +221,10 @@ class ModelTuningConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> ModelTuningConfig:
         raw = data or {}
+        raw_spec = raw.get("spec_type")
+        spec_type = str(raw_spec).strip().lower() if raw_spec else None
+        if spec_type == "none":
+            spec_type = None
         return cls(
             gpu_layers=int(raw.get("gpu_layers", 99)),
             moe_cpu_offload_all=bool(raw.get("moe_cpu_offload_all", False)),
@@ -216,6 +241,9 @@ class ModelTuningConfig:
             use_mmap=bool(raw.get("use_mmap", True)),
             thinking_enabled=bool(raw.get("thinking_enabled", False)),
             harness_override=str(raw.get("harness_override", "auto")).strip().lower() or "auto",
+            lazy_mode=str(raw.get("lazy_mode", "off")).strip().lower() or "off",
+            spec_type=spec_type,
+            spec_draft_n_max=int(raw.get("spec_draft_n_max", 2)),
         )
 
 
@@ -248,6 +276,7 @@ class ModelProfile:
     download_repo: str | None = None
     download_gguf_file: str | None = None
     download_mmproj_file: str | None = None
+    download_extra_files: tuple[str, ...] = ()
     harness_tier: HarnessTier = "compact"
 
     def __post_init__(self) -> None:
@@ -273,6 +302,7 @@ class ModelProfile:
     def quant(self) -> str:
         """The weight quantization its file name gives, such as Q4_K_M, or an empty string."""
         name = Path(self.gguf_path or self.download_gguf_file or "").stem
+        name = re.sub(r"-\d{5}-of-\d{5}$", "", name)
         found = re.search(r"(?i)(?:^|[-._])((?:I?Q\d\w*|BF16|F16|F32))$", name)
         return found.group(1).upper() if found else ""
 
@@ -340,6 +370,8 @@ class ModelProfile:
         if not tuning.use_mmap:
             # Replaces --no-mmap, which the pinned llama.cpp build no longer accepts.
             cmd.extend(("--load-mode", "none"))
+        elif tuning.lazy_mode == "on":
+            cmd.extend(("--load-mode", "mmap", "--lazy-mode", "on"))
 
         if tuning.gpu_layers > 0 and backend == "cuda":
             cmd.extend(("--device", "CUDA0"))
@@ -352,6 +384,9 @@ class ModelProfile:
 
         if self.capabilities.thinking_mode and self.sampling.reasoning_format:
             cmd.extend(("--reasoning-format", self.sampling.reasoning_format))
+
+        if tuning.spec_type and tuning.spec_type != "none":
+            cmd.extend(("--spec-type", tuning.spec_type, "--spec-draft-n-max", str(int(tuning.spec_draft_n_max))))
 
         # MoE expert placement controls (only emitted for MoE architectures).
         if self.is_moe and tuning.gpu_layers > 0:
@@ -452,6 +487,8 @@ class ModelProfile:
         hw = dict(config.hardware)
         base_timeout = float(hw.get("_base_timeout_seconds", config.timeout_seconds))
         hw["_base_timeout_seconds"] = base_timeout
+        base_history_pairs = int(hw.get("_base_max_history_pairs", config.max_history_pairs))
+        hw["_base_max_history_pairs"] = base_history_pairs
         hw["active_model_id"] = self.id
         hw["active_model_name"] = self.name
         hw["architecture"] = self.architecture
@@ -470,6 +507,9 @@ class ModelProfile:
         hw["ubatch_size"] = self.tuning.ubatch_size
         hw["cpu_threads"] = self.tuning.cpu_threads
         hw["use_mmap"] = self.tuning.use_mmap
+        hw["lazy_mode"] = self.tuning.lazy_mode
+        hw["spec_type"] = self.tuning.spec_type or "none"
+        hw["spec_draft_n_max"] = int(self.tuning.spec_draft_n_max)
         hw["thinking_enabled"] = eff_caps.thinking_mode
         hw["vision_projector_placement"] = self.tuning.mmproj_placement
         hw["harness_tier"] = harness.tier
@@ -489,6 +529,11 @@ class ModelProfile:
             if harness.turn_timeout_seconds is not None
             else base_timeout
         )
+        max_history_pairs = (
+            max(base_history_pairs, int(harness.max_history_pairs))
+            if harness.max_history_pairs is not None
+            else base_history_pairs
+        )
 
         vision_cfg = dict(config.vision)
         vision_cfg["enabled"] = eff_caps.vision
@@ -501,6 +546,7 @@ class ModelProfile:
             config,
             context=ctx,
             timeout_seconds=timeout_seconds,
+            max_history_pairs=max_history_pairs,
             max_prompt_bytes=self.effective_max_prompt_bytes(),
             modes=modes,
             endpoints=endpoints,
@@ -537,6 +583,7 @@ class ModelProfile:
             "download_repo": self.download_repo,
             "download_gguf_file": self.download_gguf_file,
             "download_mmproj_file": self.download_mmproj_file,
+            "download_extra_files": list(self.download_extra_files),
             "harness_tier": self.harness_tier,
         }
 
@@ -566,6 +613,7 @@ class ModelProfile:
             download_repo=str(data["download_repo"]) if data.get("download_repo") else None,
             download_gguf_file=str(data["download_gguf_file"]) if data.get("download_gguf_file") else None,
             download_mmproj_file=str(data["download_mmproj_file"]) if data.get("download_mmproj_file") else None,
+            download_extra_files=tuple(str(item) for item in (data.get("download_extra_files") or ()) if item),
             harness_tier=str(data.get("harness_tier", "compact")).strip().lower() or "compact",
         )
 

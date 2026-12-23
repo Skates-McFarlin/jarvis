@@ -57,6 +57,15 @@ $server = Join-Path $RuntimeDir 'llama-server.exe'
 if (-not (Test-Path -LiteralPath $server -PathType Leaf)) {
     throw "llama-server.exe was not found at $server after extracting the build."
 }
+foreach ($archive in $archives.Keys) {
+    $path = Join-Path $downloadDir $archive
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        Remove-Item -LiteralPath $path -Force
+    }
+}
+if ((Test-Path -LiteralPath $downloadDir -PathType Container) -and -not (Get-ChildItem -LiteralPath $downloadDir -Force)) {
+    Remove-Item -LiteralPath $downloadDir -Force
+}
 foreach ($model in $weights.Keys) {
     Get-VerifiedFile "$modelBase/$model" (Join-Path $ModelDir $model) $weights[$model]
 }

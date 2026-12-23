@@ -56,15 +56,17 @@ from .model_profiles import (
     MODEL_FILE_PINS,
     MODEL_ID_GEMMA_26B_MOE,
     MODEL_ID_MINICPM_15B_MOE,
-    MODEL_ID_ORNITH_9B,
+    MODEL_ID_QWEN4_35B_MOE,
     MODEL_ID_QWEN_35B_MOE,
     MODEL_ID_QWEN_9B,
     RETIRED_MODEL_IDS,
     VALID_ARCHITECTURES,
     VALID_FLASH_ATTN,
     VALID_KV_TYPES,
+    VALID_LAZY_MODES,
     VALID_MMPROJ_PLACEMENTS,
     VALID_MOE_OVERRIDE_MODES,
+    VALID_SPEC_TYPES,
     ModelCapabilities,
     ModelFilePin,
     ModelProfile,
@@ -72,6 +74,7 @@ from .model_profiles import (
     SamplingDefaults,
     _QWEN35_35B_KV_BYTES_PER_TOKEN_F16,
     _QWEN35_9B_KV_BYTES_PER_TOKEN_F16,
+    _QWEN4_35B_KV_BYTES_PER_TOKEN_F16,
 )
 from .persistence import atomic_write_json
 
@@ -156,7 +159,7 @@ class ModelRegistry:
             order = [
                 MODEL_ID_MINICPM_15B_MOE,
                 MODEL_ID_QWEN_9B,
-                MODEL_ID_ORNITH_9B,
+                MODEL_ID_QWEN4_35B_MOE,
                 MODEL_ID_QWEN_35B_MOE,
                 MODEL_ID_GEMMA_26B_MOE,
             ]
@@ -173,6 +176,115 @@ class ModelRegistry:
             model_dir=self._model_dir,
             search_roots=self._search_roots,
         )
+
+    def list_downloaded_files(self, model_id: str) -> tuple[Path, ...]:
+        """Return all local files belonging to model_id, including split GGUF shards and companion mmproj."""
+        import re as _re
+
+        gguf_path, mmproj_path = self.resolve_local_files(model_id)
+        files: list[Path] = []
+        seen: set[Path] = set()
+
+        def _add(p: Path | None) -> None:
+            if p is None or not p.is_file():
+                return
+            try:
+                resolved = p.resolve()
+            except OSError:
+                resolved = p
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(p)
+
+        if gguf_path is not None and gguf_path.is_file():
+            _add(gguf_path)
+            m = _re.search(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", gguf_path.name, _re.IGNORECASE)
+            if m:
+                prefix, total_str = m.group(1), m.group(3)
+                total = int(total_str)
+                for idx in range(1, total + 1):
+                    shard = gguf_path.parent / f"{prefix}-{idx:05d}-of-{total_str}.gguf"
+                    _add(shard)
+        if mmproj_path is not None and mmproj_path.is_file():
+            _add(mmproj_path)
+        return tuple(files)
+
+    def _is_within_model_dir(self, path: Path) -> bool:
+        try:
+            return path.resolve().is_relative_to(self._model_dir.resolve())
+        except OSError:
+            return False
+
+    def can_delete_downloaded_model(self, model_id: str) -> bool:
+        """True when model_id has files inside JarvisModels and is not the active model."""
+        with self._lock:
+            if model_id == self._active_model_id:
+                return False
+            if model_id not in self._profiles:
+                return False
+        files = self.list_downloaded_files(model_id)
+        return bool(files) and all(self._is_within_model_dir(p) for p in files)
+
+    def delete_downloaded_model(self, model_id: str) -> tuple[tuple[Path, ...], int]:
+        """Delete a non-active model's downloaded files from JarvisModels and return (deleted_paths, freed_bytes)."""
+        with self._lock:
+            profile = self.require(model_id)
+            if model_id == self._active_model_id:
+                raise JarvisError("Switch to another model before removing the active model.")
+            files = self.list_downloaded_files(model_id)
+            if not files:
+                raise JarvisError(f"{profile.name} is not downloaded locally.")
+            if not all(self._is_within_model_dir(p) for p in files):
+                raise JarvisError(
+                    f"{profile.name} is stored outside JarvisModels (for example, in Jan). Remove it there instead."
+                )
+
+            deleted: list[Path] = []
+            freed_bytes = 0
+            parent_dirs: set[Path] = set()
+            model_root = self._model_dir.resolve()
+            for file_path in files:
+                try:
+                    size = file_path.stat().st_size
+                except OSError:
+                    size = 0
+                file_path.unlink(missing_ok=True)
+                part_path = file_path.with_name(file_path.name + ".part")
+                if part_path.is_file() and self._is_within_model_dir(part_path):
+                    try:
+                        size += part_path.stat().st_size
+                    except OSError:
+                        pass
+                    part_path.unlink(missing_ok=True)
+                deleted.append(file_path)
+                freed_bytes += size
+                try:
+                    parent = file_path.parent.resolve()
+                    if parent != model_root and parent.is_relative_to(model_root):
+                        parent_dirs.add(parent)
+                except OSError:
+                    pass
+
+            for folder in sorted(parent_dirs, key=lambda p: len(p.parts), reverse=True):
+                try:
+                    if folder.is_dir() and not any(folder.iterdir()):
+                        folder.rmdir()
+                except OSError:
+                    pass
+
+            # Reset profile paths back to the built-in catalog relative path so it stays re-downloadable.
+            defaults = {p.id: p for p in build_default_model_profiles(self._hardware)}
+            if model_id in defaults:
+                default_profile = defaults[model_id]
+                updated = replace(
+                    profile,
+                    gguf_path=default_profile.gguf_path,
+                    mmproj_path=default_profile.mmproj_path,
+                )
+                self._profiles[model_id] = updated
+                self._persist_profile_locked(updated)
+
+            return tuple(deleted), freed_bytes
 
     def is_model_downloaded(self, model_id: str) -> bool:
         gguf_path, _ = self.resolve_local_files(model_id)
@@ -381,12 +493,15 @@ class ModelRegistry:
                         existing.download_repo is None and default_profile.download_repo is not None
                     ) or (
                         existing.download_gguf_file is None and default_profile.download_gguf_file is not None
+                    ) or (
+                        not existing.download_extra_files and default_profile.download_extra_files
                     ):
                         self._profiles[default_profile.id] = replace(
                             existing,
                             download_repo=existing.download_repo or default_profile.download_repo,
                             download_gguf_file=existing.download_gguf_file or default_profile.download_gguf_file,
                             download_mmproj_file=existing.download_mmproj_file or default_profile.download_mmproj_file,
+                            download_extra_files=existing.download_extra_files or default_profile.download_extra_files,
                         )
                         seeded_any = True
 

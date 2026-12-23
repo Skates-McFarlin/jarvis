@@ -344,7 +344,7 @@ class Runtime:
             connection.close()
 
     def generate(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
-                 *, tools=None, envelope=None, cancel=None, private_image=False):
+                 *, tools=None, envelope=None, cancel=None, private_image=False, parallel_tool_calls=False):
         """Return one reply. A failed server is recovered, and an empty reply is asked for again, at most once each.
 
         Recovery may reload the model with a smaller context. If the request no longer fits, the error says so
@@ -370,6 +370,7 @@ class Runtime:
                     envelope=envelope,
                     cancel=cancel,
                     private_image=private_image,
+                    parallel_tool_calls=parallel_tool_calls,
                 )
                 # Some models now and then end their turn before writing anything. Another sample has an answer.
                 # With no randomness it would be empty again.
@@ -418,7 +419,7 @@ class Runtime:
         return None
 
     def _generate_once(self, messages, mode_name: str, mode: Mode, on_text=None, cancel_after_first=False,
-                       *, tools=None, envelope=None, cancel=None, private_image=False):
+                       *, tools=None, envelope=None, cancel=None, private_image=False, parallel_tool_calls=False):
         merged = merge_consecutive_user(messages)
         path, body = self.request(merged, mode_name, mode)
         output_limit = mode.max_tokens if envelope is not None else self.output_limit(merged, mode_name, mode, tools)
@@ -436,7 +437,7 @@ class Runtime:
                 raise JarvisError("Use envelope tool mode with Ollama.")
             body["tools"] = tools
             body["tool_choice"] = "auto"
-            body["parallel_tool_calls"] = False
+            body["parallel_tool_calls"] = bool(parallel_tool_calls)
         if envelope is not None:
             if path == "/v1/chat/completions":
                 body["response_format"] = {"type": "json_schema", "schema": envelope}
@@ -670,7 +671,9 @@ class Llama(Runtime):
             **({"seed": mode.seed} if mode.seed is not None else {}),
         }
         if profile is not None:
-            thinking_on = bool(profile.capabilities.thinking_mode and mode_name == "thinking")
+            tuning = getattr(profile, "tuning", None)
+            thinking_allowed = bool(getattr(tuning, "thinking_enabled", True)) if tuning is not None else True
+            thinking_on = bool(profile.capabilities.thinking_mode and thinking_allowed and mode_name == "thinking")
             kwarg_name = profile.sampling.enable_thinking_kwarg
             if kwarg_name:
                 body["chat_template_kwargs"] = {kwarg_name: thinking_on}

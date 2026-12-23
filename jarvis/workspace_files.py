@@ -3,9 +3,11 @@
 import codecs
 import difflib
 import hashlib
+import json
 import os
 import queue
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -21,9 +23,11 @@ from .cancellation import check_turn
 from .tool_io import pinned_directory, relative_parts, win_open
 from .tool_schema import ToolError
 from .win_job import KillOnCloseJob
+from .workspace_process import capture_process
+from .workspace_symbols import extract_symbols
 
 
-SOURCE_LIMIT = 128 * 1024
+SOURCE_LIMIT = 512 * 1024
 # A search stops after FILE_LIMIT files or BYTE_LIMIT bytes read, so a project of a few thousand source files is
 # covered in full. Each folder listing stops at ENTRY_LIMIT entries, and a walk at FOLDER_LIMIT folders.
 FILE_LIMIT = 6000
@@ -31,13 +35,33 @@ BYTE_LIMIT = 64 * 1024 * 1024
 ENTRY_LIMIT = 5000
 FOLDER_LIMIT = 3000
 REGEX_SECONDS = 1.0
+EXCERPT_BASE_CHARS = 1650
+EXCERPT_MAX_CHARS = 16000
+EXCERPT_LINE_CHARS = 400
 HIDDEN_DIRS = {"node_modules", "vendor", "__pycache__", "dist", "build"}
-HIDDEN_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx", ".env"}
+HIDDEN_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".kdbx", ".env", ".dpapi"}
+ALLOWED_DOTFILES = frozenset({
+    ".github", ".gitignore", ".gitattributes", ".gitmodules",
+    ".editorconfig", ".dockerignore", ".python-version", ".nvmrc", ".node-version",
+    ".flake8", ".pylintrc", ".coveragerc", ".pre-commit-config.yaml",
+    ".browserslistrc", ".eslintignore", ".prettierignore", ".vscode", ".devcontainer",
+    ".cursorignore", ".cursorrules", ".tool-versions", ".mise.toml", ".ruff.toml",
+    ".clang-format", ".clang-tidy", ".mailmap",
+})
+ALLOWED_DOTFILE_PREFIXES = (
+    ".eslintrc", ".prettierrc", ".stylelintrc", ".babelrc", ".markdownlint", ".yamllint",
+)
 
 
 def source_name(name):
-    return (not name.startswith(".") and name.lower() not in HIDDEN_DIRS
-            and Path(name).suffix.lower() not in HIDDEN_SUFFIXES)
+    lower = name.lower()
+    if lower in HIDDEN_DIRS or Path(name).suffix.lower() in HIDDEN_SUFFIXES:
+        return False
+    if name.startswith("."):
+        if lower == ".env" or lower.startswith(".env."):
+            return False
+        return lower in ALLOWED_DOTFILES or lower.startswith(ALLOWED_DOTFILE_PREFIXES)
+    return True
 
 
 def rel(path):
@@ -53,7 +77,7 @@ def fingerprint(data):
 
 def decode(data):
     if len(data) > SOURCE_LIMIT or b"\0" in data:
-        raise ToolError("source_unavailable", "The file must be a text file within 128 KiB.")
+        raise ToolError("source_unavailable", "The file must be a text file within 512 KiB.")
     try:
         return data.decode("utf-8-sig")
     except UnicodeError:
@@ -220,16 +244,114 @@ class Folder:
                 found.append(name)
         return {"files": found, "truncated": bool(stopped or walk.stopped), **walk.report(stopped)}
 
-    def excerpt(self, path, start, count):
+    def _ripgrep_exe(self):
+        exe = shutil.which("rg", path=os.defpath + os.pathsep + os.environ.get("PATH", ""))
+        if not exe:
+            return None
+        resolved = Path(exe).resolve()
+        if resolved.is_relative_to(self.root.resolve()):
+            return None
+        return str(resolved)
+
+    def fast_search(self, query, path, cancel, *, regex=False, glob=None, limit=25):
+        """Ripgrep-accelerated search with strict rel() path post-filtering and pure-Python fallback."""
+        rg = self._ripgrep_exe()
+        if rg is None:
+            return self.search(query, path, cancel, regex=regex, glob=glob, limit=limit)
+        if regex:
+            try:
+                re.compile(query, re.IGNORECASE)
+            except (re.error, RecursionError, OverflowError) as error:
+                raise ToolError("invalid_arguments", f"The regex does not compile: {error}") from None
+        target = self.root if path == "." else self.target(path)
+        prefix = "" if path == "." else rel(path)
+        argv = [
+            rg, "--no-config", "--no-ignore", "--hidden", "--no-follow", "--json",
+            "--ignore-case", "--max-filesize", f"{SOURCE_LIMIT // 1024}K",
+            "--glob", "!.git/**", "--glob", "!.venv/**", "--glob", "!.jarvis/**",
+            "--glob", "!node_modules/**", "--glob", "!vendor/**", "--glob", "!__pycache__/**",
+            "--glob", "!dist/**", "--glob", "!build/**",
+            "--glob", "!.env", "--glob", "!.env.*", "--glob", "!*.key", "--glob", "!*.pem",
+        ]
+        if not regex:
+            argv.append("--fixed-strings")
+        if glob:
+            argv.extend(["--glob", glob])
+        argv.extend(["--", query, "."])
+        try:
+            with self.pinned(), pinned_directory(target):
+                proc = capture_process(
+                    argv, cancel, cwd=target, timeout=6.0, limit=1024 * 1024, allowed_exit=None, clip=True
+                )
+        except (ToolError, OSError):
+            return self.search(query, path, cancel, regex=regex, glob=glob, limit=limit)
+        if proc.exit_code not in {0, 1}:
+            return self.search(query, path, cancel, regex=regex, glob=glob, limit=limit)
+        matcher = glob_matcher(glob)
+        hits, truncated, seen_files = [], False, set()
+        for raw_line in proc.output.splitlines():
+            if not raw_line:
+                continue
+            try:
+                frame = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if frame.get("type") != "match":
+                continue
+            data = frame.get("data") or {}
+            rel_text = ((data.get("path") or {}).get("text") or "").replace("\\", "/").lstrip("./")
+            full_candidate = f"{prefix}/{rel_text}" if prefix and rel_text else (rel_text or prefix)
+            try:
+                safe_name = rel(full_candidate)
+            except ToolError:
+                continue
+            if not matcher(rel_text or safe_name):
+                continue
+            seen_files.add(safe_name)
+            line_no = data.get("line_number")
+            line_text = ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
+            if not isinstance(line_no, int):
+                continue
+            if len(hits) >= limit:
+                truncated = True
+                break
+            submatches = data.get("submatches") or ()
+            offset = int(submatches[0].get("start", 0)) if submatches and isinstance(submatches[0], dict) else 0
+            start = max(0, offset - 55)
+            hits.append([safe_name, line_no, line_text[start:start + 180]])
+        return {
+            "matches": hits,
+            "truncated": truncated,
+            "files_matched": len(seen_files),
+            "engine": "ripgrep",
+        }
+
+    def symbols(self, path, *, max_symbols=120):
+        """Return the structural/AST symbol outline for one workspace file."""
+        name = rel(path)
+        content = decode(self.read(name))
+        items = extract_symbols(name, content, max_symbols=max_symbols)
+        return {
+            "path": name,
+            "total_lines": len(content.splitlines()),
+            "symbols": items,
+            "truncated": len(items) >= max_symbols,
+        }
+
+    def excerpt(self, path, start, count, *, max_chars=None):
         name = rel(path)
         raw = self.read(name)
         lines = decode(raw).splitlines(keepends=True)
-        result, remaining = [], 1650
+        if max_chars is None:
+            remaining = max(EXCERPT_BASE_CHARS, min(EXCERPT_MAX_CHARS, int(count) * 100))
+        else:
+            remaining = max(EXCERPT_BASE_CHARS, min(EXCERPT_MAX_CHARS, int(max_chars)))
+        result = []
         complete = set()
         for number, line in enumerate(lines[start - 1:start + count - 1], start):
             if remaining < 40:
                 break
-            limit = min(300, remaining)
+            limit = min(EXCERPT_LINE_CHARS, remaining)
             value = line.rstrip("\r\n")
             if len(value) <= limit:
                 complete.add(number)

@@ -37,6 +37,8 @@ class HarnessSettings:
     workspace_min_steps: int = 0
     workspace_min_seconds: int = 0
     turn_timeout_seconds: float | None = None
+    max_history_pairs: int | None = None
+    max_prefill_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +56,8 @@ class HarnessSettings:
             "workspace_min_steps": self.workspace_min_steps,
             "workspace_min_seconds": self.workspace_min_seconds,
             "turn_timeout_seconds": self.turn_timeout_seconds,
+            "max_history_pairs": self.max_history_pairs,
+            "max_prefill_tokens": self.max_prefill_tokens,
         }
 
 
@@ -72,6 +76,8 @@ COMPACT_HARNESS = HarnessSettings(
     workspace_min_steps=0,
     workspace_min_seconds=0,
     turn_timeout_seconds=None,
+    max_history_pairs=None,
+    max_prefill_tokens=None,
 )
 
 EXPANDED_HARNESS = HarnessSettings(
@@ -89,6 +95,8 @@ EXPANDED_HARNESS = HarnessSettings(
     workspace_min_steps=24,
     workspace_min_seconds=420,
     turn_timeout_seconds=360.0,
+    max_history_pairs=16,
+    max_prefill_tokens=28672,
 )
 
 
@@ -175,11 +183,14 @@ class Config:
 
     @property
     def effective_max_prefill_tokens(self) -> int | None:
-        """Uncached prefill token guardrail, defaulting to 16384 for CPU-offloaded MoE profiles."""
+        """Uncached prefill token guardrail, defaulting to 16384 for compact CPU-MoE profiles
+        and scaling up under the Expanded harness."""
         if self.max_prefill_tokens is not None:
             return self.max_prefill_tokens
         n_cpu_moe = self.hardware.get("n_cpu_moe", 0) if isinstance(self.hardware, dict) else 0
         if type(n_cpu_moe) is int and n_cpu_moe > 0:
+            if self.harness is not None and self.harness.max_prefill_tokens is not None:
+                return max(4096, min(int(self.harness.max_prefill_tokens), max(4096, int(self.context) - 4096)))
             return DEFAULT_CPU_MOE_MAX_PREFILL_TOKENS
         return None
 

@@ -63,6 +63,7 @@ from .workspace_preview import (
     NOTES_TOKENS,
     Outcome,
     PLAN_ACTION,
+    PRIOR_HISTORY_LIMIT,
     PYTEST_CAPTURED,
     PYTEST_CASE,
     PYTEST_FAILURES,
@@ -89,6 +90,7 @@ from .workspace_preview import (
     _validate_command,
     check_tail,
     cut_off_plan,
+    failure_budget_for,
     failure_output,
     instructions,
     interrupted_write,
@@ -352,18 +354,19 @@ class _WorkspaceApplyMixin:
             status, detail = "unverified", "The edits are applied, but not verified. " + " ".join(unavailable)
         diff_text = "".join(item.diff() for item in landed)
         if status == "check_failed":
-            reads = _observed_ranges(self.folder.observed, self.history, FAILURE_READ_LIMIT)
+            total_budget, diff_reserve_cap, read_limit = failure_budget_for(getattr(self.config, "context", 4096))
+            reads = _observed_ranges(self.folder.observed, self.history, read_limit)
             read_bytes = sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in reads.items())
-            diff_reserve = min(len(diff_text.encode("utf-8")), FAILURE_DIFF_RESERVE)
+            diff_reserve = min(len(diff_text.encode("utf-8")), diff_reserve_cap)
             failed_items = [item for item in checks if item.get("status") == "failed"]
-            check_budget = max(0, FAILURE_BUDGET - read_bytes - diff_reserve)
+            check_budget = max(0, total_budget - read_bytes - diff_reserve)
             failed, remaining_checks = [], check_budget
             for index, item in enumerate(failed_items):
                 share = remaining_checks // (len(failed_items) - index)
                 out = failure_output(item.get("output") or "", share)
                 remaining_checks -= len(out.encode("utf-8"))
                 failed.append({"name": item["name"], "exit_code": item.get("exit_code"), "output": out})
-            diff_budget = max(0, FAILURE_BUDGET - read_bytes - (check_budget - remaining_checks))
+            diff_budget = max(0, total_budget - read_bytes - (check_budget - remaining_checks))
             applied_diff = _trim_diff(diff_text, diff_budget)
             self._last_failure = {
                 "round": self.fix_round,

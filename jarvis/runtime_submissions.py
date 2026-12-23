@@ -86,6 +86,25 @@ def _rc_attr(name, default):
 class _RuntimeSubmissionsMixin:
     """Submission methods mixed into RuntimeController."""
 
+    def _ensure_ondemand_vision(self, emitter: EventEmitter, *, reason: str) -> None:
+        switcher = getattr(self, "model_switcher", None)
+        if switcher is None or not hasattr(switcher, "ensure_vision_loaded"):
+            return
+        try:
+            active = getattr(switcher, "active_profile", None)
+            needs_reload = (
+                active is not None
+                and active.capabilities.vision
+                and bool(active.mmproj_path)
+                and active.tuning.mmproj_placement == "ondemand"
+                and not getattr(switcher, "vision_loaded", False)
+            )
+            if needs_reload:
+                emitter.phase_changed("Loading vision projector…")
+                switcher.ensure_vision_loaded(reason=reason)
+        except Exception:
+            pass
+
     def submit_turn(
         self,
         turns: Any,
@@ -143,6 +162,8 @@ class _RuntimeSubmissionsMixin:
                     self._finish(resolved_run_id, "completed")
                     emitter.run_completed(status="completed", text=saved)
                     return
+                if SCREENSHOT.match(prompt):
+                    self._ensure_ondemand_vision(emitter, reason="screenshot_turn")
                 turn = DesktopTurn(
                     turns,
                     task_id,
@@ -360,6 +381,124 @@ class _RuntimeSubmissionsMixin:
         return self._launch("workspace", work, turn_id=resumed.turn_id if resumed else turn_id,
                             run_id=resumed.run_id if resumed else run_id)
 
+    def submit_coding_agent(
+        self,
+        config: Any,
+        state: Any,
+        runtime: Any,
+        root: Any,
+        goal: str,
+        *,
+        permission_mode: str = "ask",
+        mode: str = "fast",
+        max_steps: int = 24,
+        bridge_server: Any = None,
+        enable_vision: bool = True,
+        turn_id: str | None = None,
+        run_id: str | None = None,
+    ) -> RunHandle:
+        """Run the unified CodingAgent in a background worker with Qt approval gates, Chrome Dev Bridge, and Vision."""
+        from .agent_loop import CodingAgent
+        from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
+        from .bridge_api import bridge_port
+        from .chrome_dev_bridge import ChromeDevClient
+
+        def work(handle: RunHandle, emitter: EventEmitter) -> None:
+            tool_call_id = uuid4().hex
+            task_id = state.create("admin", goal[:120]) if state is not None else None
+            emitter.run_started(kind="workspace", prompt=goal, task_id=task_id, tool_call_id=tool_call_id)
+            agent: CodingAgent | None = None
+            try:
+                emitter.phase_changed("Running coding agent", tool_call_id=tool_call_id)
+                browser_inspector = None
+                if bridge_server is not None and getattr(bridge_server, "dev_bridge", None) is not None:
+                    browser_inspector = BrowserTabInspector(bridge_server.dev_bridge, config, runtime)
+                else:
+                    client = ChromeDevClient.from_state_dir(config.state_dir, port=bridge_port(config))
+                    if client is not None:
+                        browser_inspector = BrowserTabInspector(client, config, runtime)
+
+                inspect_cb = (
+                    (lambda q: inspect_screen_for_agent(config, state, runtime, q, cancel=handle.cancel))
+                    if enable_vision
+                    else None
+                )
+
+                def on_agent_event(ev: dict[str, Any]) -> None:
+                    kind = ev.get("type")
+                    if kind == "step":
+                        emitter.tool_progress(
+                            "coding_agent", "progress", "running",
+                            f"Step {ev.get('step')} of {ev.get('max_steps')}",
+                            tool_call_id=tool_call_id,
+                        )
+                    elif kind == "tool_start":
+                        emitter.tool_progress(
+                            str(ev.get("tool") or "coding_agent"), "progress", "running",
+                            f"Running {ev.get('tool')}",
+                            tool_call_id=tool_call_id,
+                        )
+                    elif kind == "checks":
+                        verdict = "passed" if ev.get("verified") else "failed"
+                        emitter.tool_progress(
+                            "stop_hooks", "progress", verdict,
+                            f"Project checks {verdict}",
+                            tool_call_id=tool_call_id,
+                        )
+
+                agent = CodingAgent(
+                    config,
+                    state,
+                    runtime,
+                    root,
+                    permission_mode=permission_mode,  # type: ignore[arg-type]
+                    confirm=self._untrusted_write_approval(emitter, task_id, tool_call_id),
+                    inspect_screen=inspect_cb,
+                    browser_inspector=browser_inspector,
+                    max_steps=max_steps,
+                    mode=mode,
+                    cancel=handle.cancel,
+                    on_event=on_agent_event,
+                )
+                result = agent.run(goal)
+                diff_text = agent.workspace.session_diff()
+                if state is not None and task_id is not None:
+                    with state.writing() as db:
+                        state.save_reference_turn(
+                            task_id,
+                            goal,
+                            result.text or "Coding agent finished.",
+                            [{"label": "Applied changes", "target": "", "location": "", "local": False, "diff": diff_text}]
+                            if diff_text else [],
+                            taint=result.taint_sources or ("file",),
+                            db=db,
+                        )
+                display = result.text or ""
+                if diff_text:
+                    display = f"{display}\n\n{diff_text}" if display else diff_text
+                payload = {"result": result, "workspace": agent.workspace, "diff": diff_text}
+                if result.canceled or handle.cancel.is_set():
+                    emitter.run_canceled(reason="Coding agent canceled.", tool_call_id=tool_call_id)
+                    return
+                emitter.run_completed(
+                    status="applied" if result.verified else "unverified",
+                    text=display or "Coding agent finished.",
+                    result=payload,
+                    tool_call_id=tool_call_id,
+                )
+            except ApprovalPending:
+                return
+            except Exception as exc:
+                if handle.cancel.is_set() or (isinstance(exc, ToolError) and exc.code == "canceled"):
+                    emitter.run_canceled(reason=str(exc) or "Coding agent canceled.", tool_call_id=tool_call_id)
+                else:
+                    self._emit_structured_error(emitter, exc, tool_call_id=tool_call_id)
+            finally:
+                if agent is not None:
+                    agent.close()
+
+        return self._launch("workspace", work, turn_id=turn_id, run_id=run_id)
+
     def submit_mail_triage(
         self,
         config: Any,
@@ -415,6 +554,8 @@ class _RuntimeSubmissionsMixin:
             emitter.run_started(kind="screen_review", task_id=task_id, prompt=text)
             emitter.phase_changed("Reviewing capture")
             try:
+                if not ocr_only:
+                    self._ensure_ondemand_vision(emitter, reason="screen_review")
                 reply = turns.review_screen(
                     task_id,
                     text,

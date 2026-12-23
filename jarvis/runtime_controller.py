@@ -75,6 +75,7 @@ class RuntimeController(_RuntimeSubmissionsMixin):
         self._sequences = SequenceGenerator()
         self._state = state
         self.governor = governor
+        self.model_switcher: Any | None = None
         self.journal: RunJournal | None = RunJournal(state) if state is not None else None
         self.park_approvals = park_approvals
         # Runs whose events are stored, by kind. Chat tokens and runs without a journal entry are not stored.

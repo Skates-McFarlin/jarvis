@@ -22,6 +22,9 @@ const els = {
   closeMenuBtn: document.getElementById("closeMenuBtn"),
   modeFastBtn: document.getElementById("modeFastBtn"),
   modeDeepBtn: document.getElementById("modeDeepBtn"),
+  devBridgeOnBtn: document.getElementById("devBridgeOnBtn"),
+  devBridgeOffBtn: document.getElementById("devBridgeOffBtn"),
+  devBridgeSub: document.getElementById("devBridgeSub"),
   connDetailText: document.getElementById("connDetailText"),
   pairCmd: document.getElementById("pairCmd"),
   copyCmdBtn: document.getElementById("copyCmdBtn"),
@@ -431,7 +434,9 @@ async function refreshBridgeState() {
       bridgeFetch("/v1/health"),
       bridgeFetch("/v1/spaces"),
     ]);
-    setStatus(true, `Connected · ${health.model || "Jarvis"}`);
+    const devTag = health.dev_bridge?.connected ? " · Dev Bridge live" : "";
+    setStatus(true, `Connected · ${health.model || "Jarvis"}${devTag}`);
+    refreshDevBridgeUi();
     spaces = spacesRes.spaces || [];
     els.spaceSelect.innerHTML = [
       `<option value="all">All Spaces</option>`,
@@ -470,6 +475,32 @@ els.modeDeepBtn.addEventListener("click", () => {
   els.modeDeepBtn.classList.add("active");
   els.modeFastBtn.classList.remove("active");
 });
+
+function refreshDevBridgeUi() {
+  chrome.runtime.sendMessage({ type: "GET_DEV_BRIDGE_STATUS" }, (res) => {
+    if (!res?.ok) return;
+    const enabled = Boolean(res.enabled);
+    els.devBridgeOnBtn?.classList.toggle("active", enabled);
+    els.devBridgeOffBtn?.classList.toggle("active", !enabled);
+    if (els.devBridgeSub) {
+      els.devBridgeSub.textContent = !res.paired
+        ? "Pair Jarvis first to enable Dev Bridge"
+        : enabled
+          ? (res.polling ? "Active — coding agent can inspect open tabs & localhost" : "Enabled — waiting for Jarvis")
+          : "Paused — coding agent cannot inspect Chrome tabs";
+    }
+  });
+}
+
+function setDevBridge(enabled) {
+  chrome.runtime.sendMessage({ type: "SET_DEV_BRIDGE_ENABLED", enabled: Boolean(enabled) }, () => {
+    refreshDevBridgeUi();
+    showToast(enabled ? "Chrome Dev Bridge enabled" : "Chrome Dev Bridge paused");
+  });
+}
+
+els.devBridgeOnBtn?.addEventListener("click", () => setDevBridge(true));
+els.devBridgeOffBtn?.addEventListener("click", () => setDevBridge(false));
 
 els.spaceSelect.addEventListener("change", async () => {
   await saveSettings({ activeSpaceId: els.spaceSelect.value });

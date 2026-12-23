@@ -9,7 +9,7 @@ import unittest
 
 from jarvis.config import Endpoint, Mode
 from jarvis.desktop_turn import DesktopTurn
-from jarvis.model_registry import MODEL_ID_MINICPM_15B_MOE, MODEL_ID_ORNITH_9B, build_default_model_profiles
+from jarvis.model_registry import MODEL_ID_MINICPM_15B_MOE, MODEL_ID_QWEN4_35B_MOE, build_default_model_profiles
 from jarvis.hardware_probe import simulate_hardware
 from jarvis.runtime import Llama, Result
 from jarvis.runtime_events import RunCompletedEvent, RunErrorEvent
@@ -59,11 +59,21 @@ class TestThinkingAndContextFixes(unittest.TestCase):
         self.assertFalse(fast_body["chat_template_kwargs"]["enable_thinking"])
         self.assertTrue(think_body["chat_template_kwargs"]["enable_thinking"])
 
-    def test_ornith_always_sends_enable_thinking_false(self) -> None:
-        hw = simulate_hardware(vram_total_mib=8192, ram_total_mib=16384, ram_available_mib=12288, backend="cuda")
-        prof = {p.id: p for p in build_default_model_profiles(hw)}[MODEL_ID_ORNITH_9B]
-        rt = Llama(Endpoint(url="http://127.0.0.1:8080", model=prof.id), timeout=90, context=8192)
-        rt.active_model_profile = prof
+    def test_thinking_disabled_always_sends_enable_thinking_false(self) -> None:
+        hw = simulate_hardware(vram_total_mib=8192, ram_total_mib=32768, ram_available_mib=20480, backend="cuda")
+        qwen4 = {p.id: p for p in build_default_model_profiles(hw)}[MODEL_ID_QWEN4_35B_MOE]
+        self.assertTrue(qwen4.tuning.thinking_enabled)
+        rt = Llama(Endpoint(url="http://127.0.0.1:8080", model=qwen4.id), timeout=90, context=32768)
+        rt.active_model_profile = qwen4
+        _, deep_on = rt.request(
+            [{"role": "user", "content": "hi"}],
+            "thinking",
+            Mode(max_tokens=4096, temperature=1.0, top_p=0.95, top_k=20),
+        )
+        self.assertEqual(deep_on["chat_template_kwargs"], {"enable_thinking": True})
+
+        # Toggling thinking off suppresses enable_thinking even on Deep/thinking requests.
+        rt.active_model_profile = replace(qwen4, tuning=replace(qwen4.tuning, thinking_enabled=False))
         for mode_name in ("fast", "thinking"):
             _, body = rt.request(
                 [{"role": "user", "content": "hi"}],

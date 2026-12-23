@@ -62,10 +62,12 @@ _LEGACY_KEYS = frozenset({
     "command", "alias", "uri", "env", "timeout_seconds", "allow_shims", "max_bytes", "max_frame_bytes",
 })
 _SERVER_KEYS = frozenset({
-    "command", "tools", "read_only_tools", "resources", "env",
+    "command", "url", "transport", "headers", "tools", "read_only_tools", "resources", "env",
     "timeout_seconds", "idle_seconds", "allow_shims", "max_bytes", "max_frame_bytes", "enabled",
     "kind", "allowed_origins", "proxy",
 })
+HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 
@@ -281,6 +283,37 @@ def build_child_env(env_allowlist: tuple[str, ...]) -> dict[str, str]:
     return child_env
 
 
+def _validate_http_url(value: Any, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise JarvisError(f"Set {label} to a valid http:// or https:// MCP endpoint URL.")
+    parsed = urlsplit(value)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not host or parsed.username is not None or parsed.password is not None:
+        raise JarvisError(f"Set {label} to a valid http:// or https:// URL without embedded credentials.")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise JarvisError(f"{label} must use https:// for non-loopback MCP servers.")
+    return value
+
+
+def _validate_headers(value: Any, label: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, dict) or len(value) > 16:
+        raise JarvisError(f"Set {label} to a table of at most 16 HTTP headers.")
+    pairs: list[tuple[str, str]] = []
+    for key, raw_val in value.items():
+        if not isinstance(key, str) or not HEADER_NAME_RE.fullmatch(key):
+            raise JarvisError(f"Each header name in {label} must be a valid HTTP header token.")
+        if not isinstance(raw_val, str) or len(raw_val) > 1024 or any(c in raw_val for c in "\r\n\0"):
+            raise JarvisError(f"Each header value in {label} must be a single-line string.")
+        pairs.append((key, raw_val))
+    return tuple(pairs)
+
+
 @dataclass(frozen=True)
 class McpServerConfig:
     name: str
@@ -298,6 +331,9 @@ class McpServerConfig:
     kind: str = "generic"
     allowed_origins: tuple[AllowedOrigin, ...] = ()
     proxy: str = "auto"
+    transport: str = "stdio"
+    url: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.resources is None:
@@ -376,18 +412,38 @@ def parse_server_config(
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
 ) -> McpServerConfig | None:
     server_name = _validate_alias(name, f"tools.mcp_servers.{name}")
-    if not isinstance(opts, dict) or "command" not in opts or set(opts) - _SERVER_KEYS:
+    if not isinstance(opts, dict) or set(opts) - _SERVER_KEYS:
         raise JarvisError(f"Set valid options and command under [tools.mcp_servers.{server_name}].")
+    raw_transport = opts.get("transport")
+    if raw_transport is None:
+        transport = "http" if ("url" in opts and "command" not in opts) else "stdio"
+    elif isinstance(raw_transport, str) and raw_transport in {"stdio", "http"}:
+        transport = raw_transport
+    else:
+        raise JarvisError(f'Set tools.mcp_servers.{server_name}.transport to "stdio" or "http".')
     enabled = opts.get("enabled", True)
     if type(enabled) is not bool:
         raise JarvisError(f"Set tools.mcp_servers.{server_name}.enabled to true or false.")
     allow_shims = opts.get("allow_shims", False)
     if type(allow_shims) is not bool:
         raise JarvisError(f"Set tools.mcp_servers.{server_name}.allow_shims to true or false.")
-    command = _validate_command(
-        opts["command"], allow_shims=allow_shims, label=f"tools.mcp_servers.{server_name}.command"
-    )
-    env = _validate_env_allowlist(opts["env"], f"tools.mcp_servers.{server_name}.env") if "env" in opts else ()
+    command: tuple[str, ...] = ()
+    url = ""
+    headers: tuple[tuple[str, str], ...] = ()
+    if transport == "http":
+        if "url" not in opts or "command" in opts:
+            raise JarvisError(f"Set url (and not command) for HTTP server [tools.mcp_servers.{server_name}].")
+        url = _validate_http_url(opts["url"], f"tools.mcp_servers.{server_name}.url")
+        if "headers" in opts:
+            headers = _validate_headers(opts["headers"], f"tools.mcp_servers.{server_name}.headers")
+        env: tuple[str, ...] = ()
+    else:
+        if "command" not in opts or "url" in opts or "headers" in opts:
+            raise JarvisError(f"Set valid options and command under [tools.mcp_servers.{server_name}].")
+        command = _validate_command(
+            opts["command"], allow_shims=allow_shims, label=f"tools.mcp_servers.{server_name}.command"
+        )
+        env = _validate_env_allowlist(opts["env"], f"tools.mcp_servers.{server_name}.env") if "env" in opts else ()
     timeout = (
         _validate_positive_number(
             opts["timeout_seconds"], f"tools.mcp_servers.{server_name}.timeout_seconds", upper=MAX_SERVER_TIMEOUT
@@ -443,6 +499,8 @@ def parse_server_config(
     allowed_origins: tuple[AllowedOrigin, ...] = ()
     proxy = "auto"
     if kind == "browser":
+        if transport != "stdio":
+            raise JarvisError(f"Browser MCP server [tools.mcp_servers.{server_name}] must use stdio transport.")
         validate_browser_command(command, f"tools.mcp_servers.{server_name}.command")
         validate_browser_tools(read_only, write_tools, f"tools.mcp_servers.{server_name}")
         if "allowed_origins" in opts:
@@ -484,6 +542,9 @@ def parse_server_config(
         kind=kind,
         allowed_origins=allowed_origins,
         proxy=proxy,
+        transport=transport,
+        url=url,
+        headers=headers,
     )
 
 

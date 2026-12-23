@@ -26,6 +26,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from .board import BoardStore, estimate_tokens, sanitize_http_url
+from .chrome_dev_bridge import ChromeDevBridge, MAX_DEV_RESULT_BYTES
 from .config import Config, JarvisError
 from .credentials import dpapi
 from .desktop_turn import DesktopTurn, serialize_links
@@ -39,6 +40,7 @@ from .runtime_events import (
     TokenDeltaEvent,
 )
 from .state import State
+from .tool_schema import ToolError
 from .turns import Turns
 from .web_memory import WebMemoryIndex
 
@@ -248,6 +250,7 @@ class BridgeServer:
         self.state = state
         self.board = BoardStore(state)
         self.web_memory = WebMemoryIndex(config.state_dir, config.project)
+        self.dev_bridge = ChromeDevBridge()
         self.turns_factory = turns_factory
         self.host = host
         self.port = bridge_port(config) if port is None else int(port)
@@ -324,13 +327,13 @@ class BridgeServer:
                     return False, origin
                 return True, origin
 
-            def _read_json(self) -> dict[str, Any]:
+            def _read_json(self, *, max_bytes: int = MAX_REQUEST_BYTES) -> dict[str, Any]:
                 raw_len = self.headers.get("Content-Length") or "0"
                 try:
                     length = int(raw_len)
                 except ValueError:
                     raise JarvisError("Invalid Content-Length.") from None
-                if length < 0 or length > MAX_REQUEST_BYTES:
+                if length < 0 or length > max_bytes:
                     raise JarvisError("Request payload is too large.")
                 if length == 0:
                     return {}
@@ -374,7 +377,20 @@ class BridgeServer:
                             "context_limit": server_ref.config.context,
                             "space_count": len(spaces),
                             "default_space_id": default_space,
+                            "dev_bridge": server_ref.dev_bridge.status(),
                         }, origin=origin)
+                        return
+                    if path == "/v1/dev/status":
+                        self._send_json(HTTPStatus.OK, server_ref.dev_bridge.status(), origin=origin)
+                        return
+                    if path == "/v1/dev/commands/next":
+                        wait_raw = (query.get("wait") or ["15"])[0]
+                        try:
+                            wait_s = max(0.0, min(25.0, float(wait_raw)))
+                        except ValueError:
+                            wait_s = 15.0
+                        cmd = server_ref.dev_bridge.poll_next(wait_seconds=wait_s)
+                        self._send_json(HTTPStatus.OK, {"command": cmd}, origin=origin)
                         return
                     if path == "/v1/spaces":
                         if not server_ref.board.list_spaces():
@@ -441,6 +457,33 @@ class BridgeServer:
                     return
                 path = urlsplit(self.path).path.rstrip("/") or "/"
                 try:
+                    dev_result_match = re.fullmatch(r"/v1/dev/commands/([0-9a-f]{32})/result", path)
+                    if dev_result_match:
+                        body = self._read_json(max_bytes=MAX_DEV_RESULT_BYTES)
+                        accepted = server_ref.dev_bridge.submit_result(
+                            dev_result_match.group(1),
+                            ok=bool(body.get("ok", False)),
+                            data=body.get("data") if isinstance(body.get("data"), dict) else {},
+                            error=str(body.get("error") or ""),
+                        )
+                        status_code = HTTPStatus.OK if accepted else HTTPStatus.NOT_FOUND
+                        self._send_json(status_code, {"accepted": accepted}, origin=origin)
+                        return
+                    if path == "/v1/dev/dispatch":
+                        # Only local non-browser callers (CLI/Python CodingAgent) may dispatch dev commands.
+                        if origin is not None:
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_origin"}, origin=origin)
+                            return
+                        body = self._read_json()
+                        action = str(body.get("action") or "").strip()
+                        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                        try:
+                            timeout_s = float(body.get("timeout", 15.0))
+                        except (TypeError, ValueError):
+                            timeout_s = 15.0
+                        data = server_ref.dev_bridge.dispatch(action, params, timeout=timeout_s)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, origin=origin)
+                        return
                     body = self._read_json()
                     if path == "/v1/spaces":
                         space = server_ref.board.create_space(
@@ -495,7 +538,7 @@ class BridgeServer:
                         self._handle_chat_stream(body, origin)
                         return
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, origin=origin)
-                except JarvisError as exc:
+                except (JarvisError, ToolError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, origin=origin)
                 except Exception:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"}, origin=origin)
@@ -506,6 +549,33 @@ class BridgeServer:
                     return
                 path = urlsplit(self.path).path.rstrip("/") or "/"
                 try:
+                    dev_result_match = re.fullmatch(r"/v1/dev/commands/([0-9a-f]{32})/result", path)
+                    if dev_result_match:
+                        body = self._read_json(max_bytes=MAX_DEV_RESULT_BYTES)
+                        accepted = server_ref.dev_bridge.submit_result(
+                            dev_result_match.group(1),
+                            ok=bool(body.get("ok", False)),
+                            data=body.get("data") if isinstance(body.get("data"), dict) else {},
+                            error=str(body.get("error") or ""),
+                        )
+                        status_code = HTTPStatus.OK if accepted else HTTPStatus.NOT_FOUND
+                        self._send_json(status_code, {"accepted": accepted}, origin=origin)
+                        return
+                    if path == "/v1/dev/dispatch":
+                        # Only local non-browser callers (CLI/Python CodingAgent) may dispatch dev commands.
+                        if origin is not None:
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden_origin"}, origin=origin)
+                            return
+                        body = self._read_json()
+                        action = str(body.get("action") or "").strip()
+                        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                        try:
+                            timeout_s = float(body.get("timeout", 15.0))
+                        except (TypeError, ValueError):
+                            timeout_s = 15.0
+                        data = server_ref.dev_bridge.dispatch(action, params, timeout=timeout_s)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "data": data}, origin=origin)
+                        return
                     body = self._read_json()
                     space_match = re.fullmatch(r"/v1/spaces/([A-Za-z0-9_-]+)", path)
                     if space_match:

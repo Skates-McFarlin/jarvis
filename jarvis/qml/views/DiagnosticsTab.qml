@@ -33,6 +33,8 @@ Flickable {
         Repeater {
             model: AppState.availableModels
             delegate: Rectangle {
+                id: diagModelCard
+                property bool confirmDelete: false
                 Layout.fillWidth: true
                 implicitHeight: modelCardCol.implicitHeight + 16
                 radius: Theme.radiusSm
@@ -46,6 +48,17 @@ Flickable {
 
                 Behavior on color {
                     ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+                }
+
+                MouseArea {
+                    id: modelCardMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        diagModelCard.confirmDelete = false
+                        AppState.selectModel(modelData.id)
+                    }
                 }
 
                 ColumnLayout {
@@ -82,6 +95,44 @@ Flickable {
                             text: "Queued"
                             tone: "warning"
                         }
+
+                        Rectangle {
+                            visible: Boolean(modelData.canDelete)
+                            implicitWidth: diagDelLabel.implicitWidth + 10
+                            implicitHeight: 20
+                            radius: 4
+                            color: diagModelCard.confirmDelete
+                                   ? Theme.danger
+                                   : (diagDelMouse.containsMouse ? Qt.alpha(Theme.danger, 0.22) : Qt.alpha(Theme.danger, 0.12))
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.danger, diagModelCard.confirmDelete ? 0.9 : 0.45)
+
+                            Text {
+                                textFormat: Text.PlainText
+                                id: diagDelLabel
+                                anchors.centerIn: parent
+                                text: diagModelCard.confirmDelete ? "Confirm?" : "Remove"
+                                color: diagModelCard.confirmDelete ? Theme.textOnAccent : Theme.danger
+                                font.family: Theme.fontMono
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+
+                            MouseArea {
+                                id: diagDelMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (diagModelCard.confirmDelete) {
+                                        diagModelCard.confirmDelete = false
+                                        AppState.deleteModel(modelData.id)
+                                    } else {
+                                        diagModelCard.confirmDelete = true
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Text {
@@ -106,14 +157,6 @@ Flickable {
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }
-                }
-
-                MouseArea {
-                    id: modelCardMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: AppState.selectModel(modelData.id)
                 }
             }
         }

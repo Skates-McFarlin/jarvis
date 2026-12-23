@@ -83,9 +83,22 @@ CHECK_TAIL = 3000
 # pytest's failure summary, returned whole up to this many characters even when it is longer than CHECK_TAIL.
 CHECK_SUMMARY = 8000
 # Byte budget for previous_check_failure carried into a fix round: failed check output, applied diff and read ranges.
-FAILURE_BUDGET = 1600
-FAILURE_DIFF_RESERVE = 500
-FAILURE_READ_LIMIT = 240
+FAILURE_BUDGET = 4800
+FAILURE_DIFF_RESERVE = 1500
+FAILURE_READ_LIMIT = 480
+PRIOR_HISTORY_LIMIT = 6
+
+
+def failure_budget_for(context):
+    """Scale failure context budget with the active context window so larger models keep full tracebacks."""
+    ctx = context or 4096
+    if ctx >= 24576:
+        return FAILURE_BUDGET, FAILURE_DIFF_RESERVE, FAILURE_READ_LIMIT
+    if ctx >= 16384:
+        return 3200, 1000, 360
+    if ctx >= 8192:
+        return 2400, 750, 300
+    return 1600, 500, 240
 PYTEST_SUMMARY = re.compile(r"^=+ short test summary info =+[ \t]*$", re.M)
 PYTEST_FAILURES = re.compile(r"^=+ (?:FAILURES|ERRORS) =+[ \t]*$", re.M)
 PYTEST_CASE = re.compile(r"^_+ .+? _+[ \t]*$", re.M)

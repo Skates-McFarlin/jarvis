@@ -103,6 +103,46 @@ def provided_intent(intent_id):
     return digest("provided:" + intent_id)
 
 
+def completed_native_batch(reply, *, max_calls: int = 4) -> list[tuple[str, str, str]]:
+    """Parse one or more streamed native function calls grouped by contiguous integer index."""
+    if reply.finish_reason != "tool_calls":
+        raise ToolError("incomplete_proposal", "The model did not finish a native tool proposal.")
+    if not reply.tool_calls:
+        raise ToolError("incomplete_proposal", "The native tool proposal is missing its ID or name.")
+    grouped: dict[int, list] = {}
+    for fragment in reply.tool_calls:
+        if (not isinstance(fragment, dict) or type(fragment.get("index")) is not int
+                or fragment["index"] < 0 or fragment["index"] >= max_calls
+                or fragment.get("type", "function") != "function"):
+            raise ToolError("invalid_proposal", "Malformed or oversized streamed function call batch.")
+        idx = fragment["index"]
+        function = fragment.get("function", {})
+        if not isinstance(function, dict):
+            raise ToolError("invalid_proposal", "Malformed native function call.")
+        slot = grouped.setdefault(idx, [None, "", []])
+        new_id = fragment.get("id")
+        if new_id is not None:
+            if (not isinstance(new_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", new_id)
+                    or (slot[0] is not None and slot[0] != new_id)):
+                raise ToolError("invalid_proposal", "Malformed or conflicting native call ID.")
+            slot[0] = new_id
+        next_name, arguments = function.get("name", ""), function.get("arguments", "")
+        if not isinstance(next_name, str) or not isinstance(arguments, str):
+            raise ToolError("invalid_proposal", "Malformed native tool arguments.")
+        slot[1] += next_name
+        slot[2].append(arguments)
+    expected_indices = list(range(len(grouped)))
+    if sorted(grouped) != expected_indices:
+        raise ToolError("invalid_proposal", "Streamed function call indices must be contiguous starting at 0.")
+    calls: list[tuple[str, str, str]] = []
+    for idx in expected_indices:
+        call_id, name, parts = grouped[idx]
+        if not call_id or not name:
+            raise ToolError("incomplete_proposal", "The native tool proposal is missing its ID or name.")
+        calls.append((call_id, name, "".join(parts)))
+    return calls
+
+
 def completed_native(reply):
     if reply.finish_reason != "tool_calls":
         raise ToolError("incomplete_proposal", "The model did not finish a native tool proposal.")

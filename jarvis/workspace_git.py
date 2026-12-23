@@ -143,3 +143,29 @@ class GitView:
         # Do not report a skipped diff as clean.
         first, second = diff(name, before, staged, "HEAD", "index"), diff(name, staged, working, "index", "worktree")
         return {"staged": first[:800], "working": second[:800], "truncated": max(len(first), len(second)) > 800}
+
+    def log(self, *, limit=15, path=None):
+        """Inspect recent commit metadata using read-only git log."""
+        if not self.git_dir.is_dir():
+            raise ToolError("git_unavailable", "Select the root of a standalone Git checkout for Git inspection.")
+        count = max(1, min(50, int(limit)))
+        scope = ["--", ":(literal)" + rel(path)] if path else []
+        reply = self.command(
+            "log", f"-n{count}", "--date=short",
+            "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%s",
+            *scope,
+        )
+        if reply.exit_code:
+            raise ToolError("git_unavailable", "Git could not read commit history for this repository.")
+        commits = []
+        for raw_line in reply.output.decode("utf-8", errors="replace").splitlines():
+            parts = raw_line.split("\x1f")
+            if len(parts) == 5:
+                commits.append({
+                    "hash": parts[0],
+                    "short": parts[1],
+                    "author": parts[2],
+                    "date": parts[3],
+                    "subject": parts[4][:200],
+                })
+        return {"commits": commits, "count": len(commits)}

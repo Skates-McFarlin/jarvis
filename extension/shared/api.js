@@ -48,12 +48,41 @@ export function isSensitiveUrl(rawUrl, extraDenylist = []) {
   return false;
 }
 
+/**
+ * URL guard for Dev Bridge inspection: explicitly allows localhost / 127.0.0.1 dev servers
+ * while still blocking non-HTTP schemes, banking/password-manager/auth origins, and user denylist.
+ */
+export function isDevInspectableUrl(rawUrl, extraDenylist = []) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (SENSITIVE_HOST_PATTERNS.some((rx) => rx.test(host))) {
+    return false;
+  }
+  for (const item of extraDenylist) {
+    const clean = String(item || "").trim().toLowerCase();
+    if (clean && (host === clean || host.endsWith(`.${clean}`))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function getSettings() {
   const stored = await chrome.storage.local.get({
     bridgePort: DEFAULT_PORT,
     bridgeToken: "",
     activeSpaceId: "all",
     denylist: [],
+    devBridgeEnabled: true,
   });
   return stored;
 }

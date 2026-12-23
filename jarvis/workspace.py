@@ -64,6 +64,7 @@ from .workspace_preview import (
     OMITTED_SHARE,
     Outcome,
     PLAN_ACTION,
+    PRIOR_HISTORY_LIMIT,
     PYTEST_CAPTURED,
     PYTEST_CASE,
     PYTEST_FAILURES,
@@ -90,6 +91,7 @@ from .workspace_preview import (
     _validate_command,
     check_tail,
     cut_off_plan,
+    failure_budget_for,
     failure_output,
     instructions,
     interrupted_write,
@@ -122,6 +124,7 @@ class Workspace(_WorkspaceApplyMixin):
         saved = self.run.get("workspace")
         self.applying = saved is not None and saved["applying"]
         self.history = saved["history"] if saved else []
+        self.prior_history = list(saved.get("prior_history", ())) if saved else []
         self.fix_round = saved["fix_round"] if saved else 0
         self._last_failure = saved["failure"] if saved else None
         self.attempt = saved["attempt"] if saved else uuid4().hex
@@ -151,6 +154,7 @@ class Workspace(_WorkspaceApplyMixin):
     def _save(self):
         self.run.put("workspace", {
             "task": self.task, "attempt": self.attempt, "fix_round": self.fix_round, "history": self.history,
+            "prior_history": self.prior_history,
             "failure": self._last_failure, "applying": self.applying, "budget_from": self.budget_from,
             "observed": {name: [digest, sorted(lines)] for name, (digest, lines) in self.folder.observed.items()},
             "preview": self.preview.pack() if self.preview is not None else None,
@@ -163,6 +167,16 @@ class Workspace(_WorkspaceApplyMixin):
         workspace = getattr(self.config, "workspace", None) or {}
         mode_name = workspace.get("mode", "fast")
         return mode_name if mode_name in {"fast", "thinking"} else "fast"
+
+    def _excerpt_max_chars(self):
+        ctx = getattr(self.config, "context", 4096) or 4096
+        if ctx >= 24576:
+            return 16000
+        if ctx >= 16384:
+            return 8000
+        if ctx >= 8192:
+            return 4800
+        return 2400
 
     def _read_default(self):
         harness = getattr(self.config, "harness", None)
@@ -400,6 +414,21 @@ class Workspace(_WorkspaceApplyMixin):
     def propose_fix(self, on_progress=lambda _: None):
         if self.outcome is None or self.outcome.status != "check_failed" or not self._last_failure:
             raise ToolError("no_failure", "There is no failed workspace check to fix.")
+        landed = {path.casefold() for path in (self._last_failure.get("landed_files") or ())}
+        # Retain non-stale reads and searches from the prior round so the fix round does not start blind,
+        # while dropping any read/diff of files modified by the applied patch.
+        reusable = []
+        for entry in (*self.prior_history, *self.history):
+            action = entry.get("action")
+            result = entry.get("result")
+            if action in {"workspace_plan", "invalid"} or not isinstance(result, dict) or "error" in result:
+                continue
+            if action in {"workspace_read", "workspace_diff"}:
+                entry_path = (result.get("path") or entry.get("arguments", {}).get("path") or "").casefold()
+                if entry_path in landed:
+                    continue
+            reusable.append(entry)
+        self.prior_history = reusable[-PRIOR_HISTORY_LIMIT:]
         self.fix_round += 1
         self.attempt = uuid4().hex
         self.preview = None
@@ -407,7 +436,9 @@ class Workspace(_WorkspaceApplyMixin):
         self.history = []
         self.budget_from = 0
         self.applying = self.applied = False
-        self.folder.observed.clear()
+        # Evict only files changed on disk; untouched files remain observed (edits() still verifies digests).
+        for key in landed:
+            self.folder.observed.pop(key, None)
         self._record(f"Inspecting workspace for fix round {self.fix_round}.", status="active")
         self._save()
         return self.propose(on_progress, failure_context=self._last_failure)
@@ -459,6 +490,7 @@ class Workspace(_WorkspaceApplyMixin):
         self.preview = None
         self.outcome = None
         self.history = []
+        self.prior_history = []
         self.budget_from = 0
         self.applying = self.applied = self.continuing = False
         self.folder.observed.clear()
@@ -503,6 +535,19 @@ class Workspace(_WorkspaceApplyMixin):
         evidence, omitted = [], []
         rules = self.rules(history, max_bytes // 3)
         used = sum(len(text.encode("utf-8")) for text in rules.values())
+        prior_evidence = []
+        if failure_context and self.prior_history:
+            prior_cap = max(0, min(max_bytes // 3, max_bytes - used))
+            prior_used = 0
+            for entry in reversed(self.prior_history):
+                sanitized = sanitize_untrusted_payload(entry)
+                encoded = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode()
+                if prior_used + len(encoded) > prior_cap:
+                    continue
+                prior_evidence.append(sanitized)
+                prior_used += len(encoded)
+            prior_evidence.reverse()
+            used += prior_used
         for entry in reversed(history):
             sanitized = sanitize_untrusted_payload(entry)
             encoded = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode()
@@ -511,11 +556,23 @@ class Workspace(_WorkspaceApplyMixin):
                 continue
             evidence.append(sanitized)
             used += len(encoded)
+        # Keep immutable round-level fields first, then the append-only recent_tool_results list, and all
+        # step-mutable tail fields last so llama.cpp cache_prompt reuses the KV prefix across steps.
         payload = {
             "goal": self.goal,
-            **({"folder_rules": rules} if rules else {}),
             "untrusted_boundary": {"source": "tool_output", "trust": "untrusted"},
         }
+        if self.parts:
+            payload["completed_parts"] = sanitize_untrusted_payload(self.parts)
+            payload["current_part"] = self.part
+            payload["max_plans"] = self.max_plans
+        if failure_context:
+            payload["previous_check_failure"] = sanitize_untrusted_payload(failure_context)
+        if prior_evidence:
+            payload["prior_round_results"] = prior_evidence
+        payload["recent_tool_results"] = evidence[::-1]
+        if rules:
+            payload["folder_rules"] = rules
         if not failure_context and self.part == 1 and len(history) < CANDIDATE_MAX_HISTORY:
             candidates = self._candidates()
             if candidates:
@@ -523,18 +580,11 @@ class Workspace(_WorkspaceApplyMixin):
         if omitted and include_omitted:
             payload["omitted_results"] = sanitize_untrusted_payload(
                 omission_notice(omitted, max(OMITTED_FLOOR, max_bytes // OMITTED_SHARE)))
-        payload["recent_tool_results"] = evidence[::-1]
-        if self.parts:
-            payload["completed_parts"] = sanitize_untrusted_payload(self.parts)
-            payload["current_part"] = self.part
-            payload["max_plans"] = self.max_plans
         if self.notes:
             payload["working_notes"] = {"written_by": "planner model", "trust": "untrusted",
                                         "text": sanitize_untrusted_payload(self.notes)}
         if self.run.steered:
             payload["user_updates"] = self.run.steered[::-1][:4]
-        if failure_context:
-            payload["previous_check_failure"] = sanitize_untrusted_payload(failure_context)
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     def dispatch(self, name, args):
@@ -554,7 +604,7 @@ class Workspace(_WorkspaceApplyMixin):
         if name == "workspace_find":
             return self.folder.find(args.pattern, args.path, self.cancel, limit=args.limit)
         if name == "workspace_read":
-            return self.folder.excerpt(args.path, args.start, args.count)
+            return self.folder.excerpt(args.path, args.start, args.count, max_chars=self._excerpt_max_chars())
         if name == "workspace_status":
             return GitView(self.folder, self.cancel).status()
         if name == "workspace_diff":

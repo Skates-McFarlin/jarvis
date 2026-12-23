@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import bridge_cli, credentials_cli, exec_cli, guidance, project_cli
+from . import agent_cli, bridge_cli, credentials_cli, exec_cli, guidance, project_cli
 from .config import Config, JarvisError, ROLES
 from .credentials import isolate_environment
 from .handoff import Spec, export_spec, validate_export
@@ -148,6 +148,7 @@ def parser():
     spec.add_parser("export", help="Validate and export approved specification JSON").add_argument("source", type=Path)
     spec.add_parser("verify", help="Verify a prepared bundle and its approved inputs").add_argument("bundle", type=Path)
     spec.add_parser("schema", help="Print the specification input schema")
+    agent_cli.register(commands)
     project_cli.register(commands)
     exec_cli.register(commands)
     credentials_cli.register(commands)
@@ -235,6 +236,8 @@ def main(argv=None):
         if args.command == "credentials":
             output(credentials_cli.run(args, config))
             return 0
+        if args.command == "agent":
+            return agent_cli.run_command(args, config, backend)
         if args.command == "workspace":
             state = State(config.state_dir / "jarvis.sqlite3", config.project)
             agent = Workspace(config, state, make_runtime(config, backend), args.folder, args.goal)

@@ -271,6 +271,20 @@ Item {
                     }
                 }
 
+                // Thinking toggle: instant on/off without reloading the model
+                PillBadge {
+                    objectName: "thinkingTogglePill"
+                    visible: AppState.supportsThinking
+                    text: AppState.thinkingEnabled ? "Think" : "No Think"
+                    iconName: AppState.thinkingEnabled ? "sparkle" : ""
+                    tone: AppState.thinkingEnabled ? "accent" : "neutral"
+                    clickable: true
+                    tooltipText: AppState.thinkingEnabled
+                                 ? "Thinking is on. Click to turn off when the model overthinks."
+                                 : "Thinking is off. Click to allow thinking on complex or Deep turns."
+                    onClicked: AppState.toggleThinking()
+                }
+
                 // Plan mode: only read until a plan is approved
                 PillBadge {
                     objectName: "planModePill"
@@ -365,6 +379,8 @@ Item {
                                     id: modelRow
                                     readonly property bool isReady: Boolean(modelData.downloaded)
                                     readonly property bool isDownloading: Boolean(modelData.downloading)
+                                    readonly property bool canDelete: Boolean(modelData.canDelete)
+                                    property bool confirmDelete: false
                                     Layout.fillWidth: true
                                     implicitHeight: mPickCol.implicitHeight + 12
                                     radius: Theme.radiusSm
@@ -374,6 +390,26 @@ Item {
                                     border.width: modelData.active ? 1 : 0
                                     border.color: Qt.alpha(Theme.accent, 0.45)
                                     opacity: (modelRow.isReady || modelRow.isDownloading) ? 1.0 : 0.86
+
+                                    MouseArea {
+                                        id: mPickMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modelRow.confirmDelete = false
+                                            if (modelRow.isDownloading) {
+                                                AppState.cancelModelDownload(modelData.id)
+                                            } else if (modelRow.isReady) {
+                                                AppState.selectModel(modelData.id)
+                                                modelPickerPopup.close()
+                                            } else if (Boolean(modelData.downloadable)) {
+                                                AppState.downloadModel(modelData.id)
+                                            } else {
+                                                AppState.selectModel(modelData.id)
+                                            }
+                                        }
+                                    }
 
                                     ColumnLayout {
                                         id: mPickCol
@@ -413,6 +449,44 @@ Item {
                                                 name: "check"
                                                 size: 13
                                                 color: Theme.accent
+                                            }
+
+                                            Rectangle {
+                                                visible: modelRow.canDelete
+                                                implicitWidth: delBtnLabel.implicitWidth + 10
+                                                implicitHeight: 20
+                                                radius: 4
+                                                color: modelRow.confirmDelete
+                                                       ? Theme.danger
+                                                       : (delBtnMouse.containsMouse ? Qt.alpha(Theme.danger, 0.22) : Qt.alpha(Theme.danger, 0.12))
+                                                border.width: 1
+                                                border.color: Qt.alpha(Theme.danger, modelRow.confirmDelete ? 0.9 : 0.45)
+
+                                                Text {
+                                                    textFormat: Text.PlainText
+                                                    id: delBtnLabel
+                                                    anchors.centerIn: parent
+                                                    text: modelRow.confirmDelete ? "Confirm?" : "Remove"
+                                                    color: modelRow.confirmDelete ? Theme.textOnAccent : Theme.danger
+                                                    font.family: Theme.fontMono
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.DemiBold
+                                                }
+
+                                                MouseArea {
+                                                    id: delBtnMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (modelRow.confirmDelete) {
+                                                            modelRow.confirmDelete = false
+                                                            AppState.deleteModel(modelData.id)
+                                                        } else {
+                                                            modelRow.confirmDelete = true
+                                                        }
+                                                    }
+                                                }
                                             }
 
                                             Rectangle {
@@ -470,25 +544,6 @@ Item {
                                                 radius: 2
                                                 width: Math.max(8, parent.width * Math.min(1.0, Math.max(0.0, Number(modelData.downloadProgress || 0))))
                                                 color: Theme.accent
-                                            }
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: mPickMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            if (modelRow.isDownloading) {
-                                                AppState.cancelModelDownload(modelData.id)
-                                            } else if (modelRow.isReady) {
-                                                AppState.selectModel(modelData.id)
-                                                modelPickerPopup.close()
-                                            } else if (Boolean(modelData.downloadable)) {
-                                                AppState.downloadModel(modelData.id)
-                                            } else {
-                                                AppState.selectModel(modelData.id)
                                             }
                                         }
                                     }
