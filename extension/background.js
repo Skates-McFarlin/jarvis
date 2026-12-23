@@ -317,6 +317,26 @@ async function resolveDevTab(tabId) {
   return tab;
 }
 
+async function waitForTabComplete(tabId, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve();
+    };
+    const listener = (updatedId, info) => {
+      if (updatedId === tabId && info.status === "complete") {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
 async function handleDevBridgeCommand(cmd) {
   const { action, params = {} } = cmd;
   if (action === "list_tabs") {
@@ -339,10 +359,12 @@ async function handleDevBridgeCommand(cmd) {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content/dev_inspect.js"],
+      world: "MAIN",
     });
     const selector = typeof params.selector === "string" ? params.selector : "";
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
+      world: "MAIN",
       func: (sel) => (typeof window.__jarvisRunDevInspect === "function" ? window.__jarvisRunDevInspect(sel) : null),
       args: [selector],
     });
@@ -369,6 +391,65 @@ async function handleDevBridgeCommand(cmd) {
       title: tab.title || "",
       png_base64: dataUrl.slice(prefix.length),
     };
+  }
+
+  if (action === "reload_tab") {
+    const tab = await resolveDevTab(params.tab_id);
+    const waiter = waitForTabComplete(tab.id, 6000);
+    await chrome.tabs.reload(tab.id, { bypassCache: Boolean(params.bypass_cache) });
+    await waiter;
+    const updated = await chrome.tabs.get(tab.id);
+    return { tab_id: tab.id, url: updated.url || tab.url, title: updated.title || "", reloaded: true };
+  }
+
+  if (action === "browser_navigate") {
+    const targetUrl = String(params.url || "").trim();
+    const { denylist } = await getSettings();
+    if (!isDevInspectableUrl(targetUrl, denylist)) {
+      throw new Error("Target URL is protected or non-HTTP and cannot be navigated to by Jarvis Dev Bridge.");
+    }
+    const tab = await resolveDevTab(params.tab_id);
+    const waiter = waitForTabComplete(tab.id, 8000);
+    await chrome.tabs.update(tab.id, { url: targetUrl });
+    await waiter;
+    const updated = await chrome.tabs.get(tab.id);
+    return { tab_id: tab.id, url: updated.url || targetUrl, title: updated.title || "", navigated: true };
+  }
+
+  if (action === "browser_click") {
+    const tab = await resolveDevTab(params.tab_id);
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content/dev_inspect.js"],
+      world: "MAIN",
+    });
+    const selector = String(params.selector || "");
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: "MAIN",
+      func: (sel) => window.__jarvisDevClick(sel),
+      args: [selector],
+    });
+    return { tab_id: tab.id, ...(results?.[0]?.result || {}) };
+  }
+
+  if (action === "browser_type") {
+    const tab = await resolveDevTab(params.tab_id);
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content/dev_inspect.js"],
+      world: "MAIN",
+    });
+    const selector = String(params.selector || "");
+    const text = String(params.text ?? "");
+    const clear = params.clear !== false;
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: "MAIN",
+      func: (sel, val, clr) => window.__jarvisDevType(sel, val, clr),
+      args: [selector, text, clear],
+    });
+    return { tab_id: tab.id, ...(results?.[0]?.result || {}) };
   }
 
   throw new Error(`Unsupported Dev Bridge action: ${action}`);

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import stop_hooks
+from .agent_session import load_agent_session, new_session_id, save_agent_session
 from .agent_shell import BackgroundProcessManager, DEFAULT_SHELL_TIMEOUT, classify_command, run_shell_command
 from .cancellation import check_turn
 from .config import Config, JarvisError
@@ -71,6 +72,7 @@ AGENT_READ_ONLY_TOOLS = frozenset({
     "inspect_screen",
     "list_browser_tabs",
     "inspect_browser_tab",
+    "reload_browser_tab",
     "check_background_process",
 })
 AGENT_MUTATING_TOOLS = frozenset({"edit_file", "write_file", "delete_file"})
@@ -423,6 +425,70 @@ def _builtin_tool_schemas(
                 },
             },
         ])
+        if permission_mode != "plan":
+            defs.extend([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "reload_browser_tab",
+                        "description": "Reload a Chrome dev tab after editing frontend/backend code.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "tab_id": {"type": "integer"},
+                                "bypass_cache": {"type": "boolean"},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_navigate",
+                        "description": "Navigate a Chrome tab to a localhost or allowed http(s) URL (requires approval).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string"},
+                                "tab_id": {"type": "integer"},
+                            },
+                            "required": ["url"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_click",
+                        "description": "Click an element matching a CSS selector in a Chrome dev tab (requires approval).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "selector": {"type": "string"},
+                                "tab_id": {"type": "integer"},
+                            },
+                            "required": ["selector"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_type",
+                        "description": "Type text into an input/textarea matching a CSS selector in a Chrome dev tab (requires approval).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "selector": {"type": "string"},
+                                "text": {"type": "string"},
+                                "clear": {"type": "boolean"},
+                                "tab_id": {"type": "integer"},
+                            },
+                            "required": ["selector", "text"],
+                        },
+                    },
+                },
+            ])
 
     return defs
 
@@ -450,6 +516,9 @@ class CodingAgent:
         mode: str = "fast",
         cancel: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        session_id: str | None = None,
+        auto_save_session: bool = False,
+        steering_source: Callable[[], list[str]] | None = None,
     ) -> None:
         if permission_mode not in VALID_PERMISSION_MODES:
             raise JarvisError(f"Unsupported permission_mode: {permission_mode!r}. Expected 'plan', 'ask', or 'auto_edit'.")
@@ -472,6 +541,13 @@ class CodingAgent:
         self.taint = Taint()
         self.bg_processes = BackgroundProcessManager()
         self._last_prompt = ""
+        self.session_id: str = session_id or new_session_id()
+        self.auto_save_session = bool(auto_save_session)
+        self.steering_source = steering_source
+        self._steering_lock = threading.Lock()
+        self._steering_queue: list[str] = []
+        self.always_allow: set[str] = set()
+        self._loaded_rule_dirs: set[str] = {"."}
 
         if mcp is not None:
             self.mcp: McpManager | None = mcp
@@ -551,6 +627,74 @@ class CodingAgent:
         self._system_message = self._build_system_message()
         self.messages = [self._system_message]
         self.taint = Taint()
+        self.session_id = new_session_id()
+        self._loaded_rule_dirs = {"."}
+
+    def steer(self, text: str) -> None:
+        """Queue a mid-turn redirect message injected cleanly before the next tool step."""
+        cleaned = str(text or "").strip()
+        if cleaned:
+            with self._steering_lock:
+                self._steering_queue.append(cleaned)
+
+    def _drain_steering(self) -> list[str]:
+        items: list[str] = []
+        with self._steering_lock:
+            if self._steering_queue:
+                items.extend(self._steering_queue)
+                self._steering_queue.clear()
+        if self.steering_source is not None:
+            try:
+                external = self.steering_source()
+                if external:
+                    items.extend(str(x).strip() for x in external if str(x).strip())
+            except Exception:
+                pass
+        return items
+
+    def save_session(self) -> Path:
+        """Persist current messages, permission mode, modified files, and approval rules."""
+        return save_agent_session(
+            self.config.state_dir,
+            session_id=self.session_id,
+            workspace_root=self.workspace.folder.root,
+            permission_mode=self.permission_mode,
+            messages=self.messages,
+            modified_files=self.workspace.modified_paths,
+            always_allow=self.always_allow,
+            compactions=self.compactions,
+        )
+
+    def resume_session(self, session_id: str) -> dict[str, Any]:
+        """Restore a saved session into this CodingAgent (preserving the active system message)."""
+        data = load_agent_session(
+            self.config.state_dir,
+            session_id,
+            workspace_root=self.workspace.folder.root,
+        )
+        self.session_id = str(data["session_id"])
+        saved_msgs = data.get("messages") or []
+        restored_tail = [m for m in saved_msgs if isinstance(m, dict) and m.get("role") != "system"]
+        self.messages = [self._system_message, *restored_tail]
+        self.always_allow.update(str(r) for r in (data.get("always_allow") or ()) if isinstance(r, str))
+        self.compactions = int(data.get("compactions") or 0)
+        for p in data.get("modified_files") or ():
+            if isinstance(p, str) and p not in self.workspace.modified_paths:
+                self.workspace.modified_paths.append(p)
+        return data
+
+    def _maybe_subfolder_rules(self, rel_path: str) -> dict[str, str] | None:
+        """Load nested AGENTS.md / CLAUDE.md rules the first time a subfolder is touched (keeps system prompt KV-stable)."""
+        parts = tuple(p for p in str(rel_path).replace("\\", "/").split("/")[:-1] if p and p != ".")
+        if not parts:
+            return None
+        found = folder_rules(self.workspace.folder.root, parts)
+        fresh: dict[str, str] = {}
+        for folder_key, text in found:
+            if folder_key not in self._loaded_rule_dirs and text:
+                self._loaded_rule_dirs.add(folder_key)
+                fresh[folder_key] = text[:2000]
+        return fresh or None
 
     def _refresh_mcp_tools(self) -> None:
         if self.mcp is None or not hasattr(self.mcp, "projected_tools"):
@@ -612,7 +756,11 @@ class CodingAgent:
             return bool(self.mcp.is_allowed_tool(server, real_tool) and self.mcp.is_read_only_tool(server, real_tool))
         return False
 
-    def _require_approval(self, tool: str, summary: str, details: str) -> None:
+    def _require_approval(self, tool: str, summary: str, details: str, *, rule_key: str | None = None) -> None:
+        key = rule_key or tool
+        if key in self.always_allow:
+            self._emit({"type": "approval_auto", "tool": tool, "rule": key})
+            return
         if self.confirm is None:
             raise ToolError(
                 "confirmation_required",
@@ -633,10 +781,14 @@ class CodingAgent:
         )
         with pause_turn_limit():
             answer = self.confirm(req)
-        approved = answer is True or isinstance(answer, Approval)
+        approved = answer is True or answer == "always" or isinstance(answer, Approval)
         check_turn(self.cancel)
         if not approved:
             raise ToolError("confirmation_denied", f"User declined: {summary}")
+        if answer == "always" or (
+            isinstance(answer, Approval) and isinstance(answer.changes, dict) and answer.changes.get("always")
+        ):
+            self.always_allow.add(key)
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         """Execute one tool call and return (result_dict, untrusted_source_kind)."""
@@ -665,9 +817,12 @@ class CodingAgent:
             return self.workspace.list_symbols(str(args["path"])), "tool_output"
         if name == "read_file":
             self.taint.mark("file")
-            return self.workspace.read_file(
+            res = self.workspace.read_file(
                 str(args["path"]), int(args.get("start") or 1), int(args.get("count") or 160)
-            ), "tool_output"
+            )
+            if sub_rules := self._maybe_subfolder_rules(res["path"]):
+                res["subfolder_rules"] = sub_rules
+            return res, "tool_output"
         if name == "git_status":
             self.taint.mark("file")
             return self.workspace.git_status(), "tool_output"
@@ -697,18 +852,24 @@ class CodingAgent:
                     end_line=int(end_raw) if isinstance(end_raw, int) and not isinstance(end_raw, bool) else None,
                 )
                 if self.permission_mode == "ask":
-                    self._require_approval("edit_file", f"Edit {op.path}", diff_text)
-                return self.workspace.apply_edit(op), "tool_output"
+                    self._require_approval("edit_file", f"Edit {op.path}", diff_text, rule_key="edit_file")
+                res = self.workspace.apply_edit(op)
+                if sub_rules := self._maybe_subfolder_rules(op.path):
+                    res["subfolder_rules"] = sub_rules
+                return res, "tool_output"
             if name == "write_file":
                 op, diff_text = self.workspace.preview_write(str(args["path"]), str(args["content"]))
                 verb = "Overwrite" if hasattr(op, "base") else "Create"
                 if self.permission_mode == "ask":
-                    self._require_approval("write_file", f"{verb} {op.path}", diff_text)
-                return self.workspace.apply_write(op), "tool_output"
+                    self._require_approval("write_file", f"{verb} {op.path}", diff_text, rule_key="write_file")
+                res = self.workspace.apply_write(op)
+                if sub_rules := self._maybe_subfolder_rules(op.path):
+                    res["subfolder_rules"] = sub_rules
+                return res, "tool_output"
             if name == "delete_file":
                 op, diff_text = self.workspace.preview_delete(str(args["path"]))
                 if self.permission_mode == "ask":
-                    self._require_approval("delete_file", f"Delete {op.path}", diff_text)
+                    self._require_approval("delete_file", f"Delete {op.path}", diff_text, rule_key="delete_file")
                 return self.workspace.apply_delete(op), "tool_output"
 
         # 3. Approval-gated shell command
@@ -725,7 +886,13 @@ class CodingAgent:
                 or (risk == "check" and self.permission_mode == "ask")
             )
             if needs_confirm:
-                self._require_approval("run_command", f"Run shell command ({risk})", f"cwd: {self.workspace.folder.root}\n$ {command}\n\n{reason}")
+                head = Path(command.strip().split()[0]).name.lower() if command.strip() else "shell"
+                self._require_approval(
+                    "run_command",
+                    f"Run shell command ({risk})",
+                    f"cwd: {self.workspace.folder.root}\n$ {command}\n\n{reason}",
+                    rule_key=f"run_command:{head}",
+                )
             self.taint.mark("tool")
             return run_shell_command(command, self.workspace.folder.root, self.cancel, timeout=timeout), "tool_output"
 
@@ -834,6 +1001,43 @@ class CodingAgent:
                 cancel=self.cancel,
             ), "webpage"
 
+        if name == "reload_browser_tab":
+            if self.browser_inspector is None:
+                raise ToolError("permission_denied", "Chrome Dev Bridge is not connected in this session.")
+            tab_id_raw = args.get("tab_id")
+            tab_id = int(tab_id_raw) if isinstance(tab_id_raw, int) and not isinstance(tab_id_raw, bool) else None
+            self.taint.mark("web")
+            return self.browser_inspector.reload_tab(
+                tab_id=tab_id, bypass_cache=bool(args.get("bypass_cache", False)), cancel=self.cancel
+            ), "webpage"
+
+        if name in {"browser_navigate", "browser_click", "browser_type"}:
+            if self.browser_inspector is None:
+                raise ToolError("permission_denied", "Chrome Dev Bridge is not connected in this session.")
+            if self.permission_mode == "plan":
+                raise ToolError("plan_mode", f"Plan mode blocks interactive browser action '{name}'.")
+            tab_id_raw = args.get("tab_id")
+            tab_id = int(tab_id_raw) if isinstance(tab_id_raw, int) and not isinstance(tab_id_raw, bool) else None
+            if name == "browser_navigate":
+                url = str(args.get("url") or "").strip()
+                self._require_approval(name, f"Navigate Chrome tab to {url}", f"url: {url}", rule_key="browser_navigate")
+                self.taint.mark("web")
+                return self.browser_inspector.navigate_tab(url, tab_id=tab_id, cancel=self.cancel), "webpage"
+            if name == "browser_click":
+                sel = str(args.get("selector") or "").strip()
+                self._require_approval(name, f"Click '{sel}' in Chrome tab", f"selector: {sel}", rule_key="browser_click")
+                self.taint.mark("web")
+                return self.browser_inspector.click_element(sel, tab_id=tab_id, cancel=self.cancel), "webpage"
+            sel = str(args.get("selector") or "").strip()
+            text_val = str(args.get("text") or "")
+            self._require_approval(
+                name, f"Type into '{sel}' in Chrome tab", f"selector: {sel}\ntext: {text_val[:200]}", rule_key="browser_type"
+            )
+            self.taint.mark("web")
+            return self.browser_inspector.type_text(
+                sel, text_val, clear=bool(args.get("clear", True)), tab_id=tab_id, cancel=self.cancel
+            ), "webpage"
+
         # 7. Direct projected MCP tools
         if name in self._mcp_dispatch and self.mcp is not None:
             server, real_tool = self._mcp_dispatch[name]
@@ -848,6 +1052,7 @@ class CodingAgent:
                     "mcp_call",
                     f"Call MCP tool {server}.{real_tool}",
                     json.dumps(args, ensure_ascii=False, indent=2, sort_keys=True),
+                    rule_key=f"mcp_call:{server}.{real_tool}",
                 )
             result_text = self.mcp.call_tool(server, real_tool, args, cancel=self.cancel)
             self.taint.mark(*self.mcp.taint_sources(server))
@@ -857,20 +1062,31 @@ class CodingAgent:
         raise ToolError("permission_denied", f"Unknown or disallowed tool '{name}'.")
 
     def compact(self, *, keep_recent: int = 6) -> int:
-        """Compact older tool outputs in-place while preserving system prompt, user requests, and recent turns."""
+        """Compact older tool outputs (both native role='tool' and Ollama envelope user tool outputs)."""
         if len(self.messages) <= keep_recent + 2:
             return 0
         compacted = 0
         cutoff = len(self.messages) - keep_recent
         for idx in range(2, cutoff):
             msg = self.messages[idx]
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > 320:
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) <= 320:
+                continue
+            role = msg.get("role")
+            if role == "tool":
                 call_id = msg.get("tool_call_id", "")
-                preview = msg["content"][:200].replace("\n", " ")
+                preview = content[:200].replace("\n", " ")
                 self.messages[idx] = {
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": f"[Compacted earlier tool result ({len(msg['content'])} chars): {preview}...]",
+                    "content": f"[Compacted earlier tool result ({len(content)} chars): {preview}...]",
+                }
+                compacted += 1
+            elif role == "user" and "Untrusted tool output from " in content[:120]:
+                preview = content[:200].replace("\n", " ")
+                self.messages[idx] = {
+                    "role": "user",
+                    "content": f"[Compacted earlier envelope tool result ({len(content)} chars): {preview}...]",
                 }
                 compacted += 1
         if compacted:
@@ -1007,6 +1223,10 @@ class CodingAgent:
 
         for step_idx in range(self.max_steps):
             check_turn(self.cancel)
+            if steered := self._drain_steering():
+                redirect_msg = "\n".join(steered)
+                self.messages.append({"role": "user", "content": f"[User redirect mid-turn]: {redirect_msg}"})
+                self._emit({"type": "steered", "text": redirect_msg})
             self.config = fit_config(self.config, self.runtime)
             mode_cfg = self.config.modes[self.mode]
             self._maybe_compact(mode_cfg.max_tokens)
@@ -1107,6 +1327,11 @@ class CodingAgent:
                 final_text = reply_text
                 if on_text is not None and final_text and not streamed_live:
                     on_text(final_text)
+                if self.auto_save_session:
+                    try:
+                        self.save_session()
+                    except Exception:
+                        pass
                 return AgentTurnResult(
                     text=final_text,
                     steps=step_idx + 1,

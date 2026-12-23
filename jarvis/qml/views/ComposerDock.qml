@@ -298,6 +298,22 @@ Item {
                     onClicked: ComposerVM.setPlanMode(!ComposerVM.planMode)
                 }
 
+                // Code mode: route main chat turns through the unified CodingAgent
+                PillBadge {
+                    objectName: "codeModePill"
+                    text: ComposerVM.codeMode && WorkspaceVM.codeFolderName
+                          ? ("Code · " + WorkspaceVM.codeFolderName)
+                          : "Code"
+                    iconName: ComposerVM.codeMode ? "check" : ""
+                    tone: ComposerVM.codeMode ? "accent" : "neutral"
+                    clickable: true
+                    tooltipText: ComposerVM.codeMode
+                                 ? ("Code mode is on (" + (WorkspaceVM.codeFolder || "choose folder")
+                                    + "): chat turns run the unified coding agent with diffs, tests, MCP, and Chrome. Click to turn off.")
+                                 : "Turn on Code mode to run the unified coding agent right in the main chat"
+                    onClicked: ComposerVM.setCodeMode(!ComposerVM.codeMode)
+                }
+
                 // Clickable Role Preset Badge
                 PillBadge {
                     visible: !container.narrow

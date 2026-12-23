@@ -23,11 +23,18 @@ from .cancellation import check_turn
 from .tool_schema import ToolError
 
 
-ALLOWED_DEV_ACTIONS = frozenset({
+READ_ONLY_DEV_ACTIONS = frozenset({
     "list_tabs",
     "inspect_tab",
     "capture_tab_screenshot",
+    "reload_tab",
 })
+MUTATING_DEV_ACTIONS = frozenset({
+    "browser_navigate",
+    "browser_click",
+    "browser_type",
+})
+ALLOWED_DEV_ACTIONS = READ_ONLY_DEV_ACTIONS | MUTATING_DEV_ACTIONS
 
 MAX_DEV_RESULT_BYTES = 6 * 1024 * 1024  # 6 MiB ceiling for base64 PNG tab screenshots.
 MAX_PENDING_COMMANDS = 16

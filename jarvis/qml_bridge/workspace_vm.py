@@ -152,6 +152,10 @@ class WorkspaceVM(QObject):
         self._coding_turn_count: int = 0
         self._code_stream_prefix: str = ""
         self._triage_run_id: str = ""
+        self._chrome_dev_connected: bool = False
+        self._chrome_poll_timer = QTimer(self)
+        self._chrome_poll_timer.setInterval(4000)
+        self._chrome_poll_timer.timeout.connect(self._poll_chrome_dev_status)
         self.destroyed.connect(self._close_coding_agent)
 
         # Diagnostics summary
@@ -168,8 +172,17 @@ class WorkspaceVM(QObject):
 
         if self._context is not None:
             self._wire_context(self._context)
+            self._chrome_dev_connected = self.chromeDevConnected
+            self._chrome_poll_timer.start()
             self.refreshAll()
             self._load_saved_runs()
+
+    @Slot()
+    def _poll_chrome_dev_status(self) -> None:
+        current = self.chromeDevConnected
+        if current != self._chrome_dev_connected:
+            self._chrome_dev_connected = current
+            self.codeEditChanged.emit()
 
     @Slot()
     def _on_drawer_state_changed(self) -> None:
@@ -926,6 +939,7 @@ class WorkspaceVM(QObject):
             bridge_server=bridge_server,
             existing_agent=self._coding_agent,
             keep_alive=True,
+            auto_save_session=True,
             run_id=self._code_run_id,
         )
         self.codeEditChanged.emit()

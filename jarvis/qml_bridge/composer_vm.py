@@ -62,6 +62,7 @@ class ComposerVM(QObject):
     editingChanged = Signal()
     queueChanged = Signal()
     planModeChanged = Signal()
+    codeModeChanged = Signal()
     voiceRequested = Signal()
     screenshotRequested = Signal()
     attachFileRequested = Signal()
@@ -94,8 +95,15 @@ class ComposerVM(QObject):
         self._elsewhere: set[str] = set()
         # Starts another code edit in the folder of the last one. Set by the window.
         self.follow_code_edit: Callable[[str], bool] | None = None
+        self._workspace_vm: Any | None = None
         # Plan mode belongs to the open chat. For a chat that is not saved yet, it is kept here until the first send.
         self._plan_mode = False
+        # Code mode routes turns in the main chat canvas through the unified CodingAgent.
+        self._code_mode = False
+        self._chat_coding_agent: Any | None = None
+        self._chat_coding_agent_key: tuple[int, str] | None = None
+        self._chat_code_turns: dict[str, tuple[int, str]] = {}
+        self.destroyed.connect(self._close_chat_coding_agent)
         self._drain_timer = QTimer(self)
         self._drain_timer.setSingleShot(True)
         self._drain_timer.timeout.connect(self._send_next)
@@ -164,6 +172,36 @@ class ComposerVM(QObject):
     def planMode(self) -> bool:
         """True while Jarvis can only read in this chat, until the user approves a plan."""
         return self._plan_mode
+
+    @Property(bool, notify=codeModeChanged)
+    def codeMode(self) -> bool:
+        """True when composer turns run through the unified CodingAgent in the main chat canvas."""
+        return self._code_mode
+
+    def set_workspace_vm(self, workspace_vm: Any) -> None:
+        self._workspace_vm = workspace_vm
+
+    def _close_chat_coding_agent(self) -> None:
+        agent = self._chat_coding_agent
+        self._chat_coding_agent = None
+        self._chat_coding_agent_key = None
+        if agent is not None:
+            try:
+                agent.close()
+            except Exception:
+                pass
+
+    @Slot(bool)
+    def setCodeMode(self, on: bool) -> None:
+        enabled = bool(on)
+        if enabled == self._code_mode:
+            return
+        self._code_mode = enabled
+        self.codeModeChanged.emit()
+        if enabled and self._workspace_vm is not None:
+            folder = str(getattr(self._workspace_vm, "codeFolder", "") or "")
+            if not folder or not Path(folder).is_dir():
+                self._workspace_vm.requestCodeFolderSelection()
 
     @Property("QVariantList", notify=queueChanged)
     def queue(self) -> list[dict[str, str]]:
@@ -328,7 +366,7 @@ class ComposerVM(QObject):
         for run in runs:
             task = self._turn_tasks.get(run.turn_id)
             shown = self._chat_vm is not None and self._chat_vm.transcriptModel.row_for_turn(run.turn_id) >= 0
-            if run.kind in ("turn", "screen_review") and (
+            if run.kind in ("turn", "screen_review", "chat") and (
                     shown if task is None else task == self._chat_vm.activeTaskId):
                 return run
         return next((run for run in runs if run.kind == "workspace"), None)
@@ -379,6 +417,17 @@ class ComposerVM(QObject):
 
     @Slot(object)
     def _on_run_completed(self, event: Any) -> None:
+        code_key = self._chat_code_turns.pop(getattr(event, "turn_id", ""), None)
+        if code_key is not None:
+            raw_res = getattr(event, "result", None)
+            if isinstance(raw_res, dict) and "agent" in raw_res:
+                if self._chat_coding_agent is not None and self._chat_coding_agent is not raw_res["agent"]:
+                    self._close_chat_coding_agent()
+                self._chat_coding_agent = raw_res["agent"]
+                self._chat_coding_agent_key = code_key
+                if self._workspace_vm is not None and "workspace" in raw_res:
+                    self._workspace_vm._last_agent_workspace = raw_res["workspace"]
+                    self._workspace_vm.codeEditChanged.emit()
         self._turn_ended(event.turn_id)
         self._drain_timer.start(0)
 
@@ -407,6 +456,7 @@ class ComposerVM(QObject):
         self._drain_timer.start(0)
 
     def _turn_ended(self, turn_id: str) -> None:
+        self._chat_code_turns.pop(turn_id, None)
         task = self._turn_tasks.pop(turn_id, None)
         if turn_id in self._elsewhere:
             self._elsewhere.discard(turn_id)
@@ -414,6 +464,8 @@ class ComposerVM(QObject):
 
     @Slot(int)
     def _on_conversation_deleted(self, task_id: int) -> None:
+        if self._chat_coding_agent_key is not None and self._chat_coding_agent_key[0] == task_id:
+            self._close_chat_coding_agent()
         self._queue = [item for item in self._queue if item["task"] != task_id]
         self.queueChanged.emit()
 
@@ -484,6 +536,17 @@ class ComposerVM(QObject):
                 self._app_state.showBanner(str(exc), "warning")
                 return
 
+        use_code_mode = bool(self._code_mode and not files and replaces < 0)
+        code_folder = ""
+        if use_code_mode:
+            code_folder = str(getattr(self._workspace_vm, "codeFolder", "") or "") if self._workspace_vm is not None else ""
+            if not code_folder or not Path(code_folder).is_dir():
+                self.setText(text)
+                self._warn("Choose a project folder first to run Code mode.")
+                if self._workspace_vm is not None:
+                    self._workspace_vm.requestCodeFolderSelection()
+                return
+
         if self._chat_vm is not None:
             task_id = self.ensure_chat(prompt, role=self._role_preset)
             self._chat_vm.append_user_message(prompt, turn_id=turn_id)
@@ -497,6 +560,33 @@ class ComposerVM(QObject):
 
         self._turn_tasks[turn_id] = task_id
         runtime_mode = mode or _MODE_TO_RUNTIME.get(self._mode, "fast")
+        if use_code_mode:
+            key = (task_id, code_folder)
+            existing = self._chat_coding_agent if self._chat_coding_agent_key == key else None
+            if self._chat_coding_agent is not None and existing is None:
+                self._close_chat_coding_agent()
+            perm_mode = "plan" if self._plan_mode else (
+                str(getattr(self._workspace_vm, "codePermissionMode", "ask") or "ask")
+                if self._workspace_vm is not None else "ask"
+            )
+            self._chat_code_turns[turn_id] = key
+            self._context.adapter.submit_coding_agent(
+                self._context.config,
+                self._context.state,
+                self._context.runtime,
+                Path(code_folder),
+                prompt,
+                permission_mode=perm_mode,
+                mode=runtime_mode,
+                bridge_server=getattr(self._context, "bridge_server", None),
+                existing_agent=existing,
+                keep_alive=True,
+                surface_kind="chat",
+                task_id=task_id,
+                auto_save_session=True,
+                turn_id=turn_id,
+            )
+            return
         self._context.adapter.submit_turn(
             self._context.turns,
             task_id,

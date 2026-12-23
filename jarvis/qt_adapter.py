@@ -332,6 +332,9 @@ class QtRuntimeAdapter(QObject):
         enable_vision: bool = True,
         existing_agent: Any = None,
         keep_alive: bool = False,
+        surface_kind: str = "workspace",
+        task_id: int | None = None,
+        auto_save_session: bool = True,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
@@ -348,6 +351,9 @@ class QtRuntimeAdapter(QObject):
             enable_vision=enable_vision,
             existing_agent=existing_agent,
             keep_alive=keep_alive,
+            surface_kind=surface_kind,
+            task_id=task_id,
+            auto_save_session=auto_save_session,
             turn_id=turn_id,
             run_id=run_id,
         )

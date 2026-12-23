@@ -396,23 +396,37 @@ class _RuntimeSubmissionsMixin:
         enable_vision: bool = True,
         existing_agent: Any = None,
         keep_alive: bool = False,
+        surface_kind: str = "workspace",
+        task_id: int | None = None,
+        auto_save_session: bool = True,
         turn_id: str | None = None,
         run_id: str | None = None,
     ) -> RunHandle:
-        """Run the unified CodingAgent in a background worker with live streaming, Qt approval gates, Chrome Dev Bridge, and Vision."""
+        """Run the unified CodingAgent in a background worker with live streaming, steering, Qt approval gates, Chrome Dev Bridge, and Vision."""
         from .agent_loop import CodingAgent
         from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
         from .bridge_api import bridge_port
         from .chrome_dev_bridge import ChromeDevClient
 
+        resolved_kind = "chat" if surface_kind == "chat" else "workspace"
+
         def work(handle: RunHandle, emitter: EventEmitter) -> None:
             tool_call_id = uuid4().hex
-            task_id = state.create("admin", goal[:120]) if state is not None else None
-            emitter.run_started(kind="workspace", prompt=goal, task_id=task_id, tool_call_id=tool_call_id)
+            resolved_task_id = task_id if task_id is not None else (
+                state.create("admin", goal[:120]) if state is not None else None
+            )
+            emitter.run_started(kind=resolved_kind, prompt=goal, task_id=resolved_task_id, tool_call_id=tool_call_id)
             agent: CodingAgent | None = existing_agent
             created_here = existing_agent is None
             try:
                 emitter.phase_changed("Running coding agent", tool_call_id=tool_call_id)
+
+                def take_steering() -> list[str]:
+                    taken = handle.steering.take()
+                    if not taken:
+                        return []
+                    emitter.steering_applied(taken)
+                    return [text for _, text in taken]
 
                 def on_agent_event(ev: dict[str, Any]) -> None:
                     kind = ev.get("type")
@@ -435,8 +449,10 @@ class _RuntimeSubmissionsMixin:
                             f"Project checks {verdict}",
                             tool_call_id=tool_call_id,
                         )
+                    elif kind == "steered":
+                        emitter.phase_changed("Applied user redirect", tool_call_id=tool_call_id)
 
-                confirm_cb = self._untrusted_write_approval(emitter, task_id, tool_call_id)
+                confirm_cb = self._untrusted_write_approval(emitter, resolved_task_id, tool_call_id)
                 if agent is None:
                     browser_inspector = None
                     if bridge_server is not None and getattr(bridge_server, "dev_bridge", None) is not None:
@@ -464,6 +480,8 @@ class _RuntimeSubmissionsMixin:
                         mode=mode,
                         cancel=handle.cancel,
                         on_event=on_agent_event,
+                        steering_source=take_steering,
+                        auto_save_session=auto_save_session,
                     )
                 else:
                     agent.config = config
@@ -472,6 +490,8 @@ class _RuntimeSubmissionsMixin:
                     agent.workspace.cancel = handle.cancel
                     agent.confirm = confirm_cb
                     agent.on_event = on_agent_event
+                    agent.steering_source = take_steering
+                    agent.auto_save_session = auto_save_session
                     agent.max_steps = max(1, int(max_steps))
                     agent.mode = mode if mode in config.modes else "fast"
                     if agent.permission_mode != permission_mode:
@@ -482,10 +502,10 @@ class _RuntimeSubmissionsMixin:
                     on_text=lambda chunk: emitter.token_delta(chunk, tool_call_id=tool_call_id),
                 )
                 diff_text = agent.workspace.session_diff()
-                if state is not None and task_id is not None:
+                if state is not None and resolved_task_id is not None:
                     with state.writing() as db:
                         state.save_reference_turn(
-                            task_id,
+                            resolved_task_id,
                             goal,
                             result.text or "Coding agent finished.",
                             [{"label": "Applied changes", "target": "", "location": "", "local": False, "diff": diff_text}]
@@ -495,7 +515,8 @@ class _RuntimeSubmissionsMixin:
                         )
                 display = result.text or ""
                 if diff_text:
-                    display = f"{display}\n\n{diff_text}" if display else diff_text
+                    fenced = f"```diff\n{diff_text}\n```" if resolved_kind == "chat" else diff_text
+                    display = f"{display}\n\n{fenced}" if display else fenced
                 payload = {"result": result, "workspace": agent.workspace, "agent": agent, "diff": diff_text}
                 if result.canceled or handle.cancel.is_set():
                     emitter.run_canceled(reason="Coding agent canceled.", tool_call_id=tool_call_id)
@@ -517,7 +538,7 @@ class _RuntimeSubmissionsMixin:
                 if agent is not None and created_here and not keep_alive:
                     agent.close()
 
-        return self._launch("workspace", work, turn_id=turn_id, run_id=run_id)
+        return self._launch(resolved_kind, work, turn_id=turn_id, run_id=run_id)
 
     def submit_mail_triage(
         self,

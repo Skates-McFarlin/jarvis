@@ -32,6 +32,14 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["content/dev_early_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
   "commands": {
     "_execute_action": {
       "suggested_key": {

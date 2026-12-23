@@ -234,6 +234,7 @@ def create_qml_shell(
 
     workspace_vm = WorkspaceVM(context=context, app_state=app_state, chat_vm=chat_vm)
     composer_vm.follow_code_edit = workspace_vm.follow_code_edit
+    composer_vm.set_workspace_vm(workspace_vm)
     artifact_vm = ArtifactVM(context=context, app_state=app_state, chat_vm=chat_vm, workspace_vm=workspace_vm)
     overlay_vm = OverlayVM(context=context, app_state=app_state, chat_vm=chat_vm, composer_vm=composer_vm)
     quick_vm = QuickVM(context=context, app_state=app_state, chat_vm=chat_vm, overlay_vm=overlay_vm)

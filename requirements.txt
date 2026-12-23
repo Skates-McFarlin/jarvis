@@ -4,7 +4,7 @@ mss==10.1.0
 pillow==13.0.0
 pydantic-core==2.41.5
 pydantic==2.12.5
-pypdf==6.21.4
+pypdf==7.4.2
 PySide6-Essentials==6.12.1
 sqlite-vec==0.1.9
 typing-extensions==4.15.0

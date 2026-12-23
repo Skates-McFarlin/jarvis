@@ -237,3 +237,35 @@ class BrowserTabInspector:
                     ocr_fn=self.ocr_fn,
                 )
         return result
+
+    def reload_tab(self, *, tab_id: int | None = None, bypass_cache: bool = False, cancel=None) -> dict[str, Any]:
+        params: dict[str, Any] = {"bypass_cache": bool(bypass_cache)}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        return self.bridge.dispatch("reload_tab", params, cancel=cancel)
+
+    def navigate_tab(self, url: str, *, tab_id: int | None = None, cancel=None) -> dict[str, Any]:
+        params: dict[str, Any] = {"url": str(url).strip()}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        return self.bridge.dispatch("browser_navigate", params, cancel=cancel)
+
+    def click_element(self, selector: str, *, tab_id: int | None = None, cancel=None) -> dict[str, Any]:
+        params: dict[str, Any] = {"selector": str(selector).strip()}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        return self.bridge.dispatch("browser_click", params, cancel=cancel)
+
+    def type_text(
+        self,
+        selector: str,
+        text: str,
+        *,
+        clear: bool = True,
+        tab_id: int | None = None,
+        cancel=None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"selector": str(selector).strip(), "text": str(text), "clear": bool(clear)}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        return self.bridge.dispatch("browser_type", params, cancel=cancel)

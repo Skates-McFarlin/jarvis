@@ -182,4 +182,45 @@
       text_excerpt: textExcerpt,
     };
   };
+
+  window.__jarvisDevClick = (selector) => {
+    const sel = String(selector || "").trim();
+    if (!sel) throw new Error("Provide a CSS selector to click.");
+    const el = document.querySelector(sel);
+    if (!el) throw new Error(`No element matched selector: ${sel}`);
+    el.scrollIntoView({ block: "center", inline: "center" });
+    el.click();
+    return {
+      clicked: true,
+      selector: sel,
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 120),
+      url: location.href,
+    };
+  };
+
+  window.__jarvisDevType = (selector, text, clear = true) => {
+    const sel = String(selector || "").trim();
+    if (!sel) throw new Error("Provide a CSS selector to type into.");
+    const el = document.querySelector(sel);
+    if (!el) throw new Error(`No element matched selector: ${sel}`);
+    el.scrollIntoView({ block: "center", inline: "center" });
+    el.focus();
+    const val = String(text ?? "");
+    if ("value" in el) {
+      const nextVal = clear ? val : `${el.value}${val}`;
+      const proto = Object.getPrototypeOf(el);
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(el, nextVal);
+      else el.value = nextVal;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    } else if (el.isContentEditable) {
+      el.textContent = clear ? val : `${el.textContent || ""}${val}`;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      throw new Error(`Matched element <${el.tagName.toLowerCase()}> is not editable.`);
+    }
+    return { typed: true, selector: sel, tag: el.tagName.toLowerCase(), length: val.length };
+  };
 })();
