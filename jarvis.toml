@@ -51,6 +51,7 @@ enabled = true  # Lets the chat see, open, switch and close apps. Closing always
 
 [search]
 provider = "auto"  # Brave if a key is set, otherwise Exa without a key.
+fallback = true  # With "auto", tries Exa and then Parallel when a search fails or finds nothing.
 automatic = true
 privacy_check = true  # Stops searches that look private. See "Search privacy check" in docs/Reference.md.
 max_queries = 2

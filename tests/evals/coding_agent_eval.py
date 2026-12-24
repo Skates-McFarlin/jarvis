@@ -193,6 +193,9 @@ def test_lines():
 _LONG_FILE = "".join(f"SETTING_{index} = {index}\n" for index in range(1, 701))
 
 
+_FAILED_JOB = "2601"
+
+
 def _live_tasks() -> list[CodingEvalTask]:
     """Everyday tasks that need a real model. Each is judged by running the result."""
 
@@ -274,6 +277,22 @@ def _live_tasks() -> list[CodingEvalTask]:
         CodingEvalTask(
             id="deep_in_long_file", description="Change one line far down a long file.", files={"settings.py": _LONG_FILE},
             prompt="In settings.py set SETTING_512 to 9000. Change nothing else.", verify=one_line_changed),
+        CodingEvalTask(
+            id="find_in_long_output", description="Find one line in the middle of a long command output.",
+            files={"nightly.py": "for n in range(1, 4001):\n    code = (n * 7919) % 100003\n"
+                                 "    print(f'job {n}: FAILED with code {code}' if code == 96704 else f'job {n}: ok')\n"},
+            prompt="Run python nightly.py. One job fails. Which job is it, and what is its code? Don't change any file.",
+            verify=lambda root: True, verify_reply=lambda text: "96704" in text and _FAILED_JOB in text.replace(",", "")),
+        CodingEvalTask(
+            id="several_changes", description="Make four separate changes asked for in one message.",
+            files={"shop.py": "TAX = 0.1\n\n\ndef total(prices):\n    return sum(prices)\n", "README.md": "# Shop\n"},
+            prompt=("Do these four things: 1. set TAX to 0.13 in shop.py. 2. add a function with_tax(prices) to shop.py that "
+                    "returns the total with tax. 3. create test_shop.py that tests both functions. 4. document "
+                    "with_tax in README.md."),
+            verify=lambda root: ("with_tax" in (root / "README.md").read_text(encoding="utf-8")
+                                 and "with_tax" in (root / "test_shop.py").read_text(encoding="utf-8")
+                                 and _run(root, "-c", "import shop; assert shop.TAX == 0.13; "
+                                          "assert abs(shop.with_tax([100]) - 113) < 1e-6").returncode == 0)),
         CodingEvalTask(
             id="three_messages", description="Build on earlier messages in one session.", files={"README.md": "# Temps\n"},
             prompt="Create temps.py with a function c_to_f(c) that converts Celsius to Fahrenheit.",

@@ -5,6 +5,7 @@ Strict import boundary: this module must never import PySide6 or any GUI toolkit
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import re
@@ -63,6 +64,15 @@ _MODEL_SHAPE_FIELDS = (
     "recurrent_state_mib",
     "harness_tier",
 )
+
+
+def superseded_tuning(saved: ModelProfile, default: ModelProfile) -> bool:
+    """Whether a saved profile still has the untouched defaults of an earlier build."""
+    if saved.id != MODEL_ID_QWEN4_35B_MOE or saved.tuning == default.tuning:
+        return False
+    context = min(default.tuning.context_length, 32768)
+    return saved.tuning == replace(default.tuning, context_length=context, moe_cpu_offload_layers=36,
+                                   batch_size=512, ubatch_size=256)
 
 
 def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfile, ...]:
@@ -233,6 +243,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
     ram_32g_plus = hardware.ram_total_mib >= 28_672
     qwen4_ctx = 32768 if ram_32g_plus else 16384
     qwen4_kv = "q8_0"
+    qwen4_batch, qwen4_ubatch = 512, 256
     if not has_gpu:
         qwen4_ngl, qwen4_ncmoe, qwen4_cpu_all = 0, 0, False
         qwen4_mmproj_place = "cpu"
@@ -242,14 +253,20 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         qwen4_mmproj_place = "gpu"
         qwen4_ctx = 65536 if ram_32g_plus else 32768
     elif hardware.total_vram_mib >= 8000 and vram_budget >= 5800:
-        # Calibrated for 8 GB VRAM cards: keep 4 expert layers on GPU (--n-cpu-moe 36) with ~1.9 GiB VRAM headroom.
         if vram_budget >= 9000:
             avail_for_experts = max(0, vram_budget - qwen4_shared_gpu - 2400)
             per_layer_mib = max(1.0, qwen4_experts_mib / qwen4_moe_layers)
             gpu_expert_layers = min(qwen4_moe_layers, int(avail_for_experts // per_layer_mib))
             qwen4_ngl, qwen4_ncmoe, qwen4_cpu_all = 99, max(0, qwen4_moe_layers - gpu_expert_layers), False
         else:
-            qwen4_ngl, qwen4_ncmoe, qwen4_cpu_all = 99, 36, False
+            # Measured on an 8 GB RTX 4060 laptop with 32 GB RAM: ubatch 1024 reads a prompt at about 300 tokens
+            # a second against 135 at 256, and writes as fast. 2 expert layers on the GPU instead of 4 pay for its
+            # buffer and the 64K cache, for 5.6 GiB of VRAM. 2048 reads faster still but leaves too little VRAM,
+            # and makes short follow-ups wait longer because more of the prompt is read again.
+            qwen4_ngl, qwen4_ncmoe, qwen4_cpu_all = 99, 38, False
+            qwen4_batch, qwen4_ubatch = 1024, 1024
+            if ram_32g_plus:
+                qwen4_ctx = 65536
         qwen4_mmproj_place = "cpu"
     elif vram_budget >= qwen4_shared_gpu + 1400:
         qwen4_ngl, qwen4_ncmoe, qwen4_cpu_all = 99, 0, True
@@ -292,8 +309,8 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
             kv_cache_k=qwen4_kv,
             kv_cache_v=qwen4_kv,
             flash_attn="on" if has_gpu else "off",
-            batch_size=512,
-            ubatch_size=256,
+            batch_size=qwen4_batch,
+            ubatch_size=qwen4_ubatch,
             cpu_threads=threads,
             use_mmap=True,
             thinking_enabled=True,
@@ -313,7 +330,7 @@ def build_default_model_profiles(hardware: HardwareProfile) -> tuple[ModelProfil
         recurrent_state_mib=96,
         description=(
             "32 GB RAM multimodal MoE flagship (35B total / 3B active) with lazy SSD Engram streaming, "
-            "built-in MTP speculative decoding, 32K context, and Expanded harness."
+            f"built-in MTP speculative decoding, {qwen4_ctx // 1024}K context, and Expanded harness."
         ),
         download_repo="unsloth/Qwen4-35B-A3B-GGUF",
         download_gguf_file="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",

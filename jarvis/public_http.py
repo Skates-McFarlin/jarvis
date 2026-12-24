@@ -44,13 +44,18 @@ def _content_encoding(headers) -> str:
     raise ToolError("unsupported_encoding", "The public server returned an unsupported content encoding.")
 
 
+def _too_long(data: bytes = b"") -> ToolError:
+    """The size-limit error. It keeps what was read, for a caller that can use the start of a page."""
+    error = ToolError("response_limit", "The public server exceeded the response size limit.")
+    error.partial_body = data
+    return error
+
+
 def _read_body(response, encoding: str, limit: int) -> bytes:
     if encoding == "identity":
-        if response.length is not None and response.length > limit:
-            raise ToolError("response_limit", "The public server exceeded the response size limit.")
         data = response.read(limit + 1)
         if len(data) > limit:
-            raise ToolError("response_limit", "The public server exceeded the response size limit.")
+            raise _too_long(data[:limit])
         if response.length not in {None, 0}:
             raise ToolError("network_error", "The public server returned an incomplete body.")
         return data
@@ -98,7 +103,7 @@ def _read_body(response, encoding: str, limit: int) -> bytes:
                 initial_raw.clear()
                 out.extend(piece)
                 if len(out) > limit:
-                    raise ToolError("response_limit", "The public server exceeded the response size limit.")
+                    raise _too_long(bytes(out[:limit]))
             if decomp.unconsumed_tail:
                 if not piece and len(decomp.unconsumed_tail) == len(pending):
                     raise ToolError("network_error", "The public server returned a corrupted compressed body.")
@@ -312,7 +317,12 @@ class PublicHTTP:
                 if response.headers.get_content_type() not in media:
                     raise ToolError("unsupported_page", "The public server returned an unsupported content type.")
                 encoding = _content_encoding(response.headers)
-                data = _read_body(response, encoding, limit)
+                try:
+                    data = _read_body(response, encoding, limit)
+                except ToolError as exc:
+                    if body_start := getattr(exc, "partial_body", None):
+                        exc.partial = HttpReply(status, fields, body_start)
+                    raise
                 return HttpReply(status, fields, data)
         finally:
             connection.close()

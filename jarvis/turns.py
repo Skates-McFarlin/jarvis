@@ -74,6 +74,7 @@ CAPABILITY_QUESTION = re.compile(
     r"(?:use|ask|get|make|create|build)\b", re.I)
 
 
+WEB_ADDRESS = re.compile(r"\bhttps?://\S+\.\S+|\bwww\.\S+\.\S+", re.I)
 LIST_TOPIC = re.compile(r"\b(?:lists?|csv|spreadsheets?|prospects?|leads|outreach)\b", re.I)
 FILE_FEATURE = ("Files: Jarvis can read .md and .txt files in its source folder, read .md, .txt and .csv files in its "
                 "drafts folder, and save new .md or .txt drafts there.")
@@ -678,6 +679,10 @@ class Turns:
             decision.tool_route is None or decision.tool_route.decision != "propose"
             or set(decision.tool_route.names) <= {"file_read", "draft_read", "draft_create", "list_gather"})
         own_files = own_files and loop_ready and online is not True and not EXPLICIT.match(text.strip())
+        # A message that gives a web address is about that page, also when it starts with "look up".
+        if loop_ready and WEB_ADDRESS.search(text) and route.reason != "offline" and not public_queries:
+            own_files = own_files or not OTHER_WORK.search(first_line) and not LIST_TOPIC.search(first_line) and (
+                decision.tool_route is None or decision.tool_route.decision != "propose")
         if loop_ready and len(route.queries) == 1 and not public_queries and not own_files:
             return chat_loop().search(route.queries[0])
         if route.queries and not own_files:
@@ -690,7 +695,7 @@ class Turns:
             return reply
         # A search that only Jarvis thought of may be private. Then the model answers without it.
         own_idea = loop_ready and online is not True and not EXPLICIT.match(text.strip())
-        if route.reason in REFUSALS and not own_idea:
+        if route.reason in REFUSALS and not own_idea and not own_files:
             refusal = REFUSALS[route.reason]
             return self.emit_web(WebTurn(text=refusal, spoken_text=refusal, route=route.reason,
                                          finish_reason="stop"), callback)

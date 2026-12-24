@@ -1,5 +1,6 @@
 import base64
 import gzip
+import io
 import json
 import os
 import socket
@@ -16,7 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from jarvis.config import Config, ROLES
-from jarvis.public_http import HttpReply, PublicHTTP, public_url, resolve_public
+from jarvis.public_http import HttpReply, PublicHTTP, _read_body, public_url, resolve_public
 from jarvis.runtime import make_runtime
 from jarvis.state import State
 from jarvis.tool_schema import ToolError
@@ -34,12 +35,16 @@ from jarvis.credential_broker import BRAVE_ENDPOINT, Broker
 from jarvis.credentials import seal
 from jarvis.web_route import route_web
 from jarvis.web_search import (
+    BraveSearch,
     DEFAULT_PASSAGE_CHARS,
     EXA_ENDPOINT,
-    BraveSearch,
     ExaSearch,
+    FallbackSearch,
+    Hit,
+    PARALLEL_ENDPOINT,
     SearchSettings,
     WebSearch,
+    _failed_until,
     passage_char_limit,
     relevant_passage,
     source_id,
@@ -307,7 +312,92 @@ class WebBoundaryTests(unittest.TestCase):
             with self.subTest(name=name), patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": token, "BRAVE_API_KEY": ""}):
                 web = WebSearch(config, transport=Mock())
                 self.assertEqual(web.name, name)
-                self.assertIsInstance(web.provider, provider)
+                self.assertIsInstance(web.provider, FallbackSearch)
+                self.assertIsInstance(web.provider.providers[0][1], provider)
+                self.assertEqual([item[0] for item in web.provider.providers][-2:], ["exa", "parallel"])
+                # A provider the user chose, or a turned-off fallback, sends the terms nowhere else.
+                for search in ({"provider": name}, {"fallback": False}):
+                    alone = WebSearch(replace(config, search={**config.search, **search}), transport=Mock())
+                    self.assertIsInstance(alone.provider, provider)
+
+    def test_backup_provider_takes_over_when_the_first_fails_or_finds_nothing(self):
+        found = json.dumps({"result": {"content": [], "structuredContent": {"results": [
+            {"url": OFFICIAL, "title": "Cedar Ferry", "publish_date": "2026-12-02", "excerpts": [FARE]}]}}}).encode()
+        page = HttpReply(200, {"Content-Type": "text/html"}, f"<p>{FARE} The cedar ferry fare is public.</p>".encode())
+        nothing = HttpReply(200, {}, b'{"result": {"content": []}}')
+        config = replace(Config.load(ROOT / "jarvis.toml"), search={"provider": "auto"})
+        for first in (HttpReply(429, {}, b""), HttpReply(500, {}, b""), nothing,
+                      ToolError("timeout", "late"), ToolError("network_error", "down")):
+            calls = []
+
+            def request(url, **kwargs):
+                calls.append(url)
+                if url == EXA_ENDPOINT:
+                    if isinstance(first, ToolError):
+                        raise first
+                    return first
+                if url == PARALLEL_ENDPOINT:
+                    self.assertEqual(json.loads(kwargs["body"])["params"], {"name": "web_search", "arguments": {
+                        "objective": "cedar ferry fare", "search_queries": ["cedar ferry fare"]}})
+                    return HttpReply(200, {}, found)
+                return page
+
+            with self.subTest(first=first), patch.dict(_failed_until, clear=True), patch.dict(
+                    os.environ, {"BRAVE_SEARCH_API_KEY": "", "BRAVE_API_KEY": ""}):
+                result = WebSearch(config, transport=Mock(request=request)).lookup(["cedar ferry fare"])
+                self.assertEqual((result.status, result.provider, result.issues), ("ok", "parallel", ()))
+                self.assertEqual([source.url for source in result.sources], [OFFICIAL])
+                self.assertEqual(calls[:2], [EXA_ENDPOINT, PARALLEL_ENDPOINT])
+                calls.clear()
+                WebSearch(config, transport=Mock(request=request)).lookup(["cedar ferry fare"])
+                # A provider that failed a moment ago is not waited for again. One that found nothing is.
+                self.assertEqual(calls[0], EXA_ENDPOINT if first is nothing else PARALLEL_ENDPOINT)
+
+    def test_all_providers_failing_reports_the_first_failure(self):
+        config = replace(Config.load(ROOT / "jarvis.toml"), search={"provider": "auto"})
+        with patch.dict(_failed_until, clear=True), patch.dict(
+                os.environ, {"BRAVE_SEARCH_API_KEY": "", "BRAVE_API_KEY": ""}):
+            transport = Mock()
+            transport.request.side_effect = [HttpReply(429, {}, b""), HttpReply(500, {}, b"")]
+            result = WebSearch(config, transport=transport).lookup(["cedar ferry fare"])
+        self.assertEqual((result.status, result.issues), ("unavailable", ("provider_rate_limit",)))
+
+    def test_pages_are_read_at_the_same_time_within_the_budget(self):
+        config = replace(Config.load(ROOT / "jarvis.toml"), search={"provider": "exa", "max_fetches": 8})
+        both = threading.Barrier(4, timeout=5)
+        first = [f"https://site{number}.example.org/" for number in range(4)]
+
+        def request(url, **kwargs):
+            if url in first:
+                both.wait()
+            return HttpReply(200, {"Content-Type": "text/plain"}, f"{FARE} The cedar ferry fare is public.".encode())
+
+        web = WebSearch(config, transport=Mock(request=request))
+        web.provider = Mock()
+        web.provider.search.return_value = [Hit(f"https://site{number}.example.org/", "Fare") for number in range(12)]
+        result = web.lookup(["cedar ferry fare"])
+        self.assertEqual((result.status, result.fetches, len(result.sources)), ("ok", 8, 8))
+        self.assertEqual([source.url for source in result.sources[:4]], first)
+
+    def test_start_of_an_oversized_page_is_used(self):
+        config = replace(Config.load(ROOT / "jarvis.toml"), search={"provider": "exa", "page_bytes": 2048})
+        body = (f"<p>{FARE} The cedar ferry fare is public.</p>" + "<p>x</p>" * 4000).encode()
+        for encoding, sent in (("identity", body), ("gzip", gzip.compress(body))):
+            reply = Mock(status=200, length=len(sent))
+            stream = io.BytesIO(sent)
+            reply.read.side_effect = stream.read
+            with self.subTest(encoding=encoding):
+                with self.assertRaises(ToolError) as caught:
+                    _read_body(reply, encoding, 2048)
+                error = caught.exception
+                self.assertEqual(error.partial_body, body[:2048])
+                error.partial = HttpReply(200, {"Content-Type": "text/html"}, error.partial_body)
+                web = WebSearch(config, transport=Mock(request=Mock(side_effect=error)))
+                web.provider = Mock()
+                web.provider.search.return_value = [Hit(OFFICIAL, "Fare")]
+                result = web.lookup(["cedar ferry fare"])
+                self.assertEqual((result.status, result.sources[0].kind), ("ok", "page"))
+                self.assertIn(FARE, result.sources[0].passage)
 
     def test_exa_sends_only_the_query_and_parses_results(self):
         text = (f"Title: Cedar Ferry\nURL: {OFFICIAL}\nPublished: 2026-12-02T00:00:00.000Z\nAuthor: N/A\n"

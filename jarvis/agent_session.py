@@ -70,6 +70,7 @@ def save_agent_session(
     compactions: int = 0,
     title: str = "",
     task_id: int | None = None,
+    tasks: list[dict[str, str]] | None = None,
 ) -> Path:
     sid = _validate_session_id(session_id)
     folder = sessions_dir(state_dir)
@@ -108,6 +109,7 @@ def save_agent_session(
         "modified_files": list(dict.fromkeys(modified_files)),
         "always_allow": sorted(set(always_allow)),
         "compactions": int(compactions),
+        "tasks": list(tasks or ()),
         "messages": _scrub_messages(messages),
     }
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")

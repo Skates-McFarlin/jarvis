@@ -27,6 +27,7 @@ from .workspace_process import capture_process, readable_output
 CommandRisk = Literal["read_only", "check", "mutating", "blocked"]
 
 MAX_COMMAND_CHARS = 2000
+OUTPUT_CAPTURE = 2 * 1024 * 1024  # Bytes kept of one command's output. The middle of a longer one is dropped.
 DEFAULT_SHELL_TIMEOUT = 60.0
 MAX_SHELL_TIMEOUT = 180.0
 
@@ -178,9 +179,12 @@ def run_shell_command(
     cancel,
     *,
     timeout: float = DEFAULT_SHELL_TIMEOUT,
-    max_output_bytes: int = CHECK_CAPTURE,
+    max_output_bytes: int = OUTPUT_CAPTURE,
 ) -> dict[str, Any]:
-    """Execute *command* inside *cwd* with Job Object cleanup, bounded capture, and secret redaction."""
+    """Execute *command* inside *cwd* with Job Object cleanup, bounded capture, and secret redaction.
+
+    output is the end of what the command printed, and full_output is all of it.
+    """
     risk, reason = classify_command(command)
     if risk == "blocked":
         raise ToolError("command_blocked", reason)
@@ -215,23 +219,25 @@ def run_shell_command(
         process = getattr(exc, "process_result", None)
         if exc.code != "timeout" or process is None:
             raise
-        cleaned = scrub_sensitive_text(check_tail(readable_output(process.output)))
+        full = scrub_sensitive_text(readable_output(process.output))
         return {
             "command": command,
             "risk": risk,
             "exit_code": None,
             "timed_out": True,
             "detail": f"Command timed out after {bounded_timeout:g}s.",
-            "output": cleaned,
+            "output": check_tail(full),
+            "full_output": full,
         }
 
-    cleaned = scrub_sensitive_text(check_tail(readable_output(result.output)))
+    full = scrub_sensitive_text(readable_output(result.output))
     return {
         "command": command,
         "risk": risk,
         "exit_code": result.exit_code,
         "timed_out": False,
-        "output": cleaned,
+        "output": check_tail(full),
+        "full_output": full,
     }
 
 

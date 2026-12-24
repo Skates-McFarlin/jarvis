@@ -2,8 +2,10 @@
 
 import json
 import re
+import threading
 import time
 import unicodedata
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.message import Message
@@ -21,6 +23,10 @@ from .tool_schema import Strict, ToolError
 
 
 EXA_ENDPOINT = "https://mcp.exa.ai/mcp"
+PARALLEL_ENDPOINT = "https://mcp.parallel.ai/mcp"
+# How long a provider that just failed is tried last, so that each search does not wait for it again.
+COOLDOWN_SECONDS = 120
+_failed_until: dict[str, float] = {}
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain")
 REDIRECTS = {301, 302, 303, 307, 308}
 DEFAULT_PASSAGE_CHARS = 1050
@@ -31,8 +37,9 @@ STOP_WORDS = set("about after answer are can could current find for from has hav
 
 
 class SearchSettings(Strict):
-    provider: Literal["auto", "exa", "brave", "fixture", "off"] = "auto"
+    provider: Literal["auto", "exa", "parallel", "brave", "fixture", "off"] = "auto"
     automatic: bool = True
+    fallback: bool = True
     privacy_check: bool = True
     max_queries: int = Field(default=2, ge=1, le=4)
     max_fetches: int = Field(default=5, ge=1, le=8)
@@ -136,6 +143,10 @@ class BraveSearch:
 class ExaSearch:
     """Exa's hosted MCP search tool, which accepts rate-limited requests without an account or key."""
 
+    endpoint = EXA_ENDPOINT
+    label = "Exa"
+    tool = "web_search_exa"
+
     _PROTOCOL_VERSION = "2025-03-26"
     _HEADER_LINE = re.compile(
         r"^\s*(?:(?:#{1,6}\s+|\d+\.\s+))?(?:\*\*)?"
@@ -221,7 +232,7 @@ class ExaSearch:
             },
         }).encode()
         response = self.transport.request(
-            EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=65536, method="POST",
+            self.endpoint, deadline=deadline, cancel=cancel, limit=65536, method="POST",
             headers=self._headers(include_session=False), body=init_body,
             media=("application/json", "text/event-stream"),
         )
@@ -241,7 +252,7 @@ class ExaSearch:
         # Notify the server that initialization completed; servers may reply 200, 202, or 204.
         try:
             self.transport.request(
-                EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=16384, method="POST",
+                self.endpoint, deadline=deadline, cancel=cancel, limit=16384, method="POST",
                 headers=self._headers(),
                 body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode(),
                 media=("application/json", "text/event-stream"),
@@ -279,11 +290,11 @@ class ExaSearch:
                 continue
             url = cls._extract_url(raw_url)
             title = row.get("title") or row.get("Title") or ""
-            highlights = (row.get("highlights") or row.get("text") or row.get("snippet")
+            highlights = (row.get("highlights") or row.get("excerpts") or row.get("text") or row.get("snippet")
                           or row.get("summary") or "")
             if isinstance(highlights, list):
                 highlights = " ".join(str(item) for item in highlights if isinstance(item, str))
-            published = (row.get("publishedDate") or row.get("published_date")
+            published = (row.get("publishedDate") or row.get("published_date") or row.get("publish_date")
                          or row.get("published") or row.get("date") or "")
             hits.append(Hit(url, clean(str(title))[:180], clean(str(highlights))[:450],
                             safe_date(str(published).strip())))
@@ -359,17 +370,20 @@ class ExaSearch:
                 current["snippet"].append(line)
         flush()
         if not hits and re.search(r"(?:^|\n)\s*(?:\*\*)?(?:URL|Link)(?:\*\*)?\s*:", normalized, re.I):
-            raise ToolError("provider_response", "Exa returned an invalid response.")
+            raise ToolError("provider_response", f"{cls.label} returned an invalid response.")
         return hits
+
+    @staticmethod
+    def arguments(query, count):
+        return {"query": query, "objective": query, "numResults": count}
 
     def search(self, query, *, count, deadline, cancel):
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "web_search_exa",
-            "arguments": {"query": query, "objective": query, "numResults": count}}}).encode()
+            "name": self.tool, "arguments": self.arguments(query, count)}}).encode()
         response = data = None
         for attempt in range(2):
             response = self.transport.request(
-                EXA_ENDPOINT, deadline=deadline, cancel=cancel, limit=524288, method="POST",
+                self.endpoint, deadline=deadline, cancel=cancel, limit=524288, method="POST",
                 headers=self._headers(), body=payload,
                 media=("application/json", "text/event-stream"),
             )
@@ -380,7 +394,7 @@ class ExaSearch:
                 try:
                     data = self._parse_rpc(response.body)
                 except (RecursionError, TypeError, ValueError):
-                    raise ToolError("provider_response", "Exa returned an invalid response.") from None
+                    raise ToolError("provider_response", f"{self.label} returned an invalid response.") from None
             if attempt == 0 and self._is_session_error(response.status, data):
                 if self._initialize(deadline, cancel):
                     continue
@@ -388,20 +402,73 @@ class ExaSearch:
         if response.status != 200:
             code = {401: "provider_auth", 403: "provider_auth", 422: "provider_rejected",
                     429: "provider_rate_limit"}.get(response.status, "provider_failed")
-            raise ToolError(code, "Exa did not return results.")
+            raise ToolError(code, f"{self.label} did not return results.")
         try:
             result = data.get("result")
             if data.get("error") or result.get("isError"):
                 limited = re.search(r"rate.?limit|\b429\b", json.dumps(data), re.I)
-                raise ToolError("provider_rate_limit" if limited else "provider_failed", "Exa did not return results.")
+                raise ToolError("provider_rate_limit" if limited else "provider_failed", f"{self.label} did not return results.")
             if isinstance(result.get("structuredContent"), (dict, list)):
                 structured = self._hits_from_structured(result["structuredContent"])
                 if structured:
                     return structured[:count]
             text = "\n".join(part["text"] for part in result["content"] if part.get("type") == "text")
         except (AttributeError, KeyError, RecursionError, StopIteration, TypeError, ValueError):
-            raise ToolError("provider_response", "Exa returned an invalid response.") from None
+            raise ToolError("provider_response", f"{self.label} returned an invalid response.") from None
         return self._parse_text_hits(text)[:count]
+
+
+class ParallelSearch(ExaSearch):
+    """Parallel's hosted MCP search tool, which is also free without an account or key."""
+
+    endpoint = PARALLEL_ENDPOINT
+    label = "Parallel"
+    tool = "web_search"
+
+    @staticmethod
+    def arguments(query, count):
+        return {"objective": query, "search_queries": [query]}
+
+
+class FallbackSearch:
+    """Tries each provider in turn until one returns results."""
+
+    def __init__(self, providers):
+        self.providers = tuple(providers)  # (name, provider) pairs, preferred first
+        self.used = self.providers[0][0]
+        self.key_refused = False
+
+    def search(self, query, *, count, deadline, cancel, until=None):
+        """deadline limits the first provider. Each later one gets the same time again, up to until."""
+        allowance = deadline - time.monotonic()
+        now = time.monotonic()
+        order = sorted(self.providers, key=lambda item: _failed_until.get(item[0], 0) > now)
+        failure, empty = None, False
+        for index, (name, provider) in enumerate(order):
+            if index:
+                deadline = time.monotonic() + allowance
+                if until is not None:
+                    deadline = min(deadline, until)
+                if deadline <= time.monotonic():
+                    break
+            try:
+                hits = provider.search(query, count=count, deadline=deadline, cancel=cancel)
+            except ToolError as exc:
+                if exc.code == "canceled":
+                    raise
+                _failed_until[name] = time.monotonic() + COOLDOWN_SECONDS
+                self.key_refused |= name == "brave" and exc.code == "provider_auth"
+                failure = failure or exc
+                continue
+            _failed_until.pop(name, None)
+            if hits:
+                self.used = name
+                return hits
+            if not empty:
+                self.used, empty = name, True
+        if empty:
+            return []
+        raise failure
 
 
 class FixtureWeb:
@@ -591,9 +658,11 @@ def extract_page(url, response, query_terms, *, max_chars=DEFAULT_PASSAGE_CHARS)
 
 
 class FetchBudget:
-    def __init__(self, settings, deadline):
+    def __init__(self, settings, deadline, *, media=MEDIA, limit=None):
         self.settings, self.deadline = settings, deadline
+        self.media, self.limit = media, limit or settings.page_bytes
         self.count = 0
+        self.lock = threading.Lock()
 
     def next_deadline(self):
         return min(self.deadline, time.monotonic() + self.settings.request_seconds)
@@ -606,13 +675,19 @@ class FetchBudget:
             if url in seen:
                 break
             seen.add(url)
-            if self.count >= self.settings.max_fetches:
-                raise ToolError("fetch_budget", "The public page request budget was exhausted.")
-            if time.monotonic() >= self.deadline:
-                raise ToolError("timeout", "The web lookup deadline expired.")
-            self.count += 1
-            reply = transport.request(url, deadline=self.next_deadline(), cancel=cancel, limit=self.settings.page_bytes,
-                                      media=MEDIA)
+            with self.lock:
+                if self.count >= self.settings.max_fetches:
+                    raise ToolError("fetch_budget", "The public page request budget was exhausted.")
+                if time.monotonic() >= self.deadline:
+                    raise ToolError("timeout", "The web lookup deadline expired.")
+                self.count += 1
+            try:
+                reply = transport.request(url, deadline=self.next_deadline(), cancel=cancel,
+                                          limit=self.limit, media=self.media)
+            except ToolError as exc:
+                # The start of a long page usually holds what was searched for.
+                if (reply := getattr(exc, "partial", None)) is None:
+                    raise
             if reply.status == 200:
                 return url, reply
             if reply.status not in REDIRECTS or not reply.headers.get("Location"):
@@ -640,6 +715,7 @@ class WebSearch:
             self.settings = SearchSettings.model_validate(config.search)
         except ValidationError:
             raise JarvisError("Check the [search] provider and budget settings in TOML.") from None
+        self.context = getattr(config, "context", None) or 4096
         self.passage_chars = passage_char_limit(getattr(config, "context", None), self.settings.passage_chars)
         self.name = resolve_provider(self.settings.provider, config.credentials.source("brave") is not None)
         self.clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -649,6 +725,8 @@ class WebSearch:
             self.provider = BraveSearch(config.credentials)
         elif provider is None and self.name == "exa":
             self.provider = ExaSearch(self.transport)
+        elif provider is None and self.name == "parallel":
+            self.provider = ParallelSearch(self.transport)
         elif provider is None and self.name == "fixture":
             try:
                 data = json.loads((config.fixtures_dir / self.settings.fixture_file).read_text(encoding="utf-8"))
@@ -656,6 +734,15 @@ class WebSearch:
                 raise JarvisError("The configured web search fixture could not be read.") from None
             self.provider = self.transport = FixtureWeb(data)
             self.clock = clock or (lambda: data["retrieved_at"])
+        if provider is None and self.settings.provider == "auto" and self.settings.fallback:
+            keyless = [("exa", ExaSearch(self.transport)), ("parallel", ParallelSearch(self.transport))]
+            self.provider = FallbackSearch(([("brave", self.provider)] if self.name == "brave" else []) + keyless)
+
+    def read_page(self, url, part=1, cancel=None):
+        """One part of the public page at this address."""
+        from .web_page import part_chars, read_page
+
+        return read_page(url, part, self.transport, chars=part_chars(self.context), cancel=cancel)
 
     def lookup(self, queries, cancel=None):
         check_cancel(cancel)
@@ -668,6 +755,8 @@ class WebSearch:
         hits, issues, sources = {}, [], {}
         query_terms = terms(" ".join(queries))
         attempted = succeeded = 0
+        fallback = self.provider if isinstance(self.provider, FallbackSearch) else None
+        extra = {"until": budget.deadline} if fallback else {}
         for query in queries:
             if time.monotonic() >= budget.deadline:
                 issues.append("timeout")
@@ -675,7 +764,7 @@ class WebSearch:
             attempted += 1
             try:
                 found = self.provider.search(query, count=self.settings.results_per_query,
-                                             deadline=budget.next_deadline(), cancel=cancel)
+                                             deadline=budget.next_deadline(), cancel=cancel, **extra)
                 succeeded += 1
                 for hit in found:
                     try:
@@ -697,33 +786,55 @@ class WebSearch:
             host = urlsplit(url).hostname.removeprefix("www.")
             (repeated if host in hosts else diverse).append(url)
             hosts.add(host)
-        for url in diverse + repeated:
-            if budget.count >= self.settings.max_fetches or time.monotonic() >= budget.deadline:
-                if time.monotonic() >= budget.deadline:
-                    issues.append("timeout")
-                break
-            hit = hits[url]
-            fetched_url = url
+        waiting = diverse + repeated
+
+        def read(url):
+            """The source for one result and the code of what went wrong, either of which may be None."""
+            hit, fetched_url = hits[url], url
             try:
                 fetched_url, response = budget.fetch(url, self.transport, cancel)
                 fetched_url, title, passage, dates = extract_page(
                     fetched_url, response, query_terms, max_chars=self.passage_chars
                 )
-                source = Source(source_id(fetched_url), fetched_url, title or hit.title, "page", self.clock(),
-                                passage, **dates)
+                return Source(source_id(fetched_url), fetched_url, title or hit.title, "page", self.clock(),
+                              passage, **dates), None
             except ToolError as exc:
                 if exc.code == "canceled":
                     raise
-                issues.append(exc.code)
                 # Retain index text only when the destination was reachable or the page returned unsupported content.
                 if exc.code not in {"page_unavailable", "thin_page", "unsupported_page", "response_limit",
                                     "unsupported_encoding"} or not hit.snippet:
-                    continue
-                source = Source(source_id(fetched_url), fetched_url, hit.title, "snippet", self.clock(), hit.snippet,
-                                index_date=hit.index_date)
-            if source.id not in sources or source.kind == "page":
+                    return None, exc.code
+                return Source(source_id(fetched_url), fetched_url, hit.title, "snippet", self.clock(), hit.snippet,
+                              index_date=hit.index_date), exc.code
+
+        results, running, started = {}, {}, 0
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="jarvis-page") as pool:
+            while True:
+                while started < len(waiting) and len(running) < 4:
+                    used = max(started, budget.count)
+                    # Keep a request for each page being read and for this one, so that each can follow a redirect.
+                    if used >= self.settings.max_fetches or (
+                            running and used + len(running) + 2 > self.settings.max_fetches):
+                        break
+                    if time.monotonic() >= budget.deadline:
+                        issues.append("timeout")
+                        started = len(waiting)
+                        break
+                    running[pool.submit(read, waiting[started])] = started
+                    started += 1
+                if not running:
+                    break
+                for done in wait(running, return_when=FIRST_COMPLETED).done:
+                    results[running.pop(done)] = done.result()
+        for _, (source, issue) in sorted(results.items()):
+            if issue:
+                issues.append(issue)
+            if source and (source.id not in sources or source.kind == "page"):
                 sources[source.id] = source
         check_cancel(cancel)
         status = "unavailable" if not succeeded else "partial" if issues or not sources else "ok"
-        return Lookup(status, self.name, attempted, budget.count, round((time.monotonic() - started) * 1000, 2),
+        if fallback and fallback.key_refused:
+            issues.append("provider_auth")
+        return Lookup(status, fallback.used if fallback else self.name, attempted, budget.count, round((time.monotonic() - started) * 1000, 2),
                       tuple(sources.values()), tuple(dict.fromkeys(issues)))

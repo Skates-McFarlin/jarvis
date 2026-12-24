@@ -72,6 +72,12 @@ In Chrome, a rule covers one site. A click on a button that can buy, send, delet
 
 Once the agent has read your files, command output or screen, it asks before a web search, and before its own browser opens an address that you did not write in your message, because either could carry what it read.
 
+**Type errors and undefined names.** After each edit of a Python file, the agent is told about names that do not exist and similar mistakes that the edit added. If the project sets up `mypy`, `pyright` or TypeScript and has it installed, that checker also runs before the first edit and after the last one of a message. Only errors the edits added count, and the agent has to fix them. A checker that needs more than 90 seconds or cannot start is listed as skipped.
+
+**Long command output.** The agent sees the start and the end of a command's output, and can look up any other line or search all of it. The latest 20 long outputs are kept in memory until the session ends.
+
+**Task list.** For work with several changes the agent keeps a list, and its steps show the progress, such as "2 of 5 done". If it stops with open tasks, Jarvis sends it back once. The list is saved with the session.
+
 When the project's checks fail or cannot run after an edit, Jarvis adds "Not verified" and the reason to the reply, whatever the model wrote.
 
 **Long files and sessions.** One step can write about 600 lines, and the agent writes a longer file in parts. A call that is cut off at that limit writes nothing, and the agent is told to split it. When a session fills most of the model's context, Jarvis shortens old tool results. If that is not enough, the model summarises the older part. Your recent messages from that part and the names of the changed files are kept word for word, and the agent reads a file again before it edits it.
@@ -166,6 +172,8 @@ With a model that uses the **Expanded** harness, such as Qwen 4 35B, the model d
 | Tool | What it does |
 | --- | --- |
 | `web_search` | Searches the public web. One search on its own is answered with quotes that Jarvis checks against the pages. |
+| `read_webpage` | Reads one [page or PDF by its address](#reading-a-web-page). |
+| `search_chats` | Searches [your other chats](#searching-your-other-chats). |
 | `pc_info` | Reads the Windows version, memory, processor, graphics card (NVIDIA only), disk space, battery and the programs that use the most memory. It changes nothing. |
 | `knowledge_search` | Searches your [Knowledge](#knowledge-panel) folders. |
 | `find_files`, `read_document` | Find and read files in [your folders](#your-files-and-folders). |
@@ -182,7 +190,17 @@ The model only chooses. These limits stay in Jarvis's own code:
 
 A message that names its tool, such as "Search the web for…", "Read notes.md" or a [list step](#list-steps), still goes straight to it. A message with attached files, the quick overlay and "Hey Jarvis" use no tools. Other models keep the behaviour described next.
 
-The chat history keeps a short note of each tool that ran, and the answer without its links, so a follow-up such as "and tomorrow?" works. `python -m tests.evals.chat_tools_eval` asks 50 everyday questions with a stand-in web and mailbox and checks which tool each one used.
+The chat history keeps a short note of each tool that ran, and the answer without its links, so a follow-up such as "and tomorrow?" works. `python -m tests.evals.chat_tools_eval` asks everyday questions with a stand-in web and mailbox and checks which tool each one used.
+
+### Reading a web page
+
+Paste an address, such as "What does https://docs.example.org/setup say about ports?". Jarvis reads the text of web pages, plain text, JSON, XML and PDF, in parts when the page is long. It opens only public addresses, does not sign in, and does not run a page's scripts, so a page that builds its text with scripts can come back empty.
+
+An address can carry information in it. Jarvis opens one that you wrote in the message without asking. It asks first about any other address when the chat has read something private, when the address holds a word from something private, or when it read a web page and the address is not one that its search found. In Code mode it asks about every address you did not write once the agent has read your files. The settings that turn web search off turn this off too.
+
+### Searching your other chats
+
+Ask "What colour did we choose for the hallway?" or "What did I tell you about the lease?". Jarvis compares the words of your question with every saved chat of the project and reads the best five exchanges. It matches words, not meaning, so name something that was said. Messages you replaced by editing and deleted chats are not searched. What it finds counts as private: a later web search that could contain it asks first.
 
 ### Your files and folders
 
@@ -474,7 +492,7 @@ The list steps build and work on CSV lists in the drafts folder, one step per me
 
 Plain "Find donut shops in Leeds" is still a web search question. To build a list, use a collecting verb (gather, collect, compile, build) or say all, every, list or contacts.
 
-**Gather from the web** runs one public search (Exa, or Brave with a key) and keeps up to 20 organisations, one per domain. Directory, map, review and social sites are left out. For each organisation Jarvis opens the home page and one same-site contact or about page, one page at a time, and skips any page the site's `robots.txt` disallows for Jarvis. It reads the site name and the email addresses on those pages, including the footer and `mailto:` links. It keeps addresses on the site's own domain, or a personal mailbox address (such as Gmail) when the site shows none, and drops no-reply, placeholder and web-platform addresses. `email_type` is `general` for shared inboxes such as `info@` and `named` otherwise. An organisation with no public address is still listed, with an empty `email`. The whole step stops after 2 minutes. The search terms go through the same privacy checks as web search.
+**Gather from the web** runs one [public search](#public-web-search) and keeps up to 20 organisations, one per domain. Directory, map, review and social sites are left out. For each organisation Jarvis opens the home page and one same-site contact or about page, one page at a time, and skips any page the site's `robots.txt` disallows for Jarvis. It reads the site name and the email addresses on those pages, including the footer and `mailto:` links. It keeps addresses on the site's own domain, or a personal mailbox address (such as Gmail) when the site shows none, and drops no-reply, placeholder and web-platform addresses. `email_type` is `general` for shared inboxes such as `info@` and `named` otherwise. An organisation with no public address is still listed, with an empty `email`. The whole step stops after 2 minutes. The search terms go through the same privacy checks as web search.
 
 **Gather from mail** needs Fastmail. `senders` reads From in mail matching a Fastmail search; `recipients` reads To, Cc and Bcc in Sent mail, like the exclusion list. Your own address is left out. Up to 1,000 emails are scanned by default and 5,000 at most.
 
@@ -610,7 +628,9 @@ This keeps keys out of prompts, logs, request dumps, tool results and child prog
 
 ## Public web search
 
-Web search works without an account or key. By default (`[search].provider = "auto"`), Jarvis sends the search terms to [Exa's hosted search](https://exa.ai/docs/reference/exa-mcp), which has an unpublished free rate limit and needs a direct IPv4 connection. Set the provider to `exa` or `brave` to always use that one.
+Web search works without an account or key. By default (`[search].provider = "auto"`), Jarvis sends the search terms to [Exa's hosted search](https://exa.ai/docs/reference/exa-mcp), which has an unpublished free rate limit and needs a direct IPv4 connection. When Exa fails, is too slow or finds nothing, the same terms go to [Parallel's hosted search](https://parallel.ai/blog/free-web-search-mcp), which is also free without a key and has its own unpublished limit. With a Brave key the order is Brave, Exa, Parallel. A service that just failed is tried last for two minutes.
+
+Set the provider to `exa`, `parallel` or `brave` to always use only that one, or `fallback = false` to keep `auto` without the backups.
 
 To use Brave instead, store a key with `jarvis credentials set brave`. See [Credentials](#credentials). Use the [Brave Search API dashboard](https://api-dashboard.search.brave.com/) to obtain a subscription token. Jarvis sends it only to Brave’s [Web Search POST endpoint](https://api-dashboard.search.brave.com/api-reference/web/search/post). Keep the token out of TOML, prompt text, and command arguments.
 
@@ -640,7 +660,7 @@ The classifier was trained on made-up queries. `python -m tests.evals.query_priv
 
 ### Search limits
 
-The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. The pages stay out of saved history and durable memory. When the [model chooses tools](#tools-the-model-chooses), the answer is kept for follow-up questions, and otherwise the whole search turn stays out. Tool events record route and outcome codes.
+The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher reads up to four pages at the same time and uses the start of a page that is longer than `page_bytes`. It follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. The pages stay out of saved history and durable memory. When the [model chooses tools](#tools-the-model-chooses), the answer is kept for follow-up questions, and otherwise the whole search turn stays out. Tool events record route and outcome codes.
 
 Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. Voice and desktop chat use this same turn entry point.
 

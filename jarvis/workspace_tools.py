@@ -13,6 +13,7 @@ from typing import Any
 
 from .cancellation import check_turn
 from .tool_io import pinned_directory, win_open
+from .code_diagnostics import new_problems
 from .tool_schema import ToolError
 from .workspace_files import (
     Create,
@@ -313,10 +314,17 @@ class WorkspaceToolExecutor:
         self._mark_fully_observed(edit.path, edit.patched)
         self._record_modified(edit.path)
         result: dict[str, Any] = {"status": "edited", "path": edit.path, "diff": diff_text[:6000]}
-        warning = _quick_syntax_check(edit.path, decode(edit.patched))
+        self._add_problems(result, edit.path, decode(edit.base), decode(edit.patched))
+        return result
+
+    @staticmethod
+    def _add_problems(result: dict[str, Any], path: str, before: str, after: str) -> None:
+        """Add what is wrong with the new version of a file, so the model can fix it in its next step."""
+        warning = _quick_syntax_check(path, after)
         if warning is not None:
             result["syntax_warning"] = warning
-        return result
+        elif problems := new_problems(path, before, after):
+            result["new_problems"] = problems
 
     def preview_write(self, path: str, content: str) -> tuple[Create | Edit, str]:
         name = rel(path)
@@ -382,9 +390,7 @@ class WorkspaceToolExecutor:
         self._mark_fully_observed(op.path, op.content)
         self._record_modified(op.path)
         result: dict[str, Any] = {"status": "created", "path": op.path, "diff": diff_text[:6000]}
-        warning = _quick_syntax_check(op.path, decode(op.content))
-        if warning is not None:
-            result["syntax_warning"] = warning
+        self._add_problems(result, op.path, "", decode(op.content))
         return result
 
     def preview_delete(self, path: str) -> tuple[Delete, str]:

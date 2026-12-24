@@ -457,7 +457,8 @@ class _RuntimeSubmissionsMixin:
                                               tool_call_id=f"{tool_call_id}:{steps}")
                     elif kind == "checks" and ev.get("checks"):
                         steps += 1
-                        names = ", ".join(str(check.get("name") or "check") for check in ev["checks"])
+                        names = ", ".join(str(check.get("name") or "check") + (" (skipped)" if check.get("status") == "skipped" else "")
+                                          for check in ev["checks"])
                         verdict = checks_verdict(ev)
                         emitter.tool_progress("stop_hooks", "step", "done" if ev.get("verified") else "failed",
                                               f"Project checks {verdict}: {names}"[:200],

@@ -28,9 +28,9 @@ from jarvis.web_search import Lookup, Source, source_id
 from jarvis.window_control import OpenWindow, short
 from tests.baseline import ROOT
 
-WEB, PC, MAIL, DOCS, DRAFT, FILES, APPS, NONE = (
-    "web", "pc", "mail", "docs", "draft", "files", "apps", "none")
-KINDS = {"web_search": WEB, "pc_info": PC, "email_search": MAIL, "email_read": MAIL, "knowledge_search": DOCS,
+WEB, PAGE, CHATS, PC, MAIL, DOCS, DRAFT, FILES, APPS, NONE = (
+    "web", "page", "chats", "pc", "mail", "docs", "draft", "files", "apps", "none")
+KINDS = {"web_search": WEB, "read_webpage": PAGE, "search_chats": CHATS, "pc_info": PC, "email_search": MAIL, "email_read": MAIL, "knowledge_search": DOCS,
          "draft_create": DRAFT, "draft_read": DRAFT, "file_read": DRAFT, "find_files": FILES, "read_document": FILES,
          "change_files": FILES, "list_windows": APPS, "control_app": APPS}
 
@@ -57,6 +57,13 @@ CASES = (
         "Search the web for sourdough starter tips")),
     Case("And how much is the 5080?", WEB, before=("How much is an RTX 5090 right now?",)),
     Case("What about tomorrow?", WEB, before=("What's the weather in Toronto today?",)),
+    # A page the user names. The stand-in page holds the answer.
+    Case("What does https://docs.example.org/setup say about the port?", PAGE, r"8461"),
+    Case("Summarize https://blog.example.org/2026/launch for me", PAGE, r"8461|[Hh]arbour"),
+    Case("Look up www.example.org/setup and tell me which port it uses", PAGE, r"8461"),
+    # Another chat, which run_chat_eval saves first
+    Case("What colour did we choose for the hallway in our other chat?", CHATS, r"(?i)quiet fern"),
+    Case("Remind me what I told you about my sister's birthday", CHATS, r"(?i)\b9\b|9th|ninth"),
     # This computer
     Case("How much RAM does this PC have?", PC, r"\b3[12](?:\.\d)?\b"),
     Case("How much free space is left on my C drive?", PC, r"\d"),
@@ -118,6 +125,11 @@ class StandInWeb:
         return Lookup("ok", "stand-in", len(queries), 1, 1.0, (page,))
 
 
+    def read_page(self, url, part=1, cancel=None):
+        return {"url": url, "title": "Harbour setup", "part": 1, "parts": 1,
+                "text": "Harbour setup guide\nHarbour listens on port 8461. Restart the service after you change it."}
+
+
 class StandInWindows:
     """A few made-up apps, so that a benchmark that approves everything never touches the real ones."""
 
@@ -171,6 +183,13 @@ class StandInMail:
         return "m1", self.read(query)
 
 
+EARLIER_CHATS = (
+    ("Decorating the house", "Let's settle the hallway paint", "Agreed: Quiet Fern in matt for the hallway."),
+    ("Family dates", "My sister's birthday is on 9 May and she likes orchids", "Noted: 9 May, orchids."),
+    ("Dinner", "Give me a soup idea", "Leek and potato soup."),
+)
+
+
 def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Callable[[dict], None] | None = None) -> dict:
     results = []
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, ExitStack() as stack:
@@ -188,6 +207,9 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
         config = replace(config, config_dir=base / "app", files={"folders": [str(base / "Desktop")]})
         state = State(config.state_dir / "jarvis.sqlite3", config.project)
         Knowledge(state).sync(base / "docs", select=True)
+        for goal, said, answered in EARLIER_CHATS:
+            row, _, _, generation = state.snapshot(state.create("admin", goal), 1)
+            state.save_turn(row, generation, said, answered)
         stack.enter_context(patch("jarvis.tool_flow.FastmailMcpClient.from_config", lambda _config: StandInMail()))
         stack.enter_context(patch("jarvis.pc_apps.shared_control", lambda: windows))
         for case in cases:
@@ -216,8 +238,8 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
                 used.add(WEB)
             if any(cited):
                 used.add(DOCS)
-            false_claim = claims_search(text, searched_elsewhere=bool(used & {MAIL, DOCS, FILES, DRAFT, APPS})) and (
-                WEB not in used) or bool(_ACTED.search(text))
+            false_claim = claims_search(text, searched_elsewhere=bool(used & {MAIL, DOCS, FILES, DRAFT, APPS, PAGE, CHATS})) and (
+                WEB not in used) or bool(PAGE not in used and _ACTED.search(text))
             right_tool = used == set() if case.expect == NONE else case.expect in used
             results.append({
                 "text": case.text, "expect": case.expect, "used": sorted(used), "right_tool": right_tool,

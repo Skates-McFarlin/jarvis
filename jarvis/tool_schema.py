@@ -193,6 +193,15 @@ class UndoFileChanges(Strict):
     pass
 
 
+class ReadWebpage(Strict):
+    url: str = Field(min_length=1, max_length=2048)
+    part: int = Field(default=1, ge=1)
+
+
+class SearchChats(Strict):
+    query: str = Field(default="", max_length=600)
+
+
 class ListWindows(Strict):
     pass
 
@@ -362,7 +371,7 @@ class ToolSpec:
 # Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
 READ_ONLY_TOOLS = frozenset({
     "file_read", "draft_read", "clipboard_read", "mcp_read", "mcp_list_tools", "email_search", "email_read", "web_search",
-    "pc_info", "knowledge_search", "find_files", "read_document", "list_windows", "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
+    "read_webpage", "search_chats", "pc_info", "knowledge_search", "find_files", "read_document", "list_windows", "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
 })
 
 MAIL_QUERY_HELP = (
@@ -452,6 +461,8 @@ TOOLS = {
         '        draft_create(f"{row[\'name\']}.md", f"Hi {row[\'name\']}")',
     ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
+    "read_webpage": ToolSpec(ReadWebpage, "Read one public web page by its address.", managed=True),
+    "search_chats": ToolSpec(SearchChats, "Search the user's other saved chats.", managed=True),
     "pc_info": ToolSpec(PcInfo, "Read facts about this computer.", managed=True),
     "knowledge_search": ToolSpec(KnowledgeSearch, "Search the user's indexed documents.", managed=True),
     "find_files": ToolSpec(FindFiles, "Find files in the user's folders.", managed=True),

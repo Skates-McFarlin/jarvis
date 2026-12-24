@@ -21,9 +21,14 @@ _KV_TYPE_MULTIPLIER: dict[str, float] = {
 
 # GPU compute buffer plus driver overhead. llama.cpp reported compute buffers of 112 MiB (Ornith 1.0
 # 9B, 8K context, ubatch 512) and 193 MiB (MiniCPM5, 24K, ubatch 256) on CUDA with flash attention,
-# and nvidia-smi showed 27-50 MiB more in use than llama.cpp's own total. Scaling above ubatch 512
-# and the factor without flash attention are assumptions, not measured.
+# and nvidia-smi showed 27-50 MiB more in use than llama.cpp's own total. Above ubatch 512 it grows by
+# about 0.6 MiB per token of ubatch: Qwen 4 35B-A3B at 64K used 507 MiB more VRAM at ubatch 1024 than at
+# 256, and 1102 MiB more at 2048. The factor without flash attention is an assumption, not measured.
 _GPU_COMPUTE_MIB = 256
+_GPU_COMPUTE_MIB_PER_UBATCH = 0.6
+# What the model's built-in speculative decoding (MTP) adds: a second context with its own cache and buffers. Fitted to
+# six loads of Qwen 4 35B-A3B at 32K and 64K, which took 0.2 to 0.95 GiB more than the estimate without it.
+_MTP_MIB, _MTP_KV_SHARE = 450, 0.5
 _NO_FLASH_ATTN_COMPUTE_FACTOR = 2.0
 
 # A load estimated above this share of the GPU's total VRAM cannot fit even with nothing else on the card.
@@ -215,10 +220,11 @@ def estimate_memory_fit(
     base_compute_mib = int(round((180 + profile.active_params_b * 28.0) * fa_factor * batch_factor))
     if use_gpu:
         compute_vram_mib = int(round(
-            _GPU_COMPUTE_MIB
-            * max(1.0, t.ubatch_size / 512.0)
+            (_GPU_COMPUTE_MIB + _GPU_COMPUTE_MIB_PER_UBATCH * max(0, t.ubatch_size - 512))
             * (_NO_FLASH_ATTN_COMPUTE_FACTOR if t.flash_attn == "off" else 1.0)
         ))
+        if t.spec_type == "draft-mtp":
+            compute_vram_mib += int(_MTP_MIB + _MTP_KV_SHARE * kv_vram_mib)
         compute_ram_mib = 280 + (120 if weights_ram_mib > 0 else 0)
     else:
         compute_vram_mib = 0

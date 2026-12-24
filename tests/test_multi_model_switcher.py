@@ -166,7 +166,10 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         hw_8g_busy = simulate_hardware(vram_total_mib=8192, vram_free_mib=700, ram_total_mib=32768, ram_available_mib=20000)
         p8_busy = {p.id: p for p in build_default_model_profiles(hw_8g_busy)}
         self.assertEqual(p8_busy[MODEL_ID_QWEN4_35B_MOE].tuning.gpu_layers, 99)
-        self.assertEqual(p8_busy[MODEL_ID_QWEN4_35B_MOE].tuning.moe_cpu_offload_layers, 36)
+        busy = p8_busy[MODEL_ID_QWEN4_35B_MOE].tuning
+        self.assertEqual((busy.moe_cpu_offload_layers, busy.context_length, busy.ubatch_size), (38, 65536, 1024))
+        # With 16 GB of RAM the context stays small.
+        self.assertEqual(q4.tuning.context_length, 16384)
         # MiniCPM5 15B-A2.5B MoE: default 24K F16 KV + --n-cpu-moe 14
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].architecture, "moe")
         self.assertEqual(p8[MODEL_ID_MINICPM_15B_MOE].tuning.gpu_layers, 99)
@@ -190,6 +193,19 @@ class ModelRegistryAndFlagsTests(unittest.TestCase):
         for prof in p_cpu.values():
             self.assertEqual(prof.tuning.gpu_layers, 0)
             self.assertEqual(prof.tuning.flash_attn, "off")
+
+    def test_saved_qwen4_defaults_move_to_the_current_ones_and_changed_settings_stay(self):
+        hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800, ram_total_mib=32768, ram_available_mib=24576)
+        default = {p.id: p for p in build_default_model_profiles(hw)}[MODEL_ID_QWEN4_35B_MOE]
+        old = replace(default.tuning, context_length=32768, moe_cpu_offload_layers=36, batch_size=512, ubatch_size=256)
+        for saved, expected in ((old, default.tuning), (replace(old, cpu_threads=3), replace(old, cpu_threads=3)),
+                                (replace(old, context_length=8192), replace(old, context_length=8192))):
+            with self.subTest(saved=saved), tempfile.TemporaryDirectory() as tmp:
+                state = State(Path(tmp) / "jarvis.sqlite3", "test")
+                state.save_model_profile(default.id, replace(default, tuning=saved).to_dict())
+                for _ in range(2):
+                    registry = ModelRegistry(state=state, hardware=hw, auto_discover_local=False)
+                    self.assertEqual(registry.require(default.id).tuning, expected)
 
     def test_retired_model_is_removed_from_saved_registry(self):
         hw = simulate_hardware(vram_total_mib=8192, vram_free_mib=6800)
@@ -1098,7 +1114,9 @@ class HarnessTierAnd32GBModelTests(unittest.TestCase):
         mini = registry.require(MODEL_ID_MINICPM_15B_MOE)
 
         expanded_cfg = q4.apply_to_config(self.config)
-        self.assertEqual(expanded_cfg.max_history_pairs, 16)
+        self.assertEqual(expanded_cfg.max_history_pairs, 32)
+        self.assertEqual(expanded_cfg.context, 65536)
+        self.assertNotEqual(estimate_memory_fit(q4, hw_32g).overall_status, "oom_risk")
         self.assertEqual(expanded_cfg.effective_max_prefill_tokens, 28672)
 
         compact_cfg = mini.apply_to_config(expanded_cfg)

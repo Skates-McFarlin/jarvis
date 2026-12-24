@@ -33,6 +33,9 @@ _LABELS: dict[str, tuple[str, str, str, str]] = {
     "stop_background_process": ("Stopping a background process", "Stopped a background process",
                                 "Stop a background process", ""),
     "web_search": ("Searching the web", "Searched the web", "Search the web", ""),
+    "read_webpage": ("Reading {}", "Read {}", "Read {}", "url"),
+    "read_output": ("Reading earlier command output", "Read earlier command output", "Read earlier command output", ""),
+    "update_tasks": ("Updating the task list", "Updated the task list", "Update the task list", ""),
     "knowledge_search": ("Searching knowledge for {}", "Searched knowledge for {}", "Search knowledge for {}", "query"),
     "inspect_screen": ("Looking at the screen", "Looked at the screen", "Look at the screen", ""),
     "list_browser_tabs": ("Listing Chrome tabs", "Listed Chrome tabs", "List Chrome tabs", ""),
@@ -52,6 +55,7 @@ _RULES = {
     "browser_type": "typing in Chrome",
     "inspect_browser_tab": "reading Chrome tabs",
     "web_search": "web searches",
+    "read_webpage": "reading web pages",
 }
 # Codes a finished chat tool reports. Any other outcome is an error code.
 _DONE_CODES = frozenset({"read", "created", "written", "saved", "ok", "completed", "called", "replayed",
@@ -92,6 +96,9 @@ def step_outcome(tool: str, status: str, payload: dict[str, Any] | None) -> tupl
             return "failed", "timed out"
         code = payload.get("exit_code")
         return ("done", "") if code == 0 else ("failed", f"exit {code}")
+    if tool == "update_tasks":
+        now = _short(payload.get("now"))
+        return "done", f"{payload.get('done')} of {payload.get('total')} done" + (f" · now: {now}" if now else "")
     diff = payload.get("diff")
     # The agent's copy of a long diff is shortened, so its lines are not counted.
     if isinstance(diff, str) and diff and len(diff) < 6000:

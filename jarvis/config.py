@@ -95,7 +95,7 @@ EXPANDED_HARNESS = HarnessSettings(
     workspace_min_steps=24,
     workspace_min_seconds=420,
     turn_timeout_seconds=360.0,
-    max_history_pairs=16,
+    max_history_pairs=32,
     max_prefill_tokens=28672,
 )
 

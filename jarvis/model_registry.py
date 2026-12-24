@@ -41,6 +41,7 @@ from .model_catalog import (
     discover_local_model_files,
     infer_model_source,
     resolve_model_paths,
+    superseded_tuning,
 )
 from .model_fit import (
     _GPU_COMPUTE_MIB,
@@ -487,6 +488,11 @@ class ModelRegistry:
                     shape = {name: getattr(default_profile, name) for name in _MODEL_SHAPE_FIELDS}
                     if any(getattr(existing, name) != value for name, value in shape.items()):
                         existing = replace(existing, **shape)
+                        self._profiles[default_profile.id] = existing
+                        seeded_any = True
+                    # A saved copy of an earlier build's defaults moves to the current ones. Changed settings stay.
+                    if superseded_tuning(existing, default_profile):
+                        existing = replace(existing, tuning=default_profile.tuning)
                         self._profiles[default_profile.id] = existing
                         seeded_any = True
                     if (

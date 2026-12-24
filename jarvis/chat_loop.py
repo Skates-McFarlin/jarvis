@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from .cancellation import check_turn
+from .chat_search import has_other_chats, search_chats
 from .config import JarvisError
 from .context_budget import estimate_json_tokens, estimate_messages_tokens, fit_tool_output, output_room
 from .pc_apps import ACTIONS as APP_ACTIONS
@@ -29,7 +30,9 @@ from .state import _UNSET
 from .tool_models import Receipt, completed_native_batch, history_note
 from .tool_repair import heal_arguments, load as repair_json
 from .tool_schema import TOOLS, ToolError, native_definitions
+from .web_page import user_named, web_address
 from .web_route import LOCAL_INTENT, WebRoute, distinct_words, public_queries
+from .web_search import source_id
 
 MAX_STEPS = 6
 MAX_CALLS = 4  # Calls the model may make at once.
@@ -44,16 +47,19 @@ OTHER_WORK = re.compile(r"\b(?:csv|spreadsheets?|prospects?|leads|outreach|mcp|c
                         r"exclusions?|mail merge|clipboard)\b", re.I)
 # Tools that make "I searched" true without a web search.
 LOOKUPS = frozenset({"email_search", "email_read", "find_files", "read_document", "knowledge_search", "draft_read",
-                     "file_read", "list_windows"})
+                     "file_read", "list_windows", "read_webpage", "search_chats"})
 NOTE = "[Note from Jarvis] "
-STATUS = {"web_search": "Searching", "pc_info": "Checking your computer", "knowledge_search": "Searching your documents",
+STATUS = {"web_search": "Searching", "read_webpage": "Reading the page", "search_chats": "Searching your chats",
+          "pc_info": "Checking your computer", "knowledge_search": "Searching your documents",
           "find_files": "Looking through your files",
           "read_document": "Reading your file", "change_files": "Working on your files",
           "undo_file_changes": "Working on your files", "list_windows": "Checking your open apps", "control_app": "Working on your apps",
           "email_search": "Searching your mail", "email_read": "Reading your mail"}
 RULE = (
     "You have tools. Call web_search before you answer anything that depends on current public facts, such as prices, "
-    "news, results, releases, weather or opening hours, and pc_info for anything about this computer. Look in the "
+    "news, results, releases, weather or opening hours, and pc_info for anything about this computer. When the user "
+    "gives a web address, read it with read_webpage. When they refer to something from another chat, look it up with "
+    "search_chats. Look in the "
     "user's documents or mail when the question is about their own affairs. Answer everything else directly: "
     "arithmetic, writing, ideas and general knowledge need no tool. An earlier search does not answer a question about "
     "another day, place or product, so search again. Change, save or delete files only when the user asks for it. "
@@ -88,6 +94,15 @@ def _own_definitions() -> dict[str, dict[str, Any]]:
             "web_search", "Search the public web and read the best pages. The query leaves this computer, so it must "
             "stand alone and hold no private details.",
             {"query": {"type": "string", "description": "Complete search terms, with the names the user means."}},
+            ["query"]),
+        "read_webpage": tool(
+            "read_webpage", "Read the text of one public web page or PDF by its address, such as a link the user gave or a "
+            "page that web_search found. Long pages have several parts.",
+            {"url": {"type": "string"}, "part": {"type": "integer", "description": "Starts at 1."}}, ["url"]),
+        "search_chats": tool(
+            "search_chats", "Search the user's other saved chats with Jarvis, for something they told you, asked or decided "
+            "before. This chat is not included.",
+            {"query": {"type": "string", "description": "Words that were probably used. Leave empty for the latest chats."}},
             ["query"]),
         "pc_info": tool(
             "pc_info", "Read facts about this computer: Windows version, memory, processor, graphics card, disk "
@@ -188,8 +203,10 @@ class ChatLoop:
         """The tools of this chat, always in the same order, so the server can reuse the start of the prompt."""
         self.flow.restrict(self.request.task_id)
         allowed = self.flow.allowed(self.attempt.task["role"])
-        own = [name for name, on in (("web_search", self.request.may_search), ("pc_info", True),
-                                     ("knowledge_search", has_documents)) if on]
+        own = [name for name, on in (
+            ("web_search", self.request.may_search), ("read_webpage", self.request.may_search), ("pc_info", True),
+            ("knowledge_search", has_documents),
+            ("search_chats", has_other_chats(self.flow.state, self.request.task_id))) if on]
         own += [name for name in ("find_files", "read_document", "change_files", "undo_file_changes")
                 if self.flow.files_allowed(self.attempt.task["role"], name)]
         own += [name for name in ("list_windows", "control_app")
@@ -209,6 +226,22 @@ class ChatLoop:
                 self.request.cancel, always=True)
             self.attempt.taint.approved = False  # That yes covered this search, not a later write.
         return query
+
+    def _check_address(self, url: str) -> str:
+        """Return an address that may be opened, or raise. The user decides when it could carry something Jarvis read."""
+        url = web_address(url)
+        if user_named(url, self.request.text):
+            return url
+        taint = self.attempt.taint
+        found = {web_address(item["url"]) for item in self.work.citations.values()}
+        added = distinct_words(url) - distinct_words(self.request.text) - {"http", "https", "www", "com", "org", "net"}
+        if taint.private or added & self.work.private_words or taint.sources and url not in found:
+            self.flow.confirm_write(
+                self.attempt, "read_webpage", "Open a web page",
+                f"url: {url}\n\nThe address leaves this computer. Check that it holds nothing private.",
+                self.request.cancel, always=True)
+            taint.approved = False  # That yes covered this address, not a later write.
+        return url
 
     def _run_tool(self, name: str, arguments: dict[str, Any], raw: str) -> tuple[dict[str, Any], str, Receipt]:
         """Run one tool. Returns what the model sees, the kind of source, and the receipt for the history."""
@@ -230,6 +263,23 @@ class ChatLoop:
             if not pages:
                 payload["note"] = "The search found nothing usable. Say so, and do not answer from memory as if it had."
             return payload, "webpage", self._web_receipt(query)
+        if name == "read_webpage":
+            page = self.flow.web_search().read_page(self._check_address(str(arguments.get("url") or "")),
+                                                    int(arguments.get("part") or 1), request.cancel)
+            attempt.taint.mark("web")
+            self.flow.log(attempt, "outcome", (name,), "read")
+            key = source_id(page["url"])
+            self.work.citations[key] = {"id": key, "url": page["url"], "title": page["title"] or page["url"]}
+            return page, "webpage", Receipt("read", name, source="", summary=(
+                f"read the web page {page['url']}. Its content is not kept in history"))
+        if name == "search_chats":
+            chats, sources = search_chats(self.flow.state, str(arguments.get("query") or ""), task_id=request.task_id)
+            attempt.taint.mark("chat", *sources)
+            self.work.private_words |= distinct_words(json.dumps(chats, ensure_ascii=False))
+            self.flow.log(attempt, "outcome", (name,), "read")
+            payload = {"exchanges": chats} if chats else {"exchanges": [], "note": "No other chat matches."}
+            return payload, "tool_output", Receipt("read", name, source="", summary=(
+                f"looked through the other chats and found {len(chats)} exchanges. Their text is not kept in history"))
         if name == "pc_info":
             topics = arguments.get("topics") or ()
             topics = [topics] if isinstance(topics, str) else topics
@@ -463,7 +513,9 @@ class ChatLoop:
                 text = corrected(text)
                 if sent:
                     show(f"\n\n{NO_SEARCH_RAN}")
-            elif not self.work.wrote and not written_for_user and _ACTED.search(text) and corrections < 1 and not closing:
+            elif (not self.work.wrote and not written_for_user and _ACTED.search(text)
+                  # "I opened the page" is true after reading one.
+                  and not any(item.tool == "read_webpage" for item in self.work.receipts) and corrections < 1 and not closing):
                 retry("You wrote that you did something, but no tool did it in this turn. Say what is true.")
                 continue
             if stream is not None:

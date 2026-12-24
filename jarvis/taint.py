@@ -15,7 +15,7 @@ LABELS = {"web": "web pages", "email": "email", "list": "a saved list", "file": 
           "clipboard": "the clipboard", "mcp": "an MCP source", "document": "your knowledge documents",
           "attachment": "text captured from another app", "script": "a script Jarvis wrote",
           "screen": "your screen", "tab": "a Chrome tab", "tool": "command output",
-          "window": "the titles of your open windows"}
+          "window": "the titles of your open windows", "chat": "an earlier chat"}
 # Everything except public web pages. Text from these must not leave the computer without the user's approval.
 PRIVATE = frozenset(LABELS) - {"web", "script"}
 # Gate note on approval requests that carry untrusted content, so the card opens with its preview visible.
