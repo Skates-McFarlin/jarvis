@@ -121,7 +121,13 @@ def test_every_writing_tool_is_refused_in_plan_mode(planning):
         "batch_run": {"summary": "Save a note.", "script": "draft_create('note.md', 'Hello')"}}
     # The workspace agent's own tools are tested in test_workspace, workspace_check's plan mode refusal too, and
     # mcp_call, which writes or only reads depending on the server's tool, in test_browser_mcp.
-    elsewhere = {"workspace_plan", "workspace_check", "mcp_call"}
+    # The chat's file tools have their own way in, which refuses first thing.
+    file_tools = {"change_files", "undo_file_changes"}
+    for name in file_tools:
+        with pytest.raises(ToolError) as caught:
+            planning.flow.change_files(planning.flow.attempt(planning.task, "native"), name, "{}", "")
+        assert caught.value.code == "plan_mode"
+    elsewhere = {"workspace_plan", "workspace_check", "mcp_call"} | file_tools
     assert {name for name in TOOLS if name not in READ_ONLY_TOOLS | elsewhere} == set(calls)
     for name, arguments in calls.items():
         with pytest.raises(ToolError) as caught:

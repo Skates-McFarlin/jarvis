@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from .cancellation import check_turn
-from .chat_loop import MIN_CONTEXT as LOOP_CONTEXT, OTHER_WORK, ChatLoop, ChatRequest
+from .chat_loop import FILE_WORK, MIN_CONTEXT as LOOP_CONTEXT, OTHER_WORK, OWN_FOLDER, ChatLoop, ChatRequest
 from .config import JarvisError
 from .context_budget import (
     PROMPT_BYTES_PER_TOKEN,
@@ -31,6 +31,7 @@ from .public_http import check_cancel
 from .query_privacy import privacy_check
 from .request_dump import request_scope
 from .resource_governor import sync_governor_between_turns
+from .routing_rules import DRAFTS_FOLDER
 from .routing import (
     RoutingDecision,
     capability_question,
@@ -671,9 +672,15 @@ class Turns:
                             and resolve_provider(self.config.search.get("provider", "auto")) != "off"),
                 budget_profile=decision.budget_profile))
 
-        if loop_ready and len(route.queries) == 1 and not public_queries:
+        first_line = text.partition("\n")[0]
+        # "Read notes.txt in my Downloads folder" is about the user's folders, not Jarvis's own source or drafts folder.
+        own_files = bool(OWN_FOLDER.search(first_line)) and not DRAFTS_FOLDER.search(first_line) and (
+            decision.tool_route is None or decision.tool_route.decision != "propose"
+            or set(decision.tool_route.names) <= {"file_read", "draft_read", "draft_create", "list_gather"})
+        own_files = own_files and loop_ready and online is not True and not EXPLICIT.match(text.strip())
+        if loop_ready and len(route.queries) == 1 and not public_queries and not own_files:
             return chat_loop().search(route.queries[0])
-        if route.queries:
+        if route.queries and not own_files:
             if on_status is not None:
                 on_status("Searching")
             reply = self.answer_web(task_id, text, resolved_mode, route, on_text, cancel, on_status,
@@ -699,10 +706,11 @@ class Turns:
         chosen_route = decision.tool_route.decision if decision.tool_route is not None else "text"
         use_loop = (
             loop_ready and not offline and decision.skill_match is None and not workspace_active
-            and (chosen_route in {"text", "model_choice", "ambiguous", "target_required"}
+            and (own_files or chosen_route in {"text", "model_choice", "ambiguous", "target_required"}
                  # The loop reads mail as well, and can look twice or combine it with something else.
                  or chosen_route == "propose" and set(decision.tool_route.names) <= {"email_search", "email_read"})
-            and decision.reason != "knowledge_cue" and not OTHER_WORK.search(text.partition("\n")[0])
+            and (own_files or decision.reason != "knowledge_cue")
+            and (own_files or FILE_WORK.search(first_line) or not OTHER_WORK.search(first_line))
             and not (run is not None and "approved" in run))
         if use_loop:
             loop_core = Core(

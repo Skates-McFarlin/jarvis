@@ -553,3 +553,25 @@ class WindowControlMatchingTests(unittest.TestCase):
         self.assertNotIn(("chrome",), window_app_candidates("Docs - Google Chrome - Notepad", "notepad"))
         # Process stem msedge maps to Edge even with unusual title.
         self.assertIn(("edge",), window_app_candidates("Dashboard", "msedge"))
+
+
+def test_a_list_of_file_changes_is_open_on_its_card(window, qapp, tmp_path):
+    from jarvis.taint import ConfirmRequest
+
+    lines = "\n".join(f"Move  Downloads/{number}.txt  →  Documents/{number}.txt" for number in range(120))
+    controller, answers = window.ctx.adapter.controller, []
+    task = window.ctx.state.create("admin", "Files")
+
+    def work(handle, emitter):
+        emitter.run_started(kind="turn", task_id=task, prompt="Move them")
+        answers.append(controller._untrusted_write_approval(emitter, task)(
+            ConfirmRequest("change_files", "Move 120 files", lines, (), handle.cancel, lines)))
+        emitter.run_completed(status="completed", text="Done")
+
+    controller._launch("turn", work)
+    until(qapp, lambda: window.workspace.pendingApprovalCount)
+    card = window.workspace.approvals[0]
+    assert card["expanded"] and "Downloads/119.txt" in card["details"]
+    window.workspace.approveRequest(card["requestId"])
+    until(qapp, lambda: answers)
+    assert answers == [True]

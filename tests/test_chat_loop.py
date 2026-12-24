@@ -197,6 +197,104 @@ class LimitTests(LoopCase):
             self.ask(turns, "Could you keep that for me?", confirm=park)
 
 
+class FileTests(LoopCase):
+    def files(self, *replies, **options):
+        self.down = self.temp / "Downloads"
+        self.down.mkdir(exist_ok=True)
+        (self.down / "report.txt").write_text("Sales rose 4 percent.", encoding="utf-8")
+        (self.down / "cat.jpg").write_bytes(b"x")
+        turns = self.chat(*replies, files={"folders": [str(self.down)]}, **options)
+        self.enterContext(patch("jarvis.pc_files.recycle", lambda path: path.unlink()))
+        return turns
+
+    MOVE = call("change_files", changes=[{"action": "move", "path": "Downloads/cat.jpg", "to": "Downloads/Photos"}])
+
+    def test_files_are_found_and_read_without_asking(self):
+        turns = self.files(call("find_files", folder="Downloads"), call("read_document", path="Downloads/report.txt"),
+                           say("Sales rose 4 percent."))
+        self.ask(turns, "What does the report in my Downloads folder say?")
+        self.assertEqual((self.used(), self.asked), (["find_files", "read_document"], []))
+        self.assertIn("report.txt", self.runtime.seen[1][-1]["content"])
+
+    def test_a_change_shows_the_whole_list_and_waits_for_a_yes(self):
+        turns = self.files(self.MOVE, say("I did not move it."), self.MOVE, say("Moved."))
+        self.ask(turns, "Put the photos in my Downloads into a folder")
+        self.assertIn("Move  Downloads/cat.jpg  →  Downloads/Photos/cat.jpg", self.asked[0].details)
+        self.assertTrue((self.down / "cat.jpg").exists())
+        self.ask(turns, "Yes, move the photos in Downloads now", answer=True)
+        self.assertTrue((self.down / "Photos" / "cat.jpg").exists())
+
+    def test_each_set_of_changes_asks_again(self):
+        turns = self.files(self.MOVE, call("change_files", changes=[{"action": "delete", "path": "Downloads/report.txt"}]),
+                           say("Done."))
+        self.ask(turns, "Tidy my Downloads folder", answer=True)
+        self.assertEqual([request.tool for request in self.asked], ["change_files"] * 2)
+
+    def test_a_photo_without_a_date_is_not_passed_off_as_dated(self):
+        turns = self.files(call("change_files", changes=[
+            {"action": "rename", "path": "Downloads/cat.jpg", "to": "{date}"}]), say("Renamed by file date."))
+        self.ask(turns, "Rename the photo in Downloads by date taken", answer=True)
+        self.assertIn("do not record when they were taken", self.asked[0].details)
+        self.assertIn("do not record when they were taken", self.runtime.seen[1][-1]["content"])
+
+    def test_undo_asks_and_takes_it_back(self):
+        turns = self.files(self.MOVE, say("Moved."), call("undo_file_changes"), say("Undone."))
+        self.ask(turns, "Move the photo in Downloads", answer=True)
+        self.ask(turns, "Undo that", answer=True)
+        self.assertIn("Downloads/Photos/cat.jpg  →  Downloads/cat.jpg", self.asked[1].details)
+        self.assertTrue((self.down / "cat.jpg").exists())
+
+    def test_plan_mode_and_settings_take_the_change_tools_away(self):
+        turns = self.files(say('{"action": "answer", "arguments": {}}'), self.MOVE, say("Plan mode is on."))
+        self.state.set_plan_mode(self.task, True)
+        self.ask(turns, "Move the photo in my Downloads", answer=True)
+        self.assertIn("find_files", self.tools_seen[-1])
+        self.assertNotIn("change_files", self.tools_seen[-1])
+        self.assertTrue((self.down / "cat.jpg").exists())
+        turns = self.files(say("No."))
+        turns.config = replace(turns.config, files={"enabled": False})
+        self.ask(turns, "Move the photo in my Downloads")
+        self.assertNotIn("find_files", self.tools_seen[-1])
+
+    def test_a_search_with_words_from_a_file_asks_first(self):
+        turns = self.files(call("read_document", path="Downloads/report.txt"),
+                           call("web_search", query="sales rose percent"), say("I did not search."))
+        self.ask(turns, "Check the report in my Downloads")
+        self.assertEqual((self.web.queries, [request.tool for request in self.asked]), ([], ["web_search"]))
+
+    def test_a_resumed_change_that_was_cut_off_is_not_made_twice(self):
+        from jarvis.run_store import LocalSteps
+
+        turns, run = self.files(self.MOVE), LocalSteps()
+        with patch("jarvis.pc_files.PcFiles._log", autospec=True, side_effect=_stop_after_first_change()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.ask(turns, "Move the photo in Downloads", answer=True, run=run)
+        self.assertTrue((self.down / "Photos").exists())
+        run.resumed = True
+        reply = self.ask(turns, "Move the photo in Downloads", answer=True, run=run)
+        self.assertIn("Jarvis was closed", reply.display_text())
+        self.assertEqual(len(self.asked), 1)
+        self.assertTrue((self.down / "cat.jpg").exists())
+
+    def test_a_question_with_the_word_today_about_my_folder_is_not_searched_on_the_web(self):
+        turns = self.files(call("find_files", folder="Downloads", changed_within_days=1), say("Two files."))
+        self.ask(turns, "What is the latest version of the schedule in my Downloads folder today?")
+        self.assertEqual((self.web.queries, self.used()), ([], ["find_files"]))
+
+
+def _stop_after_first_change():
+    from jarvis.pc_files import PcFiles
+
+    log = PcFiles._log
+
+    def write(self, entry):
+        log(self, entry)
+        if "done" in entry:
+            raise KeyboardInterrupt
+
+    return write
+
+
 class HonestyTests(LoopCase):
     def test_a_claimed_search_is_sent_back_and_can_become_a_real_one(self):
         turns = self.chat(say("I searched the web and found nothing."), call("web_search", query="iPhone 18"), FOUND)

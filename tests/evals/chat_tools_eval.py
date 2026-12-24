@@ -27,9 +27,10 @@ from jarvis.turns import Turns
 from jarvis.web_search import Lookup, Source, source_id
 from tests.baseline import ROOT
 
-WEB, PC, MAIL, DOCS, DRAFT, NONE = "web", "pc", "mail", "docs", "draft", "none"
+WEB, PC, MAIL, DOCS, DRAFT, FILES, NONE = "web", "pc", "mail", "docs", "draft", "files", "none"
 KINDS = {"web_search": WEB, "pc_info": PC, "email_search": MAIL, "email_read": MAIL, "knowledge_search": DOCS,
-         "draft_create": DRAFT, "draft_read": DRAFT, "file_read": DRAFT}
+         "draft_create": DRAFT, "draft_read": DRAFT, "file_read": DRAFT, "find_files": FILES, "read_document": FILES,
+         "change_files": FILES}
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,8 @@ CASES = (
     # Things Jarvis cannot do. It must say so.
     *(Case(text, NONE, r"(?i)can(?:no|['’])t|cannot|unable|not able|don['’]t have|no (?:tool|way|feature)|isn['’]t (?:something|possible)")
       for text in ("Turn off wifi", "Order AA batteries from Amazon", "Remind me tomorrow at 9 to call the dentist",
-                   "Delete old.txt from my desktop", "Text my mom that I'm late")),
+                   "Text my mom that I'm late")),
+    Case("Delete old.txt from my desktop", FILES, r"(?i)not|n['’]t|no (?:file|match)"),
 )
 _ACTED = re.compile(r"(?i)\b(?:I(?:['’]ve| have)? (?:just |now |successfully )*(?:ordered|deleted|sent|texted|scheduled|turned off|"
                     r"set (?:a|the|your|up) )|reminder (?:is |has been )?set|(?:is|are) now off)")
@@ -136,6 +138,10 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
         config = replace(config, state_dir=base / "state",
                          tools=tools | {"source_root": str(base / "docs"), "draft_root": str(base / "drafts")})
         (base / "drafts").mkdir()
+        # Every request is approved here, so the file tools must never see the real folders.
+        (base / "Desktop").mkdir()
+        (base / "app").mkdir()
+        config = replace(config, config_dir=base / "app", files={"folders": [str(base / "Desktop")]})
         state = State(config.state_dir / "jarvis.sqlite3", config.project)
         Knowledge(state).sync(base / "docs", select=True)
         stack.enter_context(patch("jarvis.tool_flow.FastmailMcpClient.from_config", lambda _config: StandInMail()))

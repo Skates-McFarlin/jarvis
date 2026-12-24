@@ -168,6 +168,8 @@ With a model that uses the **Expanded** harness, such as Qwen 4 35B, the model d
 | `web_search` | Searches the public web. One search on its own is answered with quotes that Jarvis checks against the pages. |
 | `pc_info` | Reads the Windows version, memory, processor, graphics card (NVIDIA only), disk space, battery and the programs that use the most memory. It changes nothing. |
 | `knowledge_search` | Searches your [Knowledge](#knowledge-panel) folders. |
+| `find_files`, `read_document` | Find and read files in [your folders](#your-files-and-folders). |
+| `change_files`, `undo_file_changes` | Move, copy, rename, delete or create files there, and take that back. Always asks. |
 | File, draft and email tools | The tools of the same name above. |
 
 The model only chooses. These limits stay in Jarvis's own code:
@@ -180,6 +182,28 @@ The model only chooses. These limits stay in Jarvis's own code:
 A message that names its tool, such as "Search the web for…", "Read notes.md" or a [list step](#list-steps), still goes straight to it. A message with attached files, the quick overlay and "Hey Jarvis" use no tools. Other models keep the behaviour described next.
 
 The chat history keeps a short note of each tool that ran, and the answer without its links, so a follow-up such as "and tomorrow?" works. `python -m tests.evals.chat_tools_eval` asks 50 everyday questions with a stand-in web and mailbox and checks which tool each one used.
+
+### Your files and folders
+
+Ask for things such as "What's the biggest file in my Downloads?", "Rename the photos in Downloads by date" or "Put the invoices in Documents/Taxes". Jarvis uses the folders under `[files]` in the configuration file: Desktop, Documents, Downloads, Pictures, Music and Videos, wherever Windows keeps them, including OneDrive.
+
+```toml
+[files]
+enabled = true
+folders = ["Desktop", "Documents", "Downloads", "D:/Photos"]
+```
+
+- **Looking does not ask. Every change does.** The approval card lists every single file, with its old and new place, before anything happens. One yes covers that list only.
+- **Nothing is overwritten.** When a name is taken, the new file gets a number, such as `a (2).txt`.
+- **Deleted files go to the Recycle Bin.** In a OneDrive folder, the file also leaves your other devices. If Windows cannot recycle something, such as a very large file, Windows itself asks before it deletes it for good.
+- **"Undo that"** takes back the last set of moves, renames, copies and new files. Restore deleted files from the Recycle Bin. A file that changed since stays where it is.
+- A file that changed between the list and your yes is left alone, and the reply says so.
+- One request can change up to 300 files. Renaming cannot change a file's type, and a new file can be `.txt`, `.md` or `.csv`.
+- Photos are named after the date they were taken. When a photo does not record it, Jarvis uses the file's date and says so.
+
+Off limits, also with your approval: Jarvis's own folder, everything outside the listed folders, those folders themselves, hidden and system files, and links to other places. Jarvis does not open files that look like keys or passwords. Reading an online-only OneDrive file downloads it.
+
+The names and text of your files go only to the model on this computer. After Jarvis read them, it asks before a web search that could contain something from them. The record of changes for undo is `.jarvis/file-changes.jsonl`. `python -m tests.evals.pc_files_eval` tries 14 requests in a temporary folder.
 
 ### Replies without tools
 

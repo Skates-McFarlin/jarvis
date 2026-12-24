@@ -17,6 +17,7 @@ Jarvis is a native desktop app written in Python and Qt. It runs models through 
 - **Plan first.** Press **Plan** to keep Jarvis read-only until you approve its steps. Code edits are complete only when the project's tests and linter pass, and email batches only when every row has a valid draft.
 - **Pick up where it stopped.** Replies, email batches, code edits and approvals are saved step by step, so a crash or restart does not lose finished work. Scheduled jobs such as a morning mail triage can run without the window.
 - **Pick the right tool by itself.** Larger models decide when to search the web, look in your documents or mail, or check your PC, so "how much RAM do I have?" just works. Saving anything still needs your approval.
+- **Tidy your files.** Ask Jarvis to find, read, move, rename or delete files in your folders. It shows the full list of changes and waits for your yes, deletes only to the Recycle Bin, and can undo the last moves and renames.
 - **Search the web, if you want.** Cited sources, no account or API key needed. It can be turned off.
 - **Build lists, one step at a time.** Find organisations on the web with their public contact addresses, list people from your mail, compare two lists, write an outreach email per row and save them as Fastmail drafts. Each step is its own message and saves a CSV in the drafts folder.
 - **Do repetitive work in one go.** For a mail merge or a change to every row of a CSV, the model writes one script that runs in a sandbox. You approve the results before they are saved.

@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from functools import cached_property
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -57,6 +58,7 @@ from .steering import Redirected, needs_new_turn, with_steering
 from .taint import Approval, ConfirmRequest, Taint, describe, preview
 from .time_utils import today_note
 from .tool_execution import _ToolExecutionMixin
+from .pc_files import PcFiles
 from .tool_io import scoped_parts
 from .tool_models import (
     Attempt,
@@ -159,6 +161,55 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
         self.lists, self.batch = ListSteps(self), BatchSteps(self)
         # In plan mode, the only tools this flow may run. None means no extra limit.
         self.only: frozenset[str] | None = None
+
+    @cached_property
+    def files(self):
+        """The user's own folders, for the chat's file tools."""
+        return PcFiles(self.config)
+
+    def files_allowed(self, role, name):
+        """Whether this role may use a file tool in this chat now."""
+        return (self.files.enabled and bool(self.files.roots) and (role not in self.roles or name in self.roles[role])
+                and (self.only is None or name in self.only))
+
+    def change_files(self, attempt, name, raw, text, cancel=None):
+        """Make or undo file changes after the user approved the complete list. Returns the outcome and a receipt."""
+        self.restrict(attempt.task["id"])
+        if self.only is not None:
+            raise plan_mode_error()
+        if not self.files_allowed(attempt.task["role"], name):
+            raise ToolError("permission_denied", "File changes are turned off for this chat.")
+        batch = digest(json.dumps([attempt.task["id"], name, raw, text]))[:24]
+        if attempt.run.resumed and (made := self.files.recorded(batch)) is not None:
+            # Jarvis stopped while it made these changes. Making them again could move the wrong files.
+            outcome = self.files.report(made, [], 0, False) | {
+                "note": "Jarvis was closed during these changes. Only the ones listed here were made."}
+        elif name == "undo_file_changes":
+            last, back, kept = self.files.plan_undo()
+            details = "\n".join([self.files.describe([step for step in back if step.action != "remove_empty_folder"])[1],
+                                 *(f"Not undone: {item}" for item in kept)]).strip()
+            self.confirm_write(attempt, name, "Undo the last file changes", details, cancel, always=True)
+            outcome = self.files.undo(last, back, kept, cancel=cancel)
+        else:
+            steps = self.files.plan(validate_arguments(name, raw).changes)
+            summary, details = self.files.describe(steps)
+            dated = (f"{self.files.undated} of these do not record when they were taken, so the date the file last changed "
+                     "is used." if self.files.undated else "")
+            details = f"{dated}\n\n{details}" if dated else details
+            self.confirm_write(attempt, name, summary, details, cancel, always=True)
+            check_turn(cancel)
+            outcome = self.files.apply(steps, batch, cancel=cancel,
+                                       progress=lambda detail: self.progress(attempt, name, detail))
+            if dated:
+                outcome["dates"] = f"{dated} Tell the user."
+        attempt.taint.approved = False  # The yes covered this list only.
+        what = outcome.get("what", "Nothing was changed")
+        if name == "undo_file_changes" and outcome["done"]:
+            what = f"Undone: {what[0].lower()}{what[1:]}"
+        problems = [f"{item['path']}: {item['reason']}" for item in outcome["failed"]]
+        message = "\n".join([f"{what}.", *problems, *outcome.get("folders", ()), *outcome.get("not_undone", ()), outcome.get("note", "")]).strip()
+        whole = not problems and "stopped_before" not in outcome and "note" not in outcome
+        return outcome, Receipt("ok" if whole and outcome["done"] else "partial", name, summary=what, message=message)
 
     def close(self):
         """Close any reusable MCP sessions owned by this flow."""
@@ -418,6 +469,9 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
         names = (call["name"],)
         attempt = self.guided(attempt, names, call["target"])
         self.log(attempt, "route", names, "resumed")
+        if names[0] in {"change_files", "undo_file_changes"}:
+            return self.finish(attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, lambda: (
+                self.change_files(attempt, names[0], call["raw"], text, cancel)[1], call["id"], call["raw"]))
         return self.finish(attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, lambda: (
             self.execute(attempt, names, call["name"], call["raw"], text=with_steering(text, attempt.run.steered),
                          target=call["target"], cancel=cancel), call["id"], call["raw"]))

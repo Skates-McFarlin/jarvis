@@ -111,7 +111,8 @@ class AgentCase(unittest.TestCase):
         config = Config.load(ROOT / "jarvis.toml")
         # Nothing a test saves may land in the real drafts folder.
         self.config = replace(config, state_dir=self.temp / "state",
-                              tools=config.tools | {"draft_root": str(self.temp / "drafts")})
+                              tools=config.tools | {"draft_root": str(self.temp / "drafts")},
+                              files={"folders": [str(self.temp / "drafts")]})
         (self.temp / "drafts").mkdir()
         self.state = State(self.config.state_dir / "jarvis.sqlite3", self.config.project)
         self.asked = []
