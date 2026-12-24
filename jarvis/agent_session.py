@@ -34,11 +34,21 @@ def _validate_session_id(session_id: str) -> str:
     return cleaned
 
 
+def whole_exchanges(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Messages after a cut, starting at a request, so no tool result is left without the call it answers."""
+    for role in ({"user"}, {"user", "assistant"}):
+        for index, item in enumerate(messages):
+            if item.get("role") in role:
+                return messages[index:]
+    return []
+
+
 def _scrub_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep system prompt + recent messages with secrets redacted."""
     if not messages:
         return []
-    kept = [messages[0], *messages[1:][-MAX_SAVED_MESSAGES:]] if len(messages) > MAX_SAVED_MESSAGES + 1 else list(messages)
+    kept = ([messages[0], *whole_exchanges(messages[1:][-MAX_SAVED_MESSAGES:])]
+            if len(messages) > MAX_SAVED_MESSAGES + 1 else list(messages))
     cleaned: list[dict[str, Any]] = []
     for msg in kept:
         item = dict(msg)
@@ -105,7 +115,7 @@ def save_agent_session(
         # Trim oldest messages until under ceiling.
         trimmed = list(payload["messages"])
         while len(encoded) > MAX_SESSION_BYTES and len(trimmed) > 4:
-            trimmed.pop(1)
+            trimmed = [trimmed[0], *whole_exchanges(trimmed[2:])]
             payload["messages"] = trimmed
             encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     atomic_write_bytes(path, encoded)

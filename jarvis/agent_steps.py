@@ -24,6 +24,7 @@ _LABELS: dict[str, tuple[str, str, str, str]] = {
     "git_log": ("Reading the git log", "Read the git log", "Read the git log", ""),
     "edit_file": ("Editing {}", "Edited {}", "Edit {}", "path"),
     "write_file": ("Writing {}", "Wrote {}", "Write {}", "path"),
+    "append_file": ("Adding to {}", "Added to {}", "Add to {}", "path"),
     "delete_file": ("Deleting {}", "Deleted {}", "Delete {}", "path"),
     "run_command": ("Running {}", "Ran {}", "Run {}", "command"),
     "start_background_process": ("Starting {}", "Started {}", "Start {}", "command"),

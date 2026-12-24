@@ -74,6 +74,10 @@ Once the agent has read your files, command output or screen, it asks before a w
 
 When the project's checks fail or cannot run after an edit, Jarvis adds "Not verified" and the reason to the reply, whatever the model wrote.
 
+**Long files and sessions.** One step can write about 600 lines, and the agent writes a longer file in parts. A call that is cut off at that limit writes nothing, and the agent is told to split it. When a session fills most of the model's context, Jarvis shortens old tool results. If that is not enough, the model summarises the older part. Your recent messages from that part and the names of the changed files are kept word for word, and the agent reads a file again before it edits it.
+
+A message ends early with "Stopped" and the reason when it reaches 24 steps, or when the model gives five replies in a row that cannot be used. Edits made until then stay, and the reply says whether they passed the checks.
+
 **Artifacts** lists every file changed in the session with its full diff. **Coding agent**, also on the right, shows:
 
 - the Chrome connection, with a button that copies the pairing token. The connection needs `enabled = true` under `[bridge]`.
@@ -130,7 +134,7 @@ mode = "fast"    # "fast" (default, temperature 0) or "thinking"
 
 When `mode = "thinking"`, the planner uses the `[modes.thinking]` sampling settings, counts thinking tokens against the step's reply budget (at most the room the prompt leaves in context), and keeps thinking text out of the saved workspace history.
 
-The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. Add `--live` when the configured local model server is running to measure real inference, and `--mode fast` or `--mode thinking` to override `[workspace] mode` for a run.
+The release replay runs selected tests across the main workflows. The timing command uses the same workspace agent on a disposable two-file fixture. `python -m tests.evals.coding_agent_eval --mode live` gives the Code mode agent 11 small tasks in temporary folders and checks each result by running it. Add `--live` when the configured local model server is running to measure real inference, and `--mode fast` or `--mode thinking` to override `[workspace] mode` for a run.
 
 ```powershell
 py -3.11 -X utf8 -m tests.workflow_regression --out .jarvis/release.json

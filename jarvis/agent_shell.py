@@ -37,11 +37,16 @@ _HIDDEN_COMMAND_RE = re.compile(r"[(\r\n]")
 
 # Catastrophic or credential-exfiltration commands refused unconditionally.
 _BLOCKED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(?:diskpart|bcdedit|format(?:\.com)?)\b", re.I), "Disk/boot administration commands are blocked."),
-    (re.compile(r"\b(?:shutdown|restart-computer|stop-computer)\b", re.I), "System power commands are blocked."),
+    # "format" only with a drive, so formatters such as "ruff format" and options such as --format still run.
+    (re.compile(r"\b(?:diskpart|bcdedit|format-volume|clear-disk|initialize-disk|remove-partition)\b"
+                r"|(?<![\w-])format(?:\.com|\.exe)?\s+(?:/\S+\s+)*[\"']?[a-z]:(?![\\/]\w\w)", re.I),
+     "Disk/boot administration commands are blocked."),
+    (re.compile(r"(?:^|[;&|({\n\"']|\s/c|-command)\s*shutdown(?:\.exe)?\s+[-/]"
+                r"|\b(?:restart-computer|stop-computer)\b", re.I), "System power commands are blocked."),
     (re.compile(r"\breg(?:\.exe)?\s+delete\b", re.I), "Registry deletion commands are blocked."),
     (re.compile(r"\bcipher\s+/w\b", re.I), "Disk wipe commands are blocked."),
-    (re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|~|\$home|c:[\\/])\s*$", re.I), "Recursive root deletion is blocked."),
+    (re.compile(r"\brm\s+(?=(?:-\S+\s+)*-\S*r)(?:-\S+\s+)+(?:/|~|\$home|[a-z]:[\\/]?)\*?\s*$", re.I),
+     "Recursive root deletion is blocked."),
     (re.compile(r"\b(?:del|erase|rd|rmdir)\b.*\b[a-z]:[\\/]\s*$", re.I), "Drive-root deletion is blocked."),
     (re.compile(r"\bremove-item\b.*-recurse.*\b(?:[a-z]:[\\/]\s*$|/|~)", re.I), "Recursive root deletion is blocked."),
     (re.compile(r"(?:bridge-auth|credentials)\.dpapi|\bCryptUnprotectData\b|\bmimikatz\b", re.I), "Credential store access is blocked."),

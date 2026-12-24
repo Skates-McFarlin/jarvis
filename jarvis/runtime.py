@@ -72,6 +72,18 @@ def merge_consecutive_user(messages):
     return merged
 
 
+def tool_fragment_size(fragment):
+    """Bytes of the name and arguments in one streamed piece of a tool call.
+
+    A server sends about one token per piece, so counting its JSON wrapper would refuse calls of a few KB.
+    """
+    function = fragment.get("function") if isinstance(fragment, dict) else None
+    if not isinstance(function, dict):
+        return len(json.dumps(fragment))
+    return 1 + sum(len(value.encode("utf-8")) if isinstance(value, str) else len(json.dumps(value))
+                   for value in function.values())
+
+
 class InterruptibleReader(io.RawIOBase):
     """Poll between socket reads so cancellation works during Windows header reads."""
 
@@ -184,6 +196,23 @@ def turn_time_limit(seconds):
         yield
     finally:
         _TURN_DEADLINE.reset(token)
+
+
+# Seconds one model request may take, when the caller allows more than the configured time.
+_REQUEST_SECONDS: contextvars.ContextVar[float | None] = contextvars.ContextVar("jarvis_request_seconds", default=None)
+
+
+@contextmanager
+def request_time_limit(seconds):
+    """Allow each model request in this block up to *seconds*, for replies longer than a chat answer.
+
+    It never shortens the configured time, and a turn limit still applies.
+    """
+    token = _REQUEST_SECONDS.set(float(seconds))
+    try:
+        yield
+    finally:
+        _REQUEST_SECONDS.reset(token)
 
 
 @contextmanager
@@ -468,6 +497,7 @@ class Runtime:
     def _exchange(self, path, body, on_text, cancel_after_first, tools, envelope, cancel, private_image):
         events = queue.Queue()
         stop = threading.Event()
+        allowed = max(self.timeout, _REQUEST_SECONDS.get() or 0)
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(4, self.timeout))
         connection.response_class = lambda sock, *args, **kwargs: http.client.HTTPResponse(
             ResponseSocket(sock, stop), *args, **kwargs,
@@ -481,7 +511,7 @@ class Runtime:
                 connection.connect()
                 if stop.is_set():
                     return
-                connection.sock.settimeout(self.timeout)
+                connection.sock.settimeout(allowed)
                 connection.request("POST", path, json.dumps(body),
                                    {"Content-Type": "application/json", **self.auth_headers()})
                 with connection.getresponse() as response:
@@ -507,8 +537,8 @@ class Runtime:
         chunks = []
         reasoning_chunks = []
         proposal_size = 0
-        deadline = started + self.timeout
-        expired = f"Model request exceeded the {self.timeout:g}s deadline."
+        deadline = started + allowed
+        expired = f"Model request exceeded the {allowed:g}s deadline."
         turn = _TURN_DEADLINE.get()
         if turn is not None and turn[0] < deadline:
             deadline = turn[0]
@@ -551,7 +581,7 @@ class Runtime:
                 elif kind == "tool":
                     if tools is None or result.finish_reason is not None:
                         raise JarvisError("Model stream returned an unexpected tool fragment.")
-                    proposal_size += len(json.dumps(data))
+                    proposal_size += tool_fragment_size(data)
                     if proposal_size > 65536:
                         raise JarvisError("Model tool proposal exceeded the byte limit.")
                     result.tool_calls.append(data)

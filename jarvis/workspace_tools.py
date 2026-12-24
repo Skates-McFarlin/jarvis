@@ -347,6 +347,18 @@ class WorkspaceToolExecutor:
         created = Create(name, encoded)
         return created, created.diff()
 
+    def preview_append(self, path: str, content: str) -> tuple[Create | Edit, str]:
+        """Add text to the end of a file that was read or written in this session."""
+        name = rel(path)
+        if not content:
+            raise ToolError("patch_rejected", f"There is no text to add to {name}.")
+        if not self.folder.target(name).exists():
+            raise ToolError("not_found", f"{name} does not exist yet. Create it with write_file first.")
+        text = decode(self.folder.read(name)).replace("\r\n", "\n")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        return self.preview_write(name, text + content)
+
     def apply_write(self, op: Create | Edit) -> dict[str, Any]:
         if isinstance(op, Edit):
             result = self.apply_edit(op)

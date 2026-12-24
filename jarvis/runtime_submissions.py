@@ -462,6 +462,8 @@ class _RuntimeSubmissionsMixin:
                         emitter.tool_progress("stop_hooks", "step", "done" if ev.get("verified") else "failed",
                                               f"Project checks {verdict}: {names}"[:200],
                                               tool_call_id=f"{tool_call_id}:{steps}")
+                    elif kind == "compacted":
+                        emitter.phase_changed("Summarised the earlier session", tool_call_id=tool_call_id)
                     elif kind == "steered":
                         emitter.phase_changed("Applied user redirect", tool_call_id=tool_call_id)
 
