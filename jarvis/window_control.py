@@ -1,4 +1,7 @@
-"""Open apps from the Start menu, and switch, minimize, maximize or restore windows. Nothing here closes anything."""
+"""Open apps from the Start menu, and switch, minimize, maximize or restore windows, or ask them to close.
+
+The voice commands never close anything. The chat does, after the user approves. See pc_apps.py.
+"""
 
 import ctypes as ct
 import json
@@ -7,6 +10,7 @@ import re
 import subprocess
 import time
 from ctypes import wintypes as w
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
@@ -98,6 +102,16 @@ def start_apps():
             if not NOT_APPS.search(row["Name"]) and not NOT_APP_IDS.search(row["AppID"])}
 
 
+@dataclass(frozen=True)
+class OpenWindow:
+    handle: int
+    process: int
+    program: str
+    app: str
+    title: str
+    state: str  # "in front", "open", "maximized" or "minimized"
+
+
 class WindowControl:
     def __init__(self, list_apps=start_apps):
         self.list_apps = list_apps
@@ -142,6 +156,7 @@ class WindowControl:
             user.GetWindowLongW.argtypes, user.GetWindowLongW.restype = (w.HWND, ct.c_int), w.LONG
             user.FindWindowW.argtypes, user.FindWindowW.restype = (w.LPCWSTR, w.LPCWSTR), w.HWND
             user.PostMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+            user.IsWindow.argtypes = (w.HWND,)
             self.desktop = desktop
         return self.desktop
 
@@ -170,6 +185,14 @@ class WindowControl:
         wanted = short(spoken)
         if not wanted:
             return None
+        for handle, title, process in self._app_windows():
+            # Apps put their own name last in the title (multi-profile browsers may append a profile segment).
+            if wanted in window_app_candidates(title, self._program(process)):
+                return handle
+        return None
+
+    def _app_windows(self):
+        """Yield (handle, title, process) of the windows a person would call open, topmost first."""
         desktop = self._desktop()
         for handle in desktop.windows():
             cloaked, process, kind = w.DWORD(), w.DWORD(), ct.create_unicode_buffer(64)
@@ -182,10 +205,34 @@ class WindowControl:
                     or desktop.user.GetWindowLongW(handle, -20) & 0x80):  # WS_EX_TOOLWINDOW
                 continue
             desktop.user.GetWindowThreadProcessId(handle, ct.byref(process))
-            # Apps put their own name last in the title (multi-profile browsers may append a profile segment).
-            if wanted in window_app_candidates(title, self._program(process.value)):
-                return handle
-        return None
+            yield handle, title, process.value
+
+    def open_windows(self):
+        """Every open app window except Jarvis's own, topmost first."""
+        user, front, found = self._desktop().user, self._desktop().user.GetForegroundWindow(), []
+        for handle, title, process in self._app_windows():
+            if process == os.getpid():
+                continue
+            program = self._program(process)
+            # Store apps all run in one host program, so only the title names them.
+            host = program.casefold() in {"applicationframehost", ""}
+            app = re.split(r"\s[-–—]\s", title)[-1].strip() if host else program
+            state = ("minimized" if user.IsIconic(handle) else "in front" if handle == front
+                     else "maximized" if user.IsZoomed(handle) else "open")
+            found.append(OpenWindow(handle, process, program, app, title, state))
+        return found
+
+    def owner(self, handle):
+        """The process of a window, or 0 when the window is gone."""
+        user, process = self._desktop().user, w.DWORD()
+        if not user.IsWindow(handle) or not user.IsWindowVisible(handle):
+            return 0
+        user.GetWindowThreadProcessId(handle, ct.byref(process))
+        return process.value
+
+    def ask_to_close(self, handle):
+        """Do what the X button does. The app may ask to save first. Returns whether Windows passed it on."""
+        return bool(self._desktop().user.PostMessageW(handle, 0x0010, 0, 0))  # WM_CLOSE
 
     @staticmethod
     def _until(check):

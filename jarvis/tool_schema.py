@@ -193,6 +193,16 @@ class UndoFileChanges(Strict):
     pass
 
 
+class ListWindows(Strict):
+    pass
+
+
+class ControlApp(Strict):
+    action: Literal["open", "switch", "close", "minimize", "maximize", "restore"]
+    app: str = Field(min_length=1, max_length=200)
+    title: str = Field(default="", max_length=300)
+
+
 class WorkspaceList(Strict):
     path: Location = "."
 
@@ -352,7 +362,7 @@ class ToolSpec:
 # Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
 READ_ONLY_TOOLS = frozenset({
     "file_read", "draft_read", "clipboard_read", "mcp_read", "mcp_list_tools", "email_search", "email_read", "web_search",
-    "pc_info", "knowledge_search", "find_files", "read_document", "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
+    "pc_info", "knowledge_search", "find_files", "read_document", "list_windows", "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
 })
 
 MAIL_QUERY_HELP = (
@@ -450,6 +460,8 @@ TOOLS = {
                              managed=True),
     "undo_file_changes": ToolSpec(UndoFileChanges, "Take back the last file changes after approval.", writes=True,
                                   managed=True),
+    "list_windows": ToolSpec(ListWindows, "List the open app windows.", managed=True),
+    "control_app": ToolSpec(ControlApp, "Open, switch to, arrange or close an app.", writes=True, managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
     "workspace_search": ToolSpec(WorkspaceSearch, "Find text in project source, ignoring case. query is literal "
                                  "unless regex is true (Python re, matched per line). glob limits file names, "

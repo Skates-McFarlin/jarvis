@@ -614,7 +614,7 @@ class RuntimeController(_RuntimeSubmissionsMixin):
                 content=request.content, task_id=task_id, durable=durable, cancel=request.cancel,
                 # The note opens the card's list. A yes to file changes must never be given to a folded one.
                 tool_call_id=tool_call_id, gate_notes=(UNTRUSTED_NOTE,) if request.sources or request.tool in {
-                    "change_files", "undo_file_changes"} else (),
+                    "change_files", "undo_file_changes", "control_app"} else (),
                 artifact=request.artifact, withdraw=request.withdraw, always_rule=request.rule,
             )
             if decision.approved:

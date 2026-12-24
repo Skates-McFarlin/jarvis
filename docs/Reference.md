@@ -170,6 +170,7 @@ With a model that uses the **Expanded** harness, such as Qwen 4 35B, the model d
 | `knowledge_search` | Searches your [Knowledge](#knowledge-panel) folders. |
 | `find_files`, `read_document` | Find and read files in [your folders](#your-files-and-folders). |
 | `change_files`, `undo_file_changes` | Move, copy, rename, delete or create files there, and take that back. Always asks. |
+| `list_windows`, `control_app` | See your open windows, and open, switch to, arrange or close [apps](#windows-apps). |
 | File, draft and email tools | The tools of the same name above. |
 
 The model only chooses. These limits stay in Jarvis's own code:
@@ -204,6 +205,24 @@ folders = ["Desktop", "Documents", "Downloads", "D:/Photos"]
 Off limits, also with your approval: Jarvis's own folder, everything outside the listed folders, those folders themselves, hidden and system files, and links to other places. Jarvis does not open files that look like keys or passwords. Reading an online-only OneDrive file downloads it.
 
 The names and text of your files go only to the model on this computer. After Jarvis read them, it asks before a web search that could contain something from them. The record of changes for undo is `.jarvis/file-changes.jsonl`. `python -m tests.evals.pc_files_eval` tries 14 requests in a temporary folder.
+
+### Windows apps
+
+Ask for things such as "Open Spotify", "Switch to Notepad", "Minimize Chrome" or "Close the recipes window". Jarvis finds installed apps by their Start menu name and suggests similar names when none fits.
+
+| Action | Asks first? |
+| --- | --- |
+| Open | Only when your message does not itself ask to open that app |
+| Switch, minimize, maximize, restore | No |
+| Close | Always. The card lists every window that would close. |
+
+- Closing works like the X button, so an app can still ask you to save. Jarvis never forces an app to close, and says when a window is still open.
+- "Close Chrome" means all its windows. Name one by words from its title to close only that one.
+- Jarvis leaves its own windows alone. Windows does not let it close apps that run as administrator.
+- Jarvis cannot click or type inside apps, or change Windows settings.
+- Window titles can name people, files and pages, so Jarvis asks before a web search that could contain one.
+
+[Plan mode](#plan-mode) allows only looking. To turn all of this off, set `enabled = false` under `[apps]` in the configuration file. [Voice commands](#quick-commands) have their own rules and never close anything.
 
 ### Replies without tools
 

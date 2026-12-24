@@ -16,7 +16,7 @@ from jarvis.runtime import Result
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns, WebTurn
 from jarvis.web_search import source_id
-from tests.evals.chat_tools_eval import StandInMail, StandInWeb
+from tests.evals.chat_tools_eval import StandInMail, StandInWeb, StandInWindows
 from tests.test_honesty_and_safety import AgentCase, Scripted, call, say
 
 PAGE = "https://reference.example.org/answer"
@@ -43,6 +43,8 @@ class LoopCase(AgentCase):
 
         self.runtime.generate = keep_tools
         self.task = self.state.create("admin", "Goal")
+        self.windows = StandInWindows()
+        self.enterContext(patch("jarvis.pc_apps.shared_control", lambda: self.windows))
         self.enterContext(patch("jarvis.tool_flow.FastmailMcpClient.from_config",
                                 lambda _config: StandInMail() if mail else None))
         return Turns(self.config, self.state, self.runtime, web=self.web)
@@ -282,6 +284,91 @@ class FileTests(LoopCase):
         self.assertEqual((self.web.queries, self.used()), ([], ["find_files"]))
 
 
+class AppTests(LoopCase):
+    def use(self, text, *calls, answer=False, **options):
+        turns = self.chat(*calls, say("Done."), **options)
+        self.ask(turns, text, answer=answer)
+        return json.dumps(self.runtime.seen[-1][-1])
+
+    def test_an_app_the_user_names_opens_at_once(self):
+        self.use("Open the calculator", call("control_app", action="open", app="Calculator"))
+        self.assertEqual((self.windows.did, self.asked), ([("open", "Calculator")], []))
+
+    def test_an_app_the_user_did_not_name_asks_first(self):
+        for text in ("I need to do some sums", "What does the calculator in my drawer cost?"):
+            with self.subTest(text=text):
+                self.asked.clear()
+                seen = self.use(text, call("control_app", action="open", app="Calculator"))
+                self.assertEqual((self.windows.did, len(self.asked)), ([], 1))
+                self.assertIn("confirmation_denied", seen)
+
+    def test_closing_always_asks_and_lists_every_window(self):
+        self.use("Close Chrome", call("control_app", action="close", app="Chrome"))
+        self.assertEqual(self.windows.did, [])
+        for title in ("News - Google Chrome", "Recipes - Google Chrome"):
+            self.assertIn(title, self.asked[0].details)
+        self.assertNotIn("Notepad", self.asked[0].details)
+        self.use("Close Chrome", call("control_app", action="close", app="Chrome"), answer=True)
+        self.assertEqual(len(self.windows.did), 2)
+
+    def test_one_window_can_be_closed_by_its_title(self):
+        self.use("Close the recipes", call("control_app", action="close", app="Google Chrome", title="Recipes"), answer=True)
+        self.assertEqual(self.windows.did, [("close", "Recipes - Google Chrome")])
+
+    def test_a_window_that_asks_to_save_is_reported_as_open(self):
+        with patch.object(StandInWindows, "ask_to_close", return_value=True), patch("jarvis.pc_apps.CLOSE_SECONDS", 0.05):
+            seen = self.use("Close Notepad", call("control_app", action="close", app="Notepad"), answer=True)
+        self.assertIn("still_open", seen)
+        self.assertIn("never forces", seen)
+
+    def test_a_window_that_was_replaced_after_the_yes_is_left_alone(self):
+        def swap(request):
+            self.windows.owner = lambda handle: 99
+            return True
+
+        turns = self.chat(call("control_app", action="close", app="Notepad"), say("Done."))
+        self.ask(turns, "Close Notepad", confirm=swap)
+        self.assertEqual(self.windows.did, [])
+
+    def test_switching_does_not_ask(self):
+        self.use("Go to my shopping list", call("control_app", action="switch", app="Notepad"))
+        self.assertEqual((self.windows.did, self.asked), ([("switch", "shopping.txt - Notepad")], []))
+
+    def test_an_app_without_a_window_is_not_said_to_be_open(self):
+        with patch.object(StandInWindows, "open_app"), patch("jarvis.pc_apps.OPEN_SECONDS", 0.05):
+            seen = self.use("Open Paint", call("control_app", action="open", app="Paint"))
+        self.assertIn("Do not say that it is open", seen)
+
+    def test_unknown_apps_and_closed_apps_are_explained(self):
+        self.assertIn("Similar apps: Calculator", self.use(
+            "Open the calculater", call("control_app", action="open", app="Calculater")))
+        self.assertIn("has no open window", self.use("Close Paint", call("control_app", action="close", app="Paint")))
+
+    def test_window_titles_do_not_leave_without_asking(self):
+        self.use("What am I looking at?", call("list_windows"), call("web_search", query="shopping recipes"))
+        self.assertEqual((self.web.queries, [request.tool for request in self.asked]), ([], ["web_search"]))
+
+    def test_plan_mode_and_settings_take_the_control_away(self):
+        turns = self.chat(say('{"action": "answer", "arguments": {}}'), say("No."))
+        self.state.set_plan_mode(self.task, True)
+        self.ask(turns, "Close Chrome")
+        self.assertIn("list_windows", self.tools_seen[-1])
+        self.assertNotIn("control_app", self.tools_seen[-1])
+        self.use("Close Chrome", apps={"enabled": False})
+        self.assertNotIn("list_windows", self.tools_seen[-1])
+
+    def test_a_resumed_close_still_asks(self):
+        from jarvis.run_store import LocalSteps
+
+        turns, run = self.chat(call("control_app", action="close", app="Notepad")), LocalSteps()
+        with self.assertRaises(ApprovalPending):
+            self.ask(turns, "Close Notepad", run=run,
+                     confirm=lambda _request: (_ for _ in ()).throw(ApprovalPending("r1", "Close Notepad")))
+        with self.assertRaises(ToolError):
+            self.ask(turns, "Close Notepad", run=run)
+        self.assertEqual(self.windows.did, [])
+
+
 def _stop_after_first_change():
     from jarvis.pc_files import PcFiles
 
@@ -307,6 +394,12 @@ class HonestyTests(LoopCase):
     def test_a_repeated_claim_is_corrected(self):
         turns = self.chat(*[say("I searched the web and found nothing.")] * 2)
         self.assertTrue(self.ask(turns, "Is the iPhone 18 out yet?").text.startswith("No web search ran"))
+
+    def test_a_real_mail_search_is_not_taken_for_a_web_search(self):
+        turns = self.chat(call("email_search", query="plumber"), say("I searched your inbox. He wrote on Tuesday."), mail=True)
+        self.assertEqual(self.ask(turns, "Did the plumber email me?").text, "I searched your inbox. He wrote on Tuesday.")
+        turns = self.chat(call("email_search", query="plumber"), *[say("I searched the web for him too.")] * 2, mail=True)
+        self.assertTrue(self.ask(turns, "Did the plumber email me?").text.startswith("No web search ran"))
 
     def test_a_claimed_action_is_sent_back(self):
         turns = self.chat(say("Done! I've set a reminder for 9 am."), say("I can't set reminders."))

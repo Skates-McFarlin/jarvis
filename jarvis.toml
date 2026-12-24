@@ -46,6 +46,9 @@ allowed_origins = []  # Add strict local origins like "http://127.0.0.1:3000" on
 enabled = true  # Lets the chat find and read files in these folders. Every change to a file asks you first.
 folders = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"]  # Or full paths, such as "D:/Photos".
 
+[apps]
+enabled = true  # Lets the chat see, open, switch and close apps. Closing always asks you first.
+
 [search]
 provider = "auto"  # Brave if a key is set, otherwise Exa without a key.
 automatic = true

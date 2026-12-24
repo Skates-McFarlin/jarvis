@@ -127,7 +127,10 @@ def test_every_writing_tool_is_refused_in_plan_mode(planning):
         with pytest.raises(ToolError) as caught:
             planning.flow.change_files(planning.flow.attempt(planning.task, "native"), name, "{}", "")
         assert caught.value.code == "plan_mode"
-    elsewhere = {"workspace_plan", "workspace_check", "mcp_call"} | file_tools
+    with pytest.raises(ToolError) as caught:
+        planning.flow.control_app(planning.flow.attempt(planning.task, "native"), "{}", "")
+    assert caught.value.code == "plan_mode"
+    elsewhere = {"workspace_plan", "workspace_check", "mcp_call", "control_app"} | file_tools
     assert {name for name in TOOLS if name not in READ_ONLY_TOOLS | elsewhere} == set(calls)
     for name, arguments in calls.items():
         with pytest.raises(ToolError) as caught:

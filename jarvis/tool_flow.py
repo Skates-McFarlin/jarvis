@@ -58,6 +58,7 @@ from .steering import Redirected, needs_new_turn, with_steering
 from .taint import Approval, ConfirmRequest, Taint, describe, preview
 from .time_utils import today_note
 from .tool_execution import _ToolExecutionMixin
+from .pc_apps import PcApps
 from .pc_files import PcFiles
 from .tool_io import scoped_parts
 from .tool_models import (
@@ -80,6 +81,7 @@ from .tool_models import (
     provided_intent,
 )
 from .tool_multi_step import _ToolMultiStepMixin
+from .tool_repair import heal_arguments
 from .tool_schema import (
     READ_ONLY_TOOLS,
     TOOLS,
@@ -166,6 +168,56 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
     def files(self):
         """The user's own folders, for the chat's file tools."""
         return PcFiles(self.config)
+
+    @cached_property
+    def apps(self):
+        """The Windows apps, for the chat's app tools."""
+        return PcApps()
+
+    def apps_allowed(self, role, name):
+        """Whether this role may use an app tool in this chat now."""
+        return (os.name == "nt" and self.config.apps.get("enabled", True)
+                and (role not in self.roles or name in self.roles[role]) and (self.only is None or name in self.only))
+
+    def control_app(self, attempt, raw, text, cancel=None):
+        """Open, arrange or close an app. Returns the outcome and a receipt.
+
+        Closing always asks. Opening asks unless the user's own message names the app and asks to open it. Switching
+        and arranging lose nothing, so they do not ask.
+        """
+        name = "control_app"
+        self.restrict(attempt.task["id"])
+        if self.only is not None:
+            raise plan_mode_error()
+        if not self.apps_allowed(attempt.task["role"], name):
+            raise ToolError("permission_denied", "Controlling apps is turned off for this chat.")
+        args = heal_arguments(name, raw)[0]
+        if args.action == "open":
+            app = self.apps.installed(args.app)
+            if not self.apps.named_by_user(app[0], text):
+                self.confirm_write(attempt, name, f"Open {app[0]}", f"Open the app {app[0]}", cancel, always=True)
+            outcome = self.apps.open(app, cancel)
+            message = f"Opened {app[0]}." if "opened" in outcome else f"Started {app[0]}. No window has appeared yet."
+        elif args.action == "close":
+            windows = self.apps.matching(args.app, args.title)
+            count = f"{len(windows)} windows" if len(windows) > 1 else windows[0].title
+            self.confirm_write(
+                attempt, name, f"Close {count}", "Close:\n" + "\n".join(f"- {item.title}  ({item.app})" for item in windows)
+                + "\n\nAn app can still ask to save. A browser closes all tabs of the window.", cancel, always=True)
+            outcome = self.apps.close(windows, cancel)
+            parts = [f"Closed {', '.join(outcome['closed'])}." if outcome["closed"] else "",
+                     f"Still open: {', '.join(outcome['still_open'])}. {outcome['note']}" if "still_open" in outcome else "",
+                     f"Not closed: {', '.join(outcome['refused'])}. {outcome['refused_note']}" if "refused" in outcome else ""]
+            message = " ".join(filter(None, parts))
+        else:
+            window = self.apps.matching(args.app, args.title)[0]
+            outcome = self.apps.arrange(window, args.action)
+            message = {"switch": "Switched to", "minimize": "Minimized", "maximize": "Maximized",
+                       "restore": "Restored"}[args.action] + f" {window.title}."
+        attempt.taint.approved = False  # The yes covered this action only.
+        whole = not {"started", "still_open", "refused"} & set(outcome)
+        return outcome, Receipt("ok" if whole else "partial", name, summary=f"{args.action} {args.app}: "
+                                + ("done" if whole else "not fully done"), message=message)
 
     def files_allowed(self, role, name):
         """Whether this role may use a file tool in this chat now."""
@@ -469,6 +521,9 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
         names = (call["name"],)
         attempt = self.guided(attempt, names, call["target"])
         self.log(attempt, "route", names, "resumed")
+        if names[0] == "control_app":
+            return self.finish(attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, lambda: (
+                self.control_app(attempt, call["raw"], text, cancel)[1], call["id"], call["raw"]))
         if names[0] in {"change_files", "undo_file_changes"}:
             return self.finish(attempt, text, mode, names, on_text, parent_turn_id, cancel, on_budget, lambda: (
                 self.change_files(attempt, names[0], call["raw"], text, cancel)[1], call["id"], call["raw"]))

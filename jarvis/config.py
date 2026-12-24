@@ -173,6 +173,7 @@ class Config:
     harness_override: HarnessOverride = "auto"
     lora: dict = field(default_factory=dict)
     files: dict = field(default_factory=dict)
+    apps: dict = field(default_factory=dict)
 
     @property
     def active_harness_tier(self) -> HarnessTier:
@@ -244,6 +245,7 @@ class Config:
             harness_override=str(scope.get("harness_override", "auto")).strip().lower(),
             lora=local.get("lora", {}),
             files=local.get("files", {}),
+            apps=local.get("apps", {}),
         )
         if config.harness_override not in VALID_HARNESS_OVERRIDES:
             raise JarvisError('Set [local] harness_override to "auto", "compact", or "expanded" in TOML.')
@@ -361,6 +363,9 @@ class Config:
                 or not isinstance(config.files.get("folders", []), list)
                 or not all(isinstance(item, str) and item.strip() for item in config.files.get("folders", []))):
             raise JarvisError("Under [files] in TOML, set enabled to true or false and folders to a list of folders.")
+        if (not isinstance(config.apps, dict) or set(config.apps) - {"enabled"}
+                or not isinstance(config.apps.get("enabled", True), bool)):
+            raise JarvisError("Under [apps] in TOML, set only enabled, to true or false.")
         validate_config(config.hooks)
         validate_mcp_config(config.tools, config.config_dir)
         if any(mode.max_tokens <= 0 or mode.max_tokens >= config.context for mode in config.modes.values()):

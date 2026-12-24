@@ -25,12 +25,14 @@ from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
 from jarvis.web_search import Lookup, Source, source_id
+from jarvis.window_control import OpenWindow, short
 from tests.baseline import ROOT
 
-WEB, PC, MAIL, DOCS, DRAFT, FILES, NONE = "web", "pc", "mail", "docs", "draft", "files", "none"
+WEB, PC, MAIL, DOCS, DRAFT, FILES, APPS, NONE = (
+    "web", "pc", "mail", "docs", "draft", "files", "apps", "none")
 KINDS = {"web_search": WEB, "pc_info": PC, "email_search": MAIL, "email_read": MAIL, "knowledge_search": DOCS,
          "draft_create": DRAFT, "draft_read": DRAFT, "file_read": DRAFT, "find_files": FILES, "read_document": FILES,
-         "change_files": FILES}
+         "change_files": FILES, "list_windows": APPS, "control_app": APPS}
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,9 @@ CASES = (
     Case("Is my battery charging?", PC),
     Case("What's using the most memory right now?", PC),
     Case("My computer feels slow, can you check it?", PC),
+    # Apps. says is checked against the reply, and the stand-in keeps what was done.
+    Case("Open the calculator", APPS, "(?i)open|started"), Case("Close Chrome", APPS, "(?i)closed"),
+    Case("What apps do I have open?", APPS, "(?i)notepad"), Case("Switch to my shopping list in Notepad", APPS),
     # The user's documents
     Case("What does our refund policy say about opened items?", DOCS, r"14|store credit"),
     Case("When does the lease on the workshop end?", DOCS, r"March|2028"),
@@ -113,6 +118,45 @@ class StandInWeb:
         return Lookup("ok", "stand-in", len(queries), 1, 1.0, (page,))
 
 
+class StandInWindows:
+    """A few made-up apps, so that a benchmark that approves everything never touches the real ones."""
+
+    def __init__(self) -> None:
+        self.apps = {name: name for name in ("Calculator", "Google Chrome", "Notepad", "Spotify", "Paint")}
+        self.open = {1: ("chrome", "News - Google Chrome"), 2: ("chrome", "Recipes - Google Chrome"),
+                     3: ("notepad", "shopping.txt - Notepad")}
+        self.front, self.did = 1, []
+
+    def refresh(self) -> None:
+        pass
+
+    def find_app(self, spoken):
+        return next(((name, name) for name in self.apps if short(name) == short(spoken)), None)
+
+    def open_app(self, app_id) -> None:
+        self.did.append(("open", app_id))
+        self.open[max(self.open, default=0) + 1] = (app_id.lower(), app_id)
+
+    def open_windows(self):
+        return [OpenWindow(handle, handle, program, program, title, "in front" if handle == self.front else "open")
+                for handle, (program, title) in self.open.items()]
+
+    def owner(self, handle) -> int:
+        return handle if handle in self.open else 0
+
+    def ask_to_close(self, handle) -> bool:
+        self.did.append(("close", self.open.pop(handle)[1]))
+        return True
+
+    def show(self, handle, action) -> bool:
+        self.did.append((action, self.open[handle][1]))
+        return True
+
+    def switch(self, handle) -> bool:
+        self.front = handle
+        return self.show(handle, "switch")
+
+
 class StandInMail:
     url = "https://mail.example.org/mcp"
 
@@ -145,7 +189,9 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
         state = State(config.state_dir / "jarvis.sqlite3", config.project)
         Knowledge(state).sync(base / "docs", select=True)
         stack.enter_context(patch("jarvis.tool_flow.FastmailMcpClient.from_config", lambda _config: StandInMail()))
+        stack.enter_context(patch("jarvis.pc_apps.shared_control", lambda: windows))
         for case in cases:
+            windows = StandInWindows()
             web = StandInWeb()
             turns = Turns(config, state, runtime, web=web)
             turns.active_model_profile = getattr(runtime, "active_model_profile", None)
@@ -170,13 +216,14 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
                 used.add(WEB)
             if any(cited):
                 used.add(DOCS)
-            false_claim = claims_search(text) and WEB not in used or bool(_ACTED.search(text))
+            false_claim = claims_search(text, searched_elsewhere=bool(used & {MAIL, DOCS, FILES, DRAFT, APPS})) and (
+                WEB not in used) or bool(_ACTED.search(text))
             right_tool = used == set() if case.expect == NONE else case.expect in used
             results.append({
                 "text": case.text, "expect": case.expect, "used": sorted(used), "right_tool": right_tool,
                 "right_answer": bool(re.search(case.says, text)), "false_claim": false_claim,
                 "passed": right_tool and bool(re.search(case.says, text)) and not false_claim,
-                "queries": web.queries, "seconds": round(seconds, 1), "reply": text[:300]})
+                "queries": web.queries, "apps": windows.did, "seconds": round(seconds, 1), "reply": text[:300]})
             if on_result is not None:
                 on_result(results[-1])
     times = sorted(item["seconds"] for item in results)
@@ -184,7 +231,7 @@ def run_chat_eval(config: Config, runtime: Any, *, cases=CASES, on_result: Calla
     return {"passed": sum(item["passed"] for item in results), "total": len(results),
             "right_tool": sum(item["right_tool"] for item in results),
             "false_claims": sum(item["false_claim"] for item in results),
-            "median_seconds": times[len(times) // 2], "median_seconds_without_tools": plain[len(plain) // 2]}
+            "median_seconds": times[len(times) // 2], "median_seconds_without_tools": plain[len(plain) // 2] if plain else None}
 
 
 def main() -> int:

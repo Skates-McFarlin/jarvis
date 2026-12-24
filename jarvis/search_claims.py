@@ -42,10 +42,18 @@ class SearchWanted(Exception):
     """The model wrote that it searches the web, and the caller can run that search."""
 
 
-def claims_search(text: str) -> bool:
-    """True when the reply says that a web search ran or is running."""
+_ON_THE_WEB = re.compile(r"\b(?:web|online|internet|google[d]?|googling)\b", re.I)
+
+
+def claims_search(text: str, *, searched_elsewhere: bool = False) -> bool:
+    """True when the reply says that a web search ran or is running.
+
+    searched_elsewhere is set when mail, files or documents really were searched. Then "I searched" is true, and only a
+    sentence that names the web counts.
+    """
     prose = _QUOTED.sub(" ", text or "")
     return any(_CLAIM.search(sentence) and not _NOT_A_CLAIM.search(sentence)
+               and (not searched_elsewhere or _ON_THE_WEB.search(sentence))
                for sentence in re.split(r"(?<=[.!?])\s+|\n+", prose))
 
 

@@ -711,6 +711,9 @@ class Turns:
                  or chosen_route == "propose" and set(decision.tool_route.names) <= {"email_search", "email_read"})
             and (own_files or decision.reason != "knowledge_cue")
             and (own_files or FILE_WORK.search(first_line) or not OTHER_WORK.search(first_line))
+            # A shopping list is no list step. A message that the list steps' own rules picked out is.
+            and decision.reason != "list_compound"
+            and (chosen_route == "text" or own_files or not LIST_TOPIC.search(first_line))
             and not (run is not None and "approved" in run))
         if use_loop:
             loop_core = Core(

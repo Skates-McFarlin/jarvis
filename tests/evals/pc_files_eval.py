@@ -24,7 +24,7 @@ from jarvis.state import State
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns
 from tests.baseline import ROOT
-from tests.evals.chat_tools_eval import StandInWeb
+from tests.evals.chat_tools_eval import StandInWeb, StandInWindows
 
 DAY = 86400
 # name: (text, age in days)
@@ -117,7 +117,8 @@ def run_files_eval(config: Config, runtime: Any, *, cases=CASES, on_result=None)
 
             started = time.monotonic()
             with patch("jarvis.pc_files.recycle", lambda path: shutil.move(path, bin_folder / path.name)), patch(
-                    "jarvis.tool_flow.FastmailMcpClient.from_config", lambda _config: None):
+                    "jarvis.tool_flow.FastmailMcpClient.from_config", lambda _config: None), patch(
+                    "jarvis.pc_apps.shared_control", StandInWindows):
                 try:
                     for text in (*case.before, case.text):
                         reply = turns.ask(task, text, "auto", confirm=confirm)
