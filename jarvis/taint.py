@@ -49,6 +49,8 @@ class Approval:
 class Taint:
     sources: set[str] = field(default_factory=set)
     approved: bool = False
+    # Set when the model, not the user's own words, chose the action. Then every write asks.
+    ask_always: bool = False
     # True once private content was read. It stays true, because an approval covers one action.
     private: bool = field(init=False)
 
@@ -57,7 +59,7 @@ class Taint:
 
     @property
     def blocked(self):
-        return bool(self.sources) and not self.approved
+        return (bool(self.sources) or self.ask_always) and not self.approved
 
     def mark(self, *sources):
         """Record untrusted content. Earlier approval does not cover content read after it."""

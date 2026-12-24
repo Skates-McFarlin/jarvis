@@ -40,7 +40,7 @@ def say(text):
     return Result(text=text, finish_reason="stop")
 
 
-def call(name, **arguments):
+def call(name, /, **arguments):
     return Result(finish_reason="tool_calls", tool_calls=[{
         "index": 0, "id": f"c_{name}", "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)}}])
@@ -108,7 +108,11 @@ class AgentCase(unittest.TestCase):
         self.repo = self.temp / "repo"
         self.repo.mkdir()
         (self.repo / "m.py").write_text("X = 1\n", encoding="utf-8")
-        self.config = replace(Config.load(ROOT / "jarvis.toml"), state_dir=self.temp / "state")
+        config = Config.load(ROOT / "jarvis.toml")
+        # Nothing a test saves may land in the real drafts folder.
+        self.config = replace(config, state_dir=self.temp / "state",
+                              tools=config.tools | {"draft_root": str(self.temp / "drafts")})
+        (self.temp / "drafts").mkdir()
         self.state = State(self.config.state_dir / "jarvis.sqlite3", self.config.project)
         self.asked = []
 

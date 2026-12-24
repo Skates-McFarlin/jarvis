@@ -159,6 +159,30 @@ With a compatible model running, try `ask 1 --text "Read pilot-notes.md and tell
 
 If a tool proposal has a small slip, Jarvis repairs it once in code, without asking the model again, and checks the result against the same strict schema. It repairs a code fence around the JSON, trailing commas, single quotes, unquoted keys, raw line breaks in text, extra closing brackets, and simple type slips such as `"5"` for a number or one address where a list is expected. Anything with more than one reading still fails, including duplicate keys, cut-off text, missing closing brackets, several actions, unknown fields and out-of-range values. A repaired proposal is logged to `tool_events` with code `repaired`. Arguments you pass with `--tool` are never repaired.
 
+### Tools the model chooses
+
+With a model that uses the **Expanded** harness, such as Qwen 4 35B, the model decides for itself whether to use a tool before it answers. It can use up to six steps:
+
+| Tool | What it does |
+| --- | --- |
+| `web_search` | Searches the public web. One search on its own is answered with quotes that Jarvis checks against the pages. |
+| `pc_info` | Reads the Windows version, memory, processor, graphics card (NVIDIA only), disk space, battery and the programs that use the most memory. It changes nothing. |
+| `knowledge_search` | Searches your [Knowledge](#knowledge-panel) folders. |
+| File, draft and email tools | The tools of the same name above. |
+
+The model only chooses. These limits stay in Jarvis's own code:
+
+- Every file or draft the model wants to save asks you first, also in a chat that read nothing from outside.
+- Search terms pass the [privacy checks](#search-privacy-check). When they contain a word that you did not write in this message, Jarvis asks first if that word comes from a saved fact, or if the chat has read your files, documents or mail.
+- Plan mode, `--offline`, "don't search", and the `[search]` settings remove the tools they rule out.
+- A reply that claims a search, or an action such as setting a reminder, that no tool did is sent back once. A search claimed again is shown under a correction. The check looks for common English phrases.
+
+A message that names its tool, such as "Search the web for…", "Read notes.md" or a [list step](#list-steps), still goes straight to it. A message with attached files, the quick overlay and "Hey Jarvis" use no tools. Other models keep the behaviour described next.
+
+The chat history keeps a short note of each tool that ran, and the answer without its links, so a follow-up such as "and tomorrow?" works. `python -m tests.evals.chat_tools_eval` asks 50 everyday questions with a stand-in web and mailbox and checks which tool each one used.
+
+### Replies without tools
+
 Plain chat replies have no tools. If the model still writes tool-call syntax (such as `<function name=...>`), or a `[Jarvis ran ...]` note that only Jarvis writes after a real tool run, Jarvis hides it, retries once with a reminder, and otherwise shows the reply without the markup plus the request to send instead. Each case is logged to `tool_events` with stage `guard`, which diagnostics bundles include.
 
 No web search runs during a plain reply either. The model is told to ask for one when a correct answer needs current public facts, such as prices or results. If it asks, or writes that it searched or is about to, Jarvis runs that search for your message, under the same privacy checks and settings as any automatic search. When it may not search, it asks the model once more, and shows "No web search ran for this reply" if the claim comes back. The check looks for common English phrases, so an unusual wording can pass.
@@ -573,7 +597,7 @@ The classifier was trained on made-up queries. `python -m tests.evals.query_priv
 
 ### Search limits
 
-The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. Web evidence and search turns stay out of saved task history and durable memory. Tool events record route and outcome codes.
+The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. The pages stay out of saved history and durable memory. When the [model chooses tools](#tools-the-model-chooses), the answer is kept for follow-up questions, and otherwise the whole search turn stays out. Tool events record route and outcome codes.
 
 Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. Voice and desktop chat use this same turn entry point.
 

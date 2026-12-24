@@ -2,6 +2,7 @@ from dataclasses import replace
 import json
 
 from .cancellation import check_turn
+from .chat_loop import RULE as CHAT_TOOL_RULE
 from .config import Config, JarvisError, ROLES
 from .errors import (
     RuntimeFailureError,
@@ -48,7 +49,7 @@ from .search_claims import ASK_TO_SEARCH, CLAIM_CORRECTION, NO_SEARCH_RAN, Searc
 from .session_state import draft_root, session_state
 from .state import State, _UNSET
 from .time_utils import now_note
-from .web_route import LOCAL_INTENT
+from .web_route import LOCAL_INTENT, distinct_words
 
 
 def message(role, content):
@@ -156,6 +157,7 @@ class Core:
         # Embeds saved facts for the per-turn lookup. Kept for the life of Core, so a model that failed to load is
         # not tried again on every turn.
         self.fact_embedder = None
+        self.saved_fact_words: set[str] = set()
 
     def _record_recovery(self, event: RuntimeRecoveryEvent, *, task_id: int | None = None, on_event=None) -> None:
         self.last_recovery = event
@@ -212,8 +214,11 @@ class Core:
     def request_context(self, task_id, text, evidence_query=None, *, offline=False, on_evidence=None,
                         parent_turn_id=_UNSET, mode="fast", budget_profile="standard",
                         attachments=(), tool_outputs=(), on_budget=None, context_limit=None,
-                        evidence_hits=None, evidence_roots=None):
-        """Build the messages for one request. context_limit, when given, fits the prompt to a smaller window."""
+                        evidence_hits=None, evidence_roots=None, chat_tools=False):
+        """Build the messages for one request. context_limit, when given, fits the prompt to a smaller window.
+
+        chat_tools is set for the chat's tool loop, whose rules replace those of a reply without tools.
+        """
         if not text.strip():
             raise JarvisError("Provide a nonempty message.")
         _, mode_cfg = self._resolve_runtime_mode(mode)
@@ -223,6 +228,8 @@ class Core:
         if self.fact_embedder is None:
             self.fact_embedder = FastEmbedCpuEmbedder()
         saved = prompt_facts(FactIndex(self.state, embedder=self.fact_embedder).lookup(text))
+        # A search query made from these needs the user's approval. See chat_loop.py.
+        self.saved_fact_words = distinct_words(json.dumps(saved, ensure_ascii=False)) if saved else set()
         has_knowledge = evidence_query is not None
         need_knowledge_lookup = has_knowledge and (
             evidence_hits is None or (on_evidence is not None and evidence_roots is None)
@@ -255,11 +262,11 @@ class Core:
         # reuse the processed history. Anything that depends on this message or this turn goes in a short note
         # just before the current user message, or after it, as the saved facts looked up for it do. (Plain chat
         # never passes tool outputs, so the plain-chat rule does not switch between its turns.)
-        extra_policies: list[str] = [] if tool_outputs else [PLAIN_CHAT_RULE]
+        extra_policies: list[str] = [CHAT_TOOL_RULE] if chat_tools else [] if tool_outputs else [PLAIN_CHAT_RULE]
         turn_notes = [facts] if facts else []
         if self.config.context >= ROOMY_CONTEXT:
             turn_notes.insert(0, now_note())
-            if not (tool_outputs or offline or has_knowledge):
+            if not (tool_outputs or offline or has_knowledge or chat_tools):
                 turn_notes.append(SEARCH_RULE if self.search_claimed is not None else NO_SEARCH_RULE)
         if self.capabilities:
             turn_notes.append(self.capabilities)

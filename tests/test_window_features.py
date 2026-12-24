@@ -43,6 +43,8 @@ def window(qapp, tmp_path):
     box = SimpleNamespace(reply=lambda messages: "Answer to: " + messages[-1]["content"][-40:])
     with fixture_server(lambda messages: box.reply(messages)) as server:
         config = replace(Config.load(Path("jarvis.toml")), state_dir=tmp_path / "state", backend="llama")
+        # Lists that a test saves must not land in the real drafts folder.
+        config = replace(config, tools=config.tools | {"draft_root": str(tmp_path / "drafts")})
         endpoint = replace(config.endpoints["llama"], url=f"http://127.0.0.1:{server.server_port}")
         config = replace(config, endpoints=config.endpoints | {"llama": endpoint})
         ctx = ShellContext.create(config, auto_connect_quit=False)

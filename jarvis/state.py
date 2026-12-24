@@ -714,6 +714,11 @@ class State:
             self._record_branch_turn(db, task_id, int(turn_id), parent_turn_id=parent_turn_id, taint=taint)
             return int(turn_id)
 
+    def attach_links(self, turn_id, links):
+        """Keep the sources of a turn that is already saved, to show them when the chat is opened again."""
+        with self.writing() as db:
+            db.execute("INSERT OR REPLACE INTO desktop_references VALUES(?,?)", (turn_id, json.dumps(links)))
+
     def snapshot(self, task_id, history_limit, *, parent_turn_id=_UNSET):
         with self.transaction("BEGIN") as db:
             return self.request_snapshot(db, task_id, history_limit, parent_turn_id=parent_turn_id)
@@ -747,7 +752,9 @@ class State:
         rows = db.execute(
             f"SELECT id, user_text, final_text FROM turns WHERE task_id=? AND generation=? "
             f"AND id IN ({placeholders}) "
-            f"AND NOT EXISTS (SELECT 1 FROM desktop_references WHERE turn_id=turns.id)",
+            # A turn with links only shows its evidence. One saved with a note of what ran may be built on.
+            f"AND (NOT EXISTS (SELECT 1 FROM desktop_references WHERE turn_id=turns.id) "
+            f"OR EXISTS (SELECT 1 FROM tool_turns WHERE turn_id=turns.id))",
             (task_id, sprint["generation"], *lineage_ids),
         ).fetchall()
         by_id = {int(row["id"]): row for row in rows}

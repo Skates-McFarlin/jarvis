@@ -51,6 +51,13 @@ class WebRoute:
     queries: tuple[str, ...] = ()
 
 
+def distinct_words(text):
+    """The words of a text that say something, for comparing search terms with what they were made from."""
+    from .web_search import STOP_WORDS
+
+    return set(re.findall(r"[^\W_]{3,}", str(text).casefold())) - STOP_WORDS
+
+
 def public_queries(queries):
     result = []
     for candidate in queries:

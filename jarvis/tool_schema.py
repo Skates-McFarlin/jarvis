@@ -160,6 +160,14 @@ class WebLookup(Strict):
     queries: list[Annotated[str, StringConstraints(min_length=1, max_length=600)]] = Field(min_length=1, max_length=4)
 
 
+class PcInfo(Strict):
+    topics: list[str] = Field(default_factory=list, max_length=10)
+
+
+class KnowledgeSearch(Strict):
+    query: str = Field(min_length=1, max_length=600)
+
+
 class WorkspaceList(Strict):
     path: Location = "."
 
@@ -319,7 +327,7 @@ class ToolSpec:
 # Tools that change nothing. Plan mode allows only these, so a new tool stays out until it is listed here.
 READ_ONLY_TOOLS = frozenset({
     "file_read", "draft_read", "clipboard_read", "mcp_read", "mcp_list_tools", "email_search", "email_read", "web_search",
-    "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
+    "pc_info", "knowledge_search", "workspace_list", "workspace_search", "workspace_find", "workspace_read", "workspace_status", "workspace_diff",
 })
 
 MAIL_QUERY_HELP = (
@@ -409,6 +417,8 @@ TOOLS = {
         '        draft_create(f"{row[\'name\']}.md", f"Hi {row[\'name\']}")',
     ),
     "web_search": ToolSpec(WebLookup, "Find and read public web evidence.", managed=True),
+    "pc_info": ToolSpec(PcInfo, "Read facts about this computer.", managed=True),
+    "knowledge_search": ToolSpec(KnowledgeSearch, "Search the user's indexed documents.", managed=True),
     "workspace_list": ToolSpec(WorkspaceList, "List direct children of a project directory.", managed=True),
     "workspace_search": ToolSpec(WorkspaceSearch, "Find text in project source, ignoring case. query is literal "
                                  "unless regex is true (Python re, matched per line). glob limits file names, "

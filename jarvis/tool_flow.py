@@ -414,6 +414,7 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
         call = self.run.get("call")
         attempt = self.attempt(task_id, call["channel"], parent_turn_id=parent_turn_id)
         attempt.taint.mark(*call["taint"])
+        attempt.taint.ask_always = bool(call.get("ask_always"))
         names = (call["name"],)
         attempt = self.guided(attempt, names, call["target"])
         self.log(attempt, "route", names, "resumed")

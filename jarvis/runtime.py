@@ -131,6 +131,8 @@ class Result:
     cancel_close_ms: float | None = None
     tool_calls: list[dict] = field(default_factory=list)
     first_token_logprobs: list[dict] = field(default_factory=list)
+    # The chat turn this reply was saved as, when the tool loop saved it.
+    saved_turn: int | None = None
 
     @property
     def usable(self):

@@ -408,8 +408,7 @@ def expanded_tool_candidates(allowed: Collection[str]) -> tuple[str, ...]:
             for name in allowed
             if name in TOOLS
             and not TOOLS[name].explicit
-            and not name.startswith("workspace_")
-            and name != "web_search"
+            and not TOOLS[name].managed
         )
     )
 

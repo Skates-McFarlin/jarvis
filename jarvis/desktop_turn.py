@@ -191,7 +191,9 @@ class DesktopTurn:
                 self.links.extend(added_web)
                 if self._emitter is not None:
                     self._emitter.evidence_ready(tuple(added_web))
-            if self.links and not self.cancel.is_set():
+            if self.links and (saved_turn := getattr(self.result, "saved_turn", None)) is not None:
+                turns.state.attach_links(saved_turn, serialize_links(self.links))
+            elif self.links and not self.cancel.is_set():
                 saved = (self.result.text if getattr(self.result, "usable", False)
                          else cut_off_text(self.result.text) if getattr(self.result, "cut_off", False)
                          else None)

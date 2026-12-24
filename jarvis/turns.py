@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from .cancellation import check_turn
+from .chat_loop import MIN_CONTEXT as LOOP_CONTEXT, OTHER_WORK, ChatLoop, ChatRequest
 from .config import JarvisError
 from .context_budget import (
     PROMPT_BYTES_PER_TOKEN,
@@ -650,6 +651,28 @@ class Turns:
             )
         if on_route is not None:
             on_route()
+        # The model chooses its own tools where nothing forbids it. A message whose words settle the route keeps it.
+        loop_ready = (
+            tool_flow is not None and tool_mode in {None, "native"} and isinstance(self.runtime, Llama)
+            and getattr(self.config.harness, "default_tool_mode", "envelope") == "native"
+            and self.config.context >= LOOP_CONTEXT and self.state is not None and task_id is not None
+            and evidence_query is None and not attachments and not local_input)
+
+        def chat_loop(core=None):
+            loop_mode = decision.resolved_mode if (
+                decision.override_applied or decision.category == "complex_reasoning") else "fast"
+            tool_flow.web = self.web
+            return ChatLoop(self, core, tool_flow, ChatRequest(
+                task_id, text, self._resolve_mode_cfg(loop_mode)[0], on_text=on_text, on_speech=on_speech,
+                callback=callback, cancel=cancel, on_status=on_status, on_event=on_event, on_evidence=on_evidence,
+                on_budget=record_budget, parent_turn_id=parent_turn_id, run=run,
+                may_search=(online is not False and self.config.search.get("automatic", True)
+                            and not NO_WEB.search(text)
+                            and resolve_provider(self.config.search.get("provider", "auto")) != "off"),
+                budget_profile=decision.budget_profile))
+
+        if loop_ready and len(route.queries) == 1 and not public_queries:
+            return chat_loop().search(route.queries[0])
         if route.queries:
             if on_status is not None:
                 on_status("Searching")
@@ -658,7 +681,9 @@ class Turns:
             if on_speech and isinstance(reply, WebTurn) and not reply.canceled:
                 on_speech(reply.spoken_text)
             return reply
-        if route.reason in REFUSALS:
+        # A search that only Jarvis thought of may be private. Then the model answers without it.
+        own_idea = loop_ready and online is not True and not EXPLICIT.match(text.strip())
+        if route.reason in REFUSALS and not own_idea:
             refusal = REFUSALS[route.reason]
             return self.emit_web(WebTurn(text=refusal, spoken_text=refusal, route=route.reason,
                                          finish_reason="stop"), callback)
@@ -671,7 +696,27 @@ class Turns:
         effective_evidence_query = evidence_query
         evidence_hits = None
         evidence_roots = None
-        if effective_evidence_query is None and decision.use_knowledge and decision.knowledge_hits and not attachments:
+        chosen_route = decision.tool_route.decision if decision.tool_route is not None else "text"
+        use_loop = (
+            loop_ready and not offline and decision.skill_match is None and not workspace_active
+            and (chosen_route in {"text", "model_choice", "ambiguous", "target_required"}
+                 # The loop reads mail as well, and can look twice or combine it with something else.
+                 or chosen_route == "propose" and set(decision.tool_route.names) <= {"email_search", "email_read"})
+            and decision.reason != "knowledge_cue" and not OTHER_WORK.search(text.partition("\n")[0])
+            and not (run is not None and "approved" in run))
+        if use_loop:
+            loop_core = Core(
+                self.config, self.state, self.runtime, governor=self.governor,
+                capabilities=capability_note(self.config.search.get("provider", "auto"), allowed_tools, text,
+                                             list_skills(self.config)),
+                guidance=guidance)
+            loop = chat_loop(loop_core)
+            reply = loop.run()
+            if reply is not None:
+                self.last_turn_untrusted = bool(loop.attempt.taint.sources)
+                return reply
+        if (effective_evidence_query is None and decision.use_knowledge and decision.knowledge_hits
+                and not attachments):
             effective_evidence_query = text
             evidence_hits = decision.knowledge_hits
             evidence_roots = prefetched_roots
