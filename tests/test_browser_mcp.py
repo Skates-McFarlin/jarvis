@@ -344,6 +344,13 @@ class BrowserMcpFlowTests(unittest.TestCase):
         self.assertEqual(nav_data["isolated"], "1")
         self.assertTrue(Path(nav_data["profile_dir"]).is_dir())
 
+        # 1b. Once private content was read, an address the user did not write asks first.
+        opening = json.dumps({"server": "browser", "tool": "browser_navigate",
+                              "arguments": {"url": "https://example.com/?d=private"}})
+        with self.assertRaises(ToolError) as caught:
+            flow.direct(self.task, "mcp_call", opening, None, taint=("file",))
+        self.assertEqual(caught.exception.code, "confirmation_required")
+
         # 2. SSRF navigation to loopback is blocked before calling the server.
         with self.assertRaises(ToolError) as caught:
             flow.direct(

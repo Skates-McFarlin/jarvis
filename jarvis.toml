@@ -19,7 +19,7 @@ clipboard_write = false
 enabled = false
 kind = "browser"
 allow_shims = true
-command = ["npx.cmd", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]
+command = ["npx.cmd", "-y", "@playwright/mcp@0.0.88", "--headless", "--isolated"]
 read_only_tools = [
   "browser_navigate",
   "browser_navigate_back",

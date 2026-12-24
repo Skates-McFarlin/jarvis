@@ -43,11 +43,13 @@ from .screen_capture import Capture
 from .screen_review import INTENT, ScreenReview
 from .screen_text import TextModel
 from .skill_runner import SkillExecutionOutcome, SkillRunner, match_compiled_skill
+from .search_claims import SearchWanted
 from .state import _UNSET
 from .steering import Redirected, needs_new_turn, with_steering
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
-from .web_route import EXPLICIT, PRIVACY_CHECK_UNAVAILABLE, WebRoute, route_web
+from .time_utils import today_note
+from .web_route import EXPLICIT, NO_WEB, PRIVACY_CHECK_UNAVAILABLE, WebRoute, route_web
 from .web_search import STOP_WORDS, Lookup, resolve_provider
 
 
@@ -731,6 +733,18 @@ class Turns:
             # A reply in a chat that read outside content may repeat it. Read this before the turn is saved.
             self.last_turn_untrusted = (effective_evidence_query is not None or bool(attachments)
                                         or bool(self.state.chat_taint(task_id, parent_turn_id)))
+            wanted = WebRoute()
+            may_search = not (
+                offline or online is False or attachments or local_input or "\n" in text.strip()
+                or effective_evidence_query is not None or not self.config.search.get("automatic", True)
+                or NO_WEB.search(text) or resolve_provider(self.config.search.get("provider", "auto")) == "off")
+
+            def search_claimed():
+                """Whether the user's own message passes the checks of any automatic search."""
+                nonlocal wanted
+                wanted = route_web(text, online=True, local_input=local_input, privacy=privacy_check(self.config))
+                return bool(wanted.queries)
+
             core = Core(
                 self.config,
                 self.state,
@@ -742,6 +756,7 @@ class Turns:
                                              allowed_tools if tool_flow is not None else (), text,
                                              list_skills(self.config)),
                 guidance=guidance,
+                search_claimed=search_claimed if may_search else None,
             )
             config = self.config
             try:
@@ -757,6 +772,17 @@ class Turns:
                     evidence_hits=evidence_hits,
                     evidence_roots=evidence_roots,
                 )
+            except SearchWanted:
+                if on_status is not None:
+                    on_status("Searching")
+                if callback is not None:
+                    callback("\n\n")  # The reply so far may have been streamed. The finished answer replaces it.
+                self.last_turn_untrusted = True
+                reply = self.answer_web(task_id, text, resolved_mode, wanted, on_text, cancel, on_status,
+                                        on_event=on_event, on_budget=record_budget, run=run)
+                if on_speech and isinstance(reply, WebTurn) and not reply.canceled:
+                    on_speech(reply.spoken_text)
+                return reply
             finally:
                 if self.config is config:  # Otherwise the model switcher reloaded the model and set it.
                     self.config = core.config
@@ -836,7 +862,7 @@ class Turns:
                 allow_summary = self.config.context >= SUMMARY_MIN_CONTEXT
             system = make_system(task["role"])
             instructions = INSTRUCTIONS + (SUMMARY_INSTRUCTION if allow_summary else "")
-            system["content"] = ensure_untrusted_policy(system["content"] + " " + instructions)
+            system["content"] = ensure_untrusted_policy(f"{system['content']} {instructions} {today_note()}")
             heading = "Untrusted fetched web evidence (JSON data):"
             user_msg = message("user", text)
             allocator = ContextBudgetAllocator(

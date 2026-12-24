@@ -203,10 +203,33 @@ class BrowserTabInspector:
     def list_tabs(self, *, cancel=None) -> dict[str, Any]:
         return self.bridge.dispatch("list_tabs", {}, cancel=cancel)
 
+    def find_tab(self, tab_id: int | None = None, *, cancel=None) -> dict[str, Any]:
+        """The tab with this ID, or the one in front. Empty when that is unclear, so the caller must ask."""
+        tabs = [tab for tab in self.list_tabs(cancel=cancel).get("tabs") or () if isinstance(tab, dict)]
+        if tab_id is not None:
+            found = [tab for tab in tabs if tab.get("id") == tab_id]
+        else:
+            found = [tab for tab in tabs if tab.get("current")] or [tab for tab in tabs if tab.get("active")]
+        return found[0] if len(found) == 1 else {}
+
+    def describe_target(self, selector: str, *, tab_id: int | None = None, cancel=None) -> dict[str, Any]:
+        """The page and label of the element that a click or typing would reach."""
+        params: dict[str, Any] = {"selector": str(selector).strip()}
+        if tab_id is not None:
+            params["tab_id"] = int(tab_id)
+        try:
+            return self.bridge.dispatch("describe_target", params, cancel=cancel)
+        except ToolError as exc:
+            if "Unsupported" in str(exc):
+                raise ToolError("chrome_error", "The Jarvis extension in Chrome is an older version. Ask the user to "
+                                "reload it in chrome://extensions, and then the page.") from None
+            raise
+
     def inspect_tab(
         self,
         *,
         tab_id: int | None = None,
+        origin: str = "",
         selector: str | None = None,
         include_screenshot: bool = False,
         question: str = "",
@@ -215,12 +238,14 @@ class BrowserTabInspector:
         params: dict[str, Any] = {}
         if tab_id is not None:
             params["tab_id"] = int(tab_id)
+        if origin:
+            params["origin"] = origin  # The extension refuses when the tab has moved to another site meanwhile.
         if selector:
             params["selector"] = str(selector)[:240]
         dom_data = self.bridge.dispatch("inspect_tab", params, cancel=cancel)
         result = dict(dom_data)
         if include_screenshot:
-            shot_params = {"tab_id": int(tab_id)} if tab_id is not None else {}
+            shot_params = {key: params[key] for key in ("tab_id", "origin") if key in params}
             shot = self.bridge.dispatch("capture_tab_screenshot", shot_params, cancel=cancel)
             b64 = shot.get("png_base64")
             if isinstance(b64, str) and b64:
@@ -250,10 +275,16 @@ class BrowserTabInspector:
             params["tab_id"] = int(tab_id)
         return self.bridge.dispatch("browser_navigate", params, cancel=cancel)
 
-    def click_element(self, selector: str, *, tab_id: int | None = None, cancel=None) -> dict[str, Any]:
+    def click_element(self, selector: str, *, tab_id: int | None = None, origin: str = "", label: str | None = None,
+                      cancel=None) -> dict[str, Any]:
+        """Click the element. origin and label are what the user approved, and the extension checks them again."""
         params: dict[str, Any] = {"selector": str(selector).strip()}
         if tab_id is not None:
             params["tab_id"] = int(tab_id)
+        if origin:
+            params["origin"] = origin
+        if label is not None:
+            params["label"] = str(label)
         return self.bridge.dispatch("browser_click", params, cancel=cancel)
 
     def type_text(
@@ -263,9 +294,12 @@ class BrowserTabInspector:
         *,
         clear: bool = True,
         tab_id: int | None = None,
+        origin: str = "",
         cancel=None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"selector": str(selector).strip(), "text": str(text), "clear": bool(clear)}
         if tab_id is not None:
             params["tab_id"] = int(tab_id)
+        if origin:
+            params["origin"] = origin
         return self.bridge.dispatch("browser_type", params, cancel=cancel)

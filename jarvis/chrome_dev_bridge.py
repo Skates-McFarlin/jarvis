@@ -26,6 +26,7 @@ from .tool_schema import ToolError
 READ_ONLY_DEV_ACTIONS = frozenset({
     "list_tabs",
     "inspect_tab",
+    "describe_target",
     "capture_tab_screenshot",
     "reload_tab",
 })

@@ -23,6 +23,7 @@ from .lists import CSV_EXTENSIONS, read_table
 from .memory import content_hash
 from .session_state import CSV_COUNT_BYTES, draft_files, draft_root
 from .sleep_queue import enqueue_episode
+from .browser_approval import is_local, named_by_user, site_of
 from .taint import Approval, ConfirmRequest, describe, preview
 from .tool_io import (
     MAX_BYTES as MAX_DRAFT_TEXT,
@@ -137,6 +138,12 @@ class _ToolExecutionMixin:
                     if hasattr(self.mcp, "taint_sources")
                     else ("mcp",)
                 )
+                url = args.arguments.get("url")
+                if (url and taint_sources == ("web", "mcp") and attempt.taint.private
+                        and not is_local(url) and not named_by_user(url, text or "")):
+                    # An address can carry what this chat read.
+                    self.confirm_write(attempt, name, f"Open a page on {site_of(url) or 'an unknown site'}",
+                                       f"url: {url}", cancel, always=True)
                 attempt.taint.mark(*taint_sources)
                 result_text = self.mcp.call_tool(args.server, args.tool, args.arguments, cancel=cancel)
                 return Receipt("read", name, f"{args.server}.{args.tool}", result_text)

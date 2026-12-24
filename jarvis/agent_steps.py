@@ -49,6 +49,8 @@ _RULES = {
     "browser_navigate": "opening pages in Chrome",
     "browser_click": "clicks in Chrome",
     "browser_type": "typing in Chrome",
+    "inspect_browser_tab": "reading Chrome tabs",
+    "web_search": "web searches",
 }
 # Codes a finished chat tool reports. Any other outcome is an error code.
 _DONE_CODES = frozenset({"read", "created", "written", "saved", "ok", "completed", "called", "replayed",
@@ -97,6 +99,13 @@ def step_outcome(tool: str, status: str, payload: dict[str, Any] | None) -> tupl
     return "done", ""
 
 
+def checks_verdict(event: dict[str, Any]) -> str:
+    """How the project's checks ended: passed, failed or could not run."""
+    if event.get("verified"):
+        return "passed"
+    return "failed" if any(check.get("status") == "failed" for check in event.get("checks") or ()) else "could not run"
+
+
 def chat_tool_state(code: str) -> str:
     """The state of a chat tool from the outcome code it reported."""
     return "done" if code in _DONE_CODES else "failed"
@@ -111,4 +120,8 @@ def rule_label(rule: str) -> str:
         return f"{scope} commands"
     if kind == "mcp_call":
         return f"the MCP tool {scope}"
-    return _RULES.get(rule, plain_tool_name(rule).lower())
+    if kind == "mcp_open":
+        server, _, site = scope.partition(":")
+        return f"opening pages on {site} with {server}"
+    label = _RULES.get(kind, plain_tool_name(kind).lower())
+    return f"{label} on {scope}" if scope else label

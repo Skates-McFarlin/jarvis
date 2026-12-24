@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .agent_steps import checks_verdict
 from .agent_loop import CodingAgent, PermissionMode
 from .agent_session import list_agent_sessions
 from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
@@ -103,7 +104,7 @@ def _print_event(event: dict[str, Any]) -> None:
     if kind == "tool_start":
         print(f"  -> {event['tool']}", file=sys.stderr, flush=True)
     elif kind == "checks":
-        verdict = "passed" if event.get("verified") else "failed"
+        verdict = checks_verdict(event)
         print(f"  [checks {verdict}]", file=sys.stderr, flush=True)
     elif kind == "steered":
         print("  [steered mid-turn]", file=sys.stderr, flush=True)

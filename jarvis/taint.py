@@ -13,7 +13,10 @@ from typing import Any
 # Lists in the drafts folder are built from web pages or mail, and a renamed copy looks the same, so all count.
 LABELS = {"web": "web pages", "email": "email", "list": "a saved list", "file": "a file",
           "clipboard": "the clipboard", "mcp": "an MCP source", "document": "your knowledge documents",
-          "attachment": "text captured from another app", "script": "a script Jarvis wrote"}
+          "attachment": "text captured from another app", "script": "a script Jarvis wrote",
+          "screen": "your screen", "tab": "a Chrome tab", "tool": "command output"}
+# Everything except public web pages. Text from these must not leave the computer without the user's approval.
+PRIVATE = frozenset(LABELS) - {"web", "script"}
 # Gate note on approval requests that carry untrusted content, so the card opens with its preview visible.
 UNTRUSTED_NOTE = "untrusted_content"
 
@@ -46,6 +49,11 @@ class Approval:
 class Taint:
     sources: set[str] = field(default_factory=set)
     approved: bool = False
+    # True once private content was read. It stays true, because an approval covers one action.
+    private: bool = field(init=False)
+
+    def __post_init__(self):
+        self.private = bool(self.sources & PRIVATE)
 
     @property
     def blocked(self):
@@ -55,6 +63,9 @@ class Taint:
         """Record untrusted content. Earlier approval does not cover content read after it."""
         if sources:
             self.sources.update(sources)
+            # Jarvis's own browser server marks both at once, and it only opens public pages.
+            if set(sources) != {"web", "mcp"} and PRIVATE & set(sources):
+                self.private = True
             self.approved = False
 
 

@@ -53,7 +53,21 @@ _READ_ONLY_GIT_SUBCOMMANDS = frozenset({
 _READ_ONLY_VERSION_BINARIES = frozenset({
     "python", "python3", "py", "node", "npm", "pnpm", "yarn", "cargo", "rustc", "go", "git", "rg", "pytest", "ruff", "mypy",
 })
-_READ_ONLY_INFO_BINARIES = frozenset({"rg", "where", "whoami", "hostname"})
+_READ_ONLY_INFO_BINARIES = frozenset({"whoami", "hostname"})  # Without arguments, which can change the name.
+# Options that only change what Git prints. Any other, such as --output or --ext-diff, can write files or run programs.
+_SAFE_GIT_OPTIONS = frozenset("""
+    --stat --shortstat --numstat --summary --name-only --name-status --patch --no-patch --unified --word-diff --color
+    --no-color --cached --staged --check --minimal --histogram --patience --find-renames --find-copies --diff-filter
+    --ignore-all-space --ignore-space-change --ignore-blank-lines --full-index --binary --raw --no-ext-diff
+    --no-textconv --oneline --graph --decorate --no-decorate --all --branches --tags --remotes --max-count --skip
+    --since --until --after --before --author --committer --grep --format --pretty --date --abbrev-commit --abbrev
+    --reverse --first-parent --merges --no-merges --follow --topo-order --date-order --left-right --short --long
+    --branch --porcelain --untracked-files --ignored --show-stash --others --modified --deleted --exclude-standard
+    --stage --abbrev-ref --show-toplevel --is-inside-work-tree --verify --symbolic-full-name --git-dir --always
+    --dirty --numbered --email --show-email --line-porcelain --root --list --show-current --verbose
+""".split())
+_SAFE_GIT_SHORT = re.compile(r"-(?:\d+|[psbzwuavretMC]+|[nULSGMCu]\S*)")
+_SHELLS = frozenset({"powershell", "pwsh", "cmd", "bash", "sh", "wsl", "wscript", "cscript", "start"})
 
 
 def _tokenize_simple(command: str) -> list[str] | None:
@@ -75,6 +89,27 @@ def _tokenize_simple(command: str) -> list[str] | None:
     return cleaned
 
 
+def _named_program(token: str) -> str:
+    """The program a command names, or empty when it is given by path and could be any file."""
+    if re.search(r"[\\/:]", token):
+        return ""
+    name = token.lower()
+    return name[:-4] if name.endswith((".exe", ".cmd", ".bat")) else name
+
+
+def _prints_only(args: list[str]) -> bool:
+    """True when these Git arguments can only change what is printed, about files inside the project."""
+    for arg in args:
+        if "$" in arg:  # PowerShell fills in variables, such as $env:NAME.
+            return False
+        if arg.startswith("-") and arg != "--":
+            if arg.partition("=")[0] not in _SAFE_GIT_OPTIONS and not _SAFE_GIT_SHORT.fullmatch(arg):
+                return False
+        elif re.match(r"[~\\/]|[A-Za-z]:", arg) or ".." in re.split(r"[\\/:]", arg):
+            return False
+    return True
+
+
 def classify_command(command: str) -> tuple[CommandRisk, str]:
     """Deterministically classify a shell command as read_only, check, mutating, or blocked."""
     if not isinstance(command, str) or not command.strip():
@@ -89,9 +124,7 @@ def classify_command(command: str) -> tuple[CommandRisk, str]:
 
     tokens = _tokenize_simple(stripped)
     if tokens is not None:
-        head = Path(tokens[0]).name.lower()
-        if head.endswith((".exe", ".cmd", ".bat")):
-            head = head[:-4]
+        head = _named_program(tokens[0])
         args = tokens[1:]
         if _HIDDEN_COMMAND_RE.search(stripped):
             # A check runs without a shell, so it stays safe. Anything else could run a second command.
@@ -100,15 +133,17 @@ def classify_command(command: str) -> tuple[CommandRisk, str]:
             return "mutating", "General shell command (may run more than one command)."
         if head == "git" and args:
             sub = args[0].lower()
-            if sub in _READ_ONLY_GIT_SUBCOMMANDS:
+            if sub in _READ_ONLY_GIT_SUBCOMMANDS and _prints_only(args[1:]):
                 return "read_only", f"Read-only git {sub}."
-            if sub == "branch" and not any(a in {"-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force"} for a in args[1:]) and len(args) <= 2:
+            if sub == "branch" and all(a in {"-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current",
+                                             "--verbose"} for a in args[1:]):
                 return "read_only", "Read-only git branch listing."
             if sub == "remote" and args[1:] in ([], ["-v"], ["--verbose"]):
                 return "read_only", "Read-only git remote listing."
-        if head in _READ_ONLY_VERSION_BINARIES and args in (["--version"], ["-V"], ["version"]):
+        if head in _READ_ONLY_VERSION_BINARIES and (
+                args in (["--version"], ["-V"]) or head in {"git", "go"} and args == ["version"]):
             return "read_only", f"Version query for {head}."
-        if head in _READ_ONLY_INFO_BINARIES:
+        if head in _READ_ONLY_INFO_BINARIES and not args:
             return "read_only", f"Read-only inspection command ({head})."
         if _resolve_run_check(tokens) is not None:
             return "check", f"Allowlisted project check ({head})."
@@ -117,12 +152,13 @@ def classify_command(command: str) -> tuple[CommandRisk, str]:
 
 
 def command_rule(command: str) -> str:
-    """The always-allow rule for a command: its program, or the exact text when it could run a second command."""
+    """The always-allow rule for a command: its program, or the exact text when it could run others."""
     stripped = command.strip()
     tokens = _tokenize_simple(stripped)
-    if not tokens or _HIDDEN_COMMAND_RE.search(stripped):
+    program = _named_program(tokens[0]) if tokens else ""
+    if not program or program in _SHELLS or _HIDDEN_COMMAND_RE.search(stripped):
         return f"run_command:={stripped}"
-    return f"run_command:{Path(tokens[0]).name.lower()}"
+    return f"run_command:{program}"
 
 
 def _powershell_exe() -> str:

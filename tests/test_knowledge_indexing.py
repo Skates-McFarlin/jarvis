@@ -138,7 +138,7 @@ class KnowledgeIndexingTests(unittest.TestCase):
         self.write("repo/big.md", "".join(f"line {number} of the billing record\n" for number in range(20000)))
         self.knowledge.sync(self.base / "repo", add=True)
         before = self.state.path.stat().st_size
-        with patch.object(knowledge_module, "RECLAIM_BYTES", 1024):
+        with patch("jarvis.knowledge_search.RECLAIM_BYTES", 1024):
             self.knowledge.remove_root(self.base / "repo")
             self.assertLess(self.state.path.stat().st_size, before / 2)
             # The rebuilt database still indexes, searches and shrinks on partial removals.

@@ -183,11 +183,38 @@
     };
   };
 
-  window.__jarvisDevClick = (selector) => {
+  const labelOf = (el) =>
+    (el.innerText || el.getAttribute("aria-label") || el.value || el.getAttribute("title") ||
+      el.querySelector?.("img[alt]")?.alt || el.getAttribute("placeholder") || el.name || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 160);
+  // A click on an icon or a text span reaches the button or link around it.
+  const pressed = (el) => el.closest("button, a[href], input, [role='button'], label") || el;
+
+  window.__jarvisDevDescribe = (selector) => {
+    const el = document.querySelector(String(selector || "").trim() || "body");
+    if (!el) return null;
+    const target = pressed(el);
+    const editable = "value" in target && !["button", "submit", "reset", "image"].includes(target.type);
+    return {
+      // Never the text in a field, which can be a password.
+      label: editable
+        ? (target.getAttribute("aria-label") || target.getAttribute("placeholder") || target.name || "").slice(0, 160)
+        : labelOf(target),
+      tag: target.tagName.toLowerCase(),
+      type: String(target.type || ""),
+    };
+  };
+
+  window.__jarvisDevClick = (selector, approvedLabel = null) => {
     const sel = String(selector || "").trim();
     if (!sel) throw new Error("Provide a CSS selector to click.");
     const el = document.querySelector(sel);
     if (!el) throw new Error(`No element matched selector: ${sel}`);
+    if (approvedLabel !== null && window.__jarvisDevDescribe(sel)?.label !== approvedLabel) {
+      throw new Error("The element changed after it was approved. Nothing was clicked.");
+    }
     el.scrollIntoView({ block: "center", inline: "center" });
     el.click();
     return {

@@ -66,7 +66,13 @@ While a message runs, the line above the message box shows the step, what it is 
 
 Each reply lists its steps, such as "Read app.py" and "Ran pytest -q". The list folds into one line when the reply is done. It is not saved, so a chat you open again shows only the messages.
 
-An approval card shows the diff or the command. **Always Allow (Session)** also approves later actions of the same kind, and the card names what that covers. A command is covered by its program, such as every `npm` command. A command with parentheses or several lines is covered only in its exact form, because it could run a second command. These rules end with the coding session.
+An approval card shows the diff or the command. **Always Allow (Session)** also approves later actions of the same kind, and the card names what that covers. A command is covered by its program, such as every `npm` command. A command with parentheses or several lines is covered only in its exact form, because it could run a second command. A shell such as `powershell`, or a program given by path, is covered only in its exact form too. These rules end with the coding session.
+
+In Chrome, a rule covers one site. A click on a button that can buy, send, delete or confirm something asks every time, and so does a button without a name or a field for a password or card. Jarvis reads a page on this computer without asking, but asks before it reads a tab of another site. Its list of tabs shows only the site name for those.
+
+Once the agent has read your files, command output or screen, it asks before a web search, and before its own browser opens an address that you did not write in your message, because either could carry what it read.
+
+When the project's checks fail or cannot run after an edit, Jarvis adds "Not verified" and the reason to the reply, whatever the model wrote.
 
 **Artifacts** lists every file changed in the session with its full diff. **Coding agent**, also on the right, shows:
 
@@ -151,6 +157,8 @@ If a tool proposal has a small slip, Jarvis repairs it once in code, without ask
 
 Plain chat replies have no tools. If the model still writes tool-call syntax (such as `<function name=...>`), or a `[Jarvis ran ...]` note that only Jarvis writes after a real tool run, Jarvis hides it, retries once with a reminder, and otherwise shows the reply without the markup plus the request to send instead. Each case is logged to `tool_events` with stage `guard`, which diagnostics bundles include.
 
+No web search runs during a plain reply either. The model is told to ask for one when a correct answer needs current public facts, such as prices or results. If it asks, or writes that it searched or is about to, Jarvis runs that search for your message, under the same privacy checks and settings as any automatic search. When it may not search, it asks the model once more, and shows "No web search ran for this reply" if the claim comes back. The check looks for common English phrases, so an unusual wording can pass.
+
 The plain-chat prompt lists Jarvis's enabled features as passive reference, one line each, which the model is told not to describe unless asked. The Fastmail and exclusion-list lines appear only when the request mentions mail, email, Fastmail, Sent or the list, and the list-steps line only when it mentions a list, CSV, prospects, leads or outreach.
 
 When you ask whether Jarvis can do something ("Is it possible to…", "Are you able to…", "How do I…", "What can you do?", or a "Can you…" request that runs no feature), the prompt lists every enabled feature instead, with a rule to answer from that list: say yes and name the features when they cover the request, together or one message at a time, and say Jarvis can't only for the part no feature covers. A question about Jarvis's features runs nothing and is never sent to web search. "Is it possible to…" counts as such a question only when it names Jarvis or one of its features.
@@ -209,7 +217,7 @@ For interactive browser automation, enable the pre-wired `[tools.mcp_servers.bro
 enabled = true
 kind = "browser"
 allow_shims = true
-command = ["npx.cmd", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]
+command = ["npx.cmd", "-y", "@playwright/mcp@0.0.88", "--headless", "--isolated"]
 read_only_tools = ["browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_wait_for", "browser_console_messages", "browser_network_requests", "browser_close"]
 tools = ["browser_click", "browser_type", "browser_fill_form", "browser_select_option", "browser_press_key", "browser_drag", "browser_handle_dialog"]
 timeout_seconds = 30.0
@@ -217,7 +225,9 @@ idle_seconds = 120.0
 allowed_origins = []  # Optional strict origins such as ["http://127.0.0.1:3000"]
 ```
 
-Hardened browser servers enforce four invariants in code: mutating tools (`browser_click`, `browser_type`, `browser_fill_form`, `browser_evaluate`, `browser_file_upload`, etc.) cannot be placed in `read_only_tools` and always require `confirm_write` approval; every URL argument and proxied network destination must satisfy `public_url()` / `resolve_public()` unless its exact origin is listed in `allowed_origins`; browser contexts stay isolated from your daily browser profile (`--isolated`, a per-session ephemeral directory cleaned on close, and profile-attachment flags like `--user-data-dir`, `--cdp-endpoint`, `--extension`, and `--storage-state` are rejected); and every browser call marks the turn with both `web` and `mcp` taint while keeping output inside `untrusted_message()` (`source="webpage"`).
+Hardened browser servers enforce four invariants in code: mutating tools (`browser_click`, `browser_type`, `browser_fill_form`, `browser_evaluate`, `browser_file_upload`, etc.) cannot be placed in `read_only_tools` and always require `confirm_write` approval; every URL argument and proxied network destination must satisfy `public_url()` / `resolve_public()` unless its exact origin is listed in `allowed_origins`; browser contexts stay isolated from your daily browser profile (`--isolated`, a per-session ephemeral directory cleaned on close, and profile-attachment flags like `--user-data-dir`, `--cdp-endpoint`, `--extension`, and `--storage-state` are rejected); and every browser call marks the turn with both `web` and `mcp` taint while keeping output inside `untrusted_message()` (`source="webpage"`). Once a chat has read private content, such as a file or email, opening an address that you did not write asks first. In Code mode, each click or entry asks every time.
+
+The example names an exact version of the browser tool. Keep it that way, because `@latest` can download new code each time it starts.
 
 The email tools turn on when a Fastmail token is set. See [Credentials](#credentials). To change the defaults, add a `[tools.fastmail]` section to local TOML with any of `enabled`, `url`, `token_env`, `from_address` and `timeout_seconds`. Jarvis calls only Fastmail's `search_email`, `read_email` and `draft_email` tools. Ask "Search my sent folder and create a marketing exclusion list" to scan Sent mail (up to 1,000 emails by default, 5,000 at most) and merge every To and Cc address into `marketing-exclusions.csv` in the drafts folder under the state directory. The list only grows, leaves out your own addresses and has the columns `email`, `name`, `times_emailed` and `last_emailed`. Queries use Fastmail search filters such as `from:alice is:unread after:7d`. Requests about your mailbox are never sent to web search. The local model reads the email text. Saved history keeps the answer with email addresses masked, plus a short note of what Jarvis ran, but never the email text, so name the email again in a follow-up question about its contents.
 

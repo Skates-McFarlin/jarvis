@@ -329,7 +329,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 let devBridgePolling = false;
 const DEV_BRIDGE_ALARM = "jarvis-dev-bridge-keepalive";
 
-async function resolveDevTab(tabId) {
+async function resolveDevTab(tabId, approvedOrigin = "") {
   let tab = null;
   if (typeof tabId === "number") {
     tab = await chrome.tabs.get(tabId);
@@ -346,6 +346,9 @@ async function resolveDevTab(tabId) {
   const { denylist } = await getSettings();
   if (!isDevInspectableUrl(tab.url, denylist)) {
     throw new Error("This page is protected or non-HTTP and cannot be inspected by Jarvis Dev Bridge.");
+  }
+  if (approvedOrigin && new URL(tab.url).origin !== approvedOrigin) {
+    throw new Error("The tab moved to another site after this action was approved. Nothing was done.");
   }
   return tab;
 }
@@ -374,6 +377,7 @@ async function handleDevBridgeCommand(cmd) {
   const { action, params = {} } = cmd;
   if (action === "list_tabs") {
     const tabs = await chrome.tabs.query({});
+    const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const { denylist } = await getSettings();
     const visible = tabs
       .filter((t) => !t.incognito && t.url && isDevInspectableUrl(t.url, denylist))
@@ -383,12 +387,34 @@ async function handleDevBridgeCommand(cmd) {
         title: (t.title || t.url || "").slice(0, 200),
         url: t.url,
         active: Boolean(t.active),
+        current: t.id === current?.id,
       }));
     return { tabs: visible.slice(0, 40), count: visible.length };
   }
 
-  if (action === "inspect_tab") {
+  // What a click or typing would reach, so the user can approve it by name.
+  if (action === "describe_target") {
     const tab = await resolveDevTab(params.tab_id);
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content/dev_inspect.js"],
+      world: "MAIN",
+    });
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: "MAIN",
+      func: (sel) => window.__jarvisDevDescribe(sel),
+      args: [String(params.selector || "")],
+    });
+    const found = results?.[0]?.result;
+    if (!found) {
+      throw new Error(`No element matched selector: ${params.selector}`);
+    }
+    return { ...found, tab_id: tab.id, url: tab.url };
+  }
+
+  if (action === "inspect_tab") {
+    const tab = await resolveDevTab(params.tab_id, params.origin);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content/dev_inspect.js"],
@@ -409,7 +435,7 @@ async function handleDevBridgeCommand(cmd) {
   }
 
   if (action === "capture_tab_screenshot") {
-    const tab = await resolveDevTab(params.tab_id);
+    const tab = await resolveDevTab(params.tab_id, params.origin);
     if (!tab.active) {
       await chrome.tabs.update(tab.id, { active: true });
     }
@@ -450,7 +476,7 @@ async function handleDevBridgeCommand(cmd) {
   }
 
   if (action === "browser_click") {
-    const tab = await resolveDevTab(params.tab_id);
+    const tab = await resolveDevTab(params.tab_id, params.origin);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content/dev_inspect.js"],
@@ -460,14 +486,17 @@ async function handleDevBridgeCommand(cmd) {
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       world: "MAIN",
-      func: (sel) => window.__jarvisDevClick(sel),
-      args: [selector],
+      func: (sel, label) => window.__jarvisDevClick(sel, label),
+      args: [selector, typeof params.label === "string" ? params.label : null],
     });
-    return { tab_id: tab.id, ...(results?.[0]?.result || {}) };
+    if (!results?.[0]?.result) {
+      throw new Error("Nothing was clicked. The element is gone or changed after it was approved.");
+    }
+    return { tab_id: tab.id, ...results[0].result };
   }
 
   if (action === "browser_type") {
-    const tab = await resolveDevTab(params.tab_id);
+    const tab = await resolveDevTab(params.tab_id, params.origin);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content/dev_inspect.js"],
@@ -482,7 +511,10 @@ async function handleDevBridgeCommand(cmd) {
       func: (sel, val, clr) => window.__jarvisDevType(sel, val, clr),
       args: [selector, text, clear],
     });
-    return { tab_id: tab.id, ...(results?.[0]?.result || {}) };
+    if (!results?.[0]?.result) {
+      throw new Error("Nothing was typed. No editable element matched the selector.");
+    }
+    return { tab_id: tab.id, ...results[0].result };
   }
 
   throw new Error(`Unsupported Dev Bridge action: ${action}`);

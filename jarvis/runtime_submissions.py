@@ -412,7 +412,7 @@ class _RuntimeSubmissionsMixin:
         page_errors is what a web page logged. It reaches the model as untrusted data beside the goal.
         """
         from .agent_loop import CodingAgent
-        from .agent_steps import step_label, step_outcome
+        from .agent_steps import checks_verdict, step_label, step_outcome
         from .agent_vision import BrowserTabInspector, inspect_screen_for_agent
         from .bridge_api import bridge_port
         from .chrome_dev_bridge import ChromeDevClient
@@ -458,7 +458,7 @@ class _RuntimeSubmissionsMixin:
                     elif kind == "checks" and ev.get("checks"):
                         steps += 1
                         names = ", ".join(str(check.get("name") or "check") for check in ev["checks"])
-                        verdict = "passed" if ev.get("verified") else "failed"
+                        verdict = checks_verdict(ev)
                         emitter.tool_progress("stop_hooks", "step", "done" if ev.get("verified") else "failed",
                                               f"Project checks {verdict}: {names}"[:200],
                                               tool_call_id=f"{tool_call_id}:{steps}")

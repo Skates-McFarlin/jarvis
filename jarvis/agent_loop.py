@@ -22,6 +22,15 @@ from typing import Any, Callable, Literal
 from . import stop_hooks
 from .agent_session import load_agent_session, new_session_id, save_agent_session
 from .agent_shell import BackgroundProcessManager, DEFAULT_SHELL_TIMEOUT, classify_command, command_rule, run_shell_command
+from .browser_approval import (
+    click_rule,
+    is_local,
+    named_by_user,
+    origin_of,
+    site_of,
+    type_rule,
+    visible_tabs,
+)
 from .cancellation import check_turn
 from .config import Config, JarvisError
 from .context_budget import (
@@ -39,6 +48,7 @@ from .request_dump import request_scope
 from .runtime import Llama, Runtime, fit_config, merge_consecutive_user, pause_turn_limit
 from .state import State
 from .taint import Approval, ConfirmRequest, Taint, describe
+from .time_utils import today_note
 from .tool_models import NATIVE_FALLBACK_ERRORS, completed_native_batch
 from .tool_repair import load as repair_load_json
 from .tool_schema import ToolError
@@ -236,7 +246,7 @@ def _builtin_tool_schemas(
         "function": {
             "name": "run_command",
             "description": (
-                "Run a read-only inspection command (git status/diff/log/show, version checks, rg)."
+                "Run a read-only inspection command (git status/diff/log/show, version checks)."
                 if permission_mode == "plan"
                 else "Run a shell, test, lint, build, or git command in the workspace."
             ),
@@ -596,6 +606,8 @@ class CodingAgent:
             return False
 
     def _build_system_message(self) -> dict[str, str]:
+        # The date alone, so the prompt stays the same all day and the server can reuse it.
+        self._today = today_note()
         mode_guidance = {
             "plan": "You are in PLAN MODE (read-only). Inspect code, diagnose, and present a clear step-by-step plan without modifying files.",
             "ask": "You are in ASK MODE. Every file edit, mutating shell command, and mutating MCP call asks the user for approval.",
@@ -604,6 +616,7 @@ class CodingAgent:
         body = (
             f"You are Jarvis, an autonomous local coding assistant working in workspace `{self.workspace.folder.root}`.\n"
             f"{mode_guidance}\n"
+            f"{self._today}\n"
             "Workflow:\n"
             "- Use `list_symbols`, `grep_search`, `find_files`, and `read_file` to inspect code accurately before editing.\n"
             "- Batch independent read-only tool calls in parallel to save round-trips.\n"
@@ -759,9 +772,19 @@ class CodingAgent:
             return bool(self.mcp.is_allowed_tool(server, real_tool) and self.mcp.is_read_only_tool(server, real_tool))
         return False
 
+    def _approve_address(self, tool: str, url: str, rule: str) -> None:
+        """Ask before opening an address once private content was read, because an address can carry that content."""
+        if not self.taint.private or is_local(url) or named_by_user(url, self._last_prompt):
+            return
+        site = site_of(url)
+        self._require_approval(tool, f"Open a page on {site or 'an unknown site'}",
+                               f"url: {url}\n\nThe address could contain something Jarvis read. Check it first.",
+                               rule_key=f"{rule}:{site}" if site else "")
+
     def _require_approval(self, tool: str, summary: str, details: str, *, rule_key: str | None = None) -> None:
-        key = rule_key or tool
-        if key in self.always_allow:
+        """Ask the user, unless a session rule covers it. An empty rule_key asks every time and offers no rule."""
+        key = tool if rule_key is None else rule_key
+        if key and key in self.always_allow:
             self._emit({"type": "approval_auto", "tool": tool, "rule": key})
             return
         if self.confirm is None:
@@ -789,9 +812,9 @@ class CodingAgent:
         check_turn(self.cancel)
         if not approved:
             raise ToolError("confirmation_denied", f"User declined: {summary}")
-        if answer == "always" or (
+        if key and (answer == "always" or (
             isinstance(answer, Approval) and isinstance(answer.changes, dict) and answer.changes.get("always")
-        ):
+        )):
             self.always_allow.add(key)
 
     def _execute_tool(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -936,6 +959,11 @@ class CodingAgent:
             cleaned = public_queries([str(q) for q in raw_queries[:3]])
             if (privacy := privacy_check(self.config)) is not None:
                 screen_queries(cleaned, privacy)
+            if self.taint.private:
+                self._require_approval(
+                    "web_search", "Search the web after reading private content",
+                    "\n".join(f"search: {query}" for query in cleaned)
+                    + "\n\nThe search terms leave this computer. Check that they hold nothing private.")
             web = self.web if self.web is not None else WebSearch(self.config)
             lookup = web.lookup(cleaned, self.cancel)
             self.taint.mark("web")
@@ -986,19 +1014,28 @@ class CodingAgent:
             if self.browser_inspector is None:
                 raise ToolError("permission_denied", "Chrome Dev Bridge is not connected in this session.")
             self.taint.mark("web")
-            return self.browser_inspector.list_tabs(cancel=self.cancel), "webpage"
+            return visible_tabs(self.browser_inspector.list_tabs(cancel=self.cancel)), "webpage"
 
         if name == "inspect_browser_tab":
             if self.browser_inspector is None:
                 raise ToolError("permission_denied", "Chrome Dev Bridge is not connected in this session.")
             include_shot = bool(args.get("include_screenshot", False))
+            tab_id_raw = args.get("tab_id")
+            tab_id = int(tab_id_raw) if isinstance(tab_id_raw, int) and not isinstance(tab_id_raw, bool) else None
+            tab = self.browser_inspector.find_tab(tab_id, cancel=self.cancel)
+            url = tab.get("url")
+            if not is_local(url):
+                site = site_of(url)
+                self._require_approval(name, f"Read the Chrome tab on {site or 'an unknown site'}",
+                                       f"title: {tab.get('title') or ''}\nurl: {url or 'unknown'}",
+                                       rule_key=f"{name}:{site}" if site else "")
+                self.taint.mark("tab")
             self.taint.mark("web")
             if include_shot:
                 self.taint.mark("screen")
-            tab_id_raw = args.get("tab_id")
-            tab_id = int(tab_id_raw) if isinstance(tab_id_raw, int) and not isinstance(tab_id_raw, bool) else None
             return self.browser_inspector.inspect_tab(
-                tab_id=tab_id,
+                tab_id=tab.get("id", tab_id),
+                origin=origin_of(url),
                 selector=str(args["selector"]) if args.get("selector") else None,
                 include_screenshot=include_shot,
                 question=str(args.get("question") or ""),
@@ -1024,22 +1061,35 @@ class CodingAgent:
             tab_id = int(tab_id_raw) if isinstance(tab_id_raw, int) and not isinstance(tab_id_raw, bool) else None
             if name == "browser_navigate":
                 url = str(args.get("url") or "").strip()
-                self._require_approval(name, f"Navigate Chrome tab to {url}", f"url: {url}", rule_key="browser_navigate")
+                self._require_approval(name, f"Navigate Chrome tab to {url}", f"url: {url}",
+                                       rule_key=f"{name}:{site_of(url)}" if site_of(url) else "")
                 self.taint.mark("web")
                 return self.browser_inspector.navigate_tab(url, tab_id=tab_id, cancel=self.cancel), "webpage"
             if name == "browser_click":
                 sel = str(args.get("selector") or "").strip()
-                self._require_approval(name, f"Click '{sel}' in Chrome tab", f"selector: {sel}", rule_key="browser_click")
+                target = self.browser_inspector.describe_target(sel, tab_id=tab_id, cancel=self.cancel)
+                shown = str(target.get("label") or "").strip() or "a button or link without a name"
+                self._require_approval(name, f"Click {shown} on {site_of(target.get('url')) or 'an unknown site'}",
+                                       f"label: {shown}\npage: {target.get('url') or 'unknown'}\nselector: {sel}",
+                                       rule_key=click_rule(target))
                 self.taint.mark("web")
-                return self.browser_inspector.click_element(sel, tab_id=tab_id, cancel=self.cancel), "webpage"
+                return self.browser_inspector.click_element(
+                    sel, tab_id=target.get("tab_id", tab_id), origin=origin_of(target.get("url")),
+                    label=target.get("label"), cancel=self.cancel), "webpage"
             sel = str(args.get("selector") or "").strip()
             text_val = str(args.get("text") or "")
+            target = self.browser_inspector.describe_target(sel, tab_id=tab_id, cancel=self.cancel)
+            site = site_of(target.get("url"))
+            hidden = f"\n[{len(text_val) - 2000} more characters not shown]" if len(text_val) > 2000 else ""
             self._require_approval(
-                name, f"Type into '{sel}' in Chrome tab", f"selector: {sel}\ntext: {text_val[:200]}", rule_key="browser_type"
+                name, f"Type into '{target.get('label') or sel}' on {site or 'an unknown site'}",
+                f"page: {target.get('url') or 'unknown'}\nselector: {sel}\ntext: {text_val[:2000]}{hidden}",
+                rule_key=type_rule(target, sel),
             )
             self.taint.mark("web")
             return self.browser_inspector.type_text(
-                sel, text_val, clear=bool(args.get("clear", True)), tab_id=tab_id, cancel=self.cancel
+                sel, text_val, clear=bool(args.get("clear", True)), tab_id=target.get("tab_id", tab_id),
+                origin=origin_of(target.get("url")), cancel=self.cancel
             ), "webpage"
 
         # 7. Direct projected MCP tools
@@ -1056,8 +1106,11 @@ class CodingAgent:
                     "mcp_call",
                     f"Call MCP tool {server}.{real_tool}",
                     json.dumps(args, ensure_ascii=False, indent=2, sort_keys=True),
-                    rule_key=f"mcp_call:{server}.{real_tool}",
+                    # Jarvis cannot see what this browser is about to click, so one answer never covers the next.
+                    rule_key="" if self.mcp.is_browser_server(server) else f"mcp_call:{server}.{real_tool}",
                 )
+            elif self.mcp.is_browser_server(server) and args.get("url"):
+                self._approve_address("mcp_call", str(args["url"]), f"mcp_open:{server}")
             result_text = self.mcp.call_tool(server, real_tool, args, cancel=self.cancel)
             self.taint.mark(*self.mcp.taint_sources(server))
             src_kind = "webpage" if self.mcp.is_browser_server(server) else "tool_output"
@@ -1115,24 +1168,22 @@ class CodingAgent:
         failed_blocks: list[str] = []
         budget, _, _ = failure_budget_for(self.config.context)
 
+        work: list[tuple[str, Callable[[], Any]]] = []
+        if required.problem:
+            checks.append({"name": "Project checks", "status": "not_run", "output": required.problem})
         if required.source_check:
-            res = run_python_source_check(self.workspace.folder, self.cancel)
-            out = readable_output(res.output)
-            passed = res.exit_code == 0
-            checks.append({
-                "name": CHECK_DESCRIPTION,
-                "status": "passed" if passed else "failed",
-                "exit_code": res.exit_code,
-                "output": out[:2000],
-            })
-            if not passed:
-                failed_blocks.append(f"[{CHECK_DESCRIPTION} (exit {res.exit_code})]\n{failure_output(out, budget)}")
-
-        for command in required.commands:
-            label = " ".join(command)
+            work.append((CHECK_DESCRIPTION, lambda: run_python_source_check(self.workspace.folder, self.cancel)))
+        work += [
+            (" ".join(command), lambda command=command: run_required(
+                self.config, self.workspace.folder.root, command, self.cancel))
+            for command in required.commands
+        ]
+        for label, check in work:
             try:
-                res = run_required(self.config, self.workspace.folder.root, command, self.cancel)
-            except ToolError as exc:
+                res = check()
+            except (ToolError, OSError) as exc:
+                if getattr(exc, "code", None) == "canceled":
+                    raise
                 checks.append({"name": label, "status": "not_run", "output": str(exc)})
                 continue
             out = readable_output(res.output)
@@ -1148,7 +1199,19 @@ class CodingAgent:
 
         if failed_blocks:
             return False, checks, "\n\n".join(failed_blocks)
-        return True, checks, ""
+        # A check that did not run proves nothing, so the edit counts as unverified.
+        return all(check["status"] == "passed" for check in checks), checks, ""
+
+    @staticmethod
+    def _unverified_note(checks: list[dict[str, Any]]) -> str:
+        """What Jarvis itself adds to a reply whose edits did not pass, whatever the model wrote."""
+        found = []
+        for check in checks:
+            if check["status"] == "failed":
+                found.append(f"`{check['name']}` failed (exit {check['exit_code']}).")
+            elif check["status"] == "not_run":
+                found.append(f"{check['name']} could not run: {check['output']}")
+        return "**Not verified.** " + " ".join(found)
 
     def _generate_envelope_step(
         self,
@@ -1219,13 +1282,21 @@ class CodingAgent:
         started = time.monotonic()
         self._last_prompt = prompt.strip()
         self._refresh_mcp_tools()
+        if self._today != today_note():
+            self._system_message = self._build_system_message()
+            self.messages[0] = self._system_message
         self.messages.append({"role": "user", "content": self._last_prompt})
         if page_errors:
             self.taint.mark("web")
             self.messages.append(untrusted_message(page_errors, source="webpage",
                                                    label="Untrusted console errors of the user's page (JSON data):"))
 
-        start_modified_count = len(self.workspace.modified_paths)
+        first_edit = len(self.workspace.checkpoints)
+
+        def edited() -> list[str]:
+            """The files this message changed, also when an earlier message already changed them."""
+            return list(dict.fromkeys(item.path for item in self.workspace.checkpoints[first_edit:]))
+
         recorded_calls: list[dict[str, Any]] = []
         last_checks: list[dict[str, Any]] = []
         verified = True
@@ -1279,7 +1350,7 @@ class CodingAgent:
                         text=reply.text,
                         steps=step_idx + 1,
                         tool_calls=recorded_calls,
-                        modified_files=list(self.workspace.modified_paths[start_modified_count:]),
+                        modified_files=edited(),
                         checks=last_checks,
                         verified=False,
                         taint_sources=tuple(sorted(self.taint.sources)),
@@ -1319,13 +1390,14 @@ class CodingAgent:
             # Final assistant text response (no tool calls)
             if is_final:
                 self.messages.append({"role": "assistant", "content": reply_text})
-                touched = list(self.workspace.modified_paths[start_modified_count:])
+                touched = edited()
                 if touched and self.verify_stop_hooks and self.permission_mode != "plan":
                     ok, checks, failure_summary = self._run_stop_hook_verification(touched)
                     last_checks = checks
                     verified = ok
                     self._emit({"type": "checks", "verified": ok, "checks": checks})
-                    if not ok and fix_rounds_used < self.max_fix_rounds:
+                    # Only a failure can be fixed here. A check that could not run would not run again either.
+                    if failure_summary and fix_rounds_used < self.max_fix_rounds:
                         fix_rounds_used += 1
                         self.messages.append({
                             "role": "user",
@@ -1336,6 +1408,12 @@ class CodingAgent:
                             ),
                         })
                         continue
+                    if not ok:
+                        note = self._unverified_note(checks)
+                        reply_text = f"{reply_text}\n\n{note}" if reply_text else note
+                        self.messages[-1] = {"role": "assistant", "content": reply_text}
+                        if on_text is not None and streamed_live:
+                            on_text(f"\n\n{note}")
                 final_text = reply_text
                 if on_text is not None and final_text and not streamed_live:
                     on_text(final_text)
@@ -1348,7 +1426,7 @@ class CodingAgent:
                     text=final_text,
                     steps=step_idx + 1,
                     tool_calls=recorded_calls,
-                    modified_files=list(self.workspace.modified_paths[start_modified_count:]),
+                    modified_files=edited(),
                     checks=last_checks,
                     verified=verified,
                     taint_sources=tuple(sorted(self.taint.sources)),

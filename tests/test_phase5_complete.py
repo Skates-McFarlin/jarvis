@@ -158,7 +158,9 @@ class Phase5CompleteTests(unittest.TestCase):
                 self.assertEqual(res.tool_calls[0]["status"], "confirmation_denied")
                 self.assertEqual(res.tool_calls[1]["status"], "ok")
                 self.assertEqual(res.tool_calls[2]["status"], "ok")
-                self.assertEqual([a for a, _ in bridge.invocations], ["browser_click", "browser_type"])
+                # Each action first asks the page what it would reach, for the approval card.
+                self.assertEqual([a for a, _ in bridge.invocations],
+                                 ["describe_target", "browser_click", "describe_target", "browser_type"])
             finally:
                 agent_ask.close()
 

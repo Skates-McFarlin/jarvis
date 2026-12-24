@@ -44,8 +44,11 @@ from .prompt_boundary import (
 )
 from .routing import normalize_interaction_mode
 from .runtime import Runtime, RuntimeRecoveryEvent, cut_off_text, needs_shorter_prompt
+from .search_claims import ASK_TO_SEARCH, CLAIM_CORRECTION, NO_SEARCH_RAN, SearchWanted, claims_search, corrected
 from .session_state import draft_root, session_state
 from .state import State, _UNSET
+from .time_utils import now_note
+from .web_route import LOCAL_INTENT
 
 
 def message(role, content):
@@ -60,6 +63,18 @@ PLAIN_CHAT_RULE = (
     "Never write function, tool or XML call syntax. Jarvis runs its features itself from the user's request. "
     "Only Jarvis writes \"[Jarvis ran ...]\" notes, after a feature really ran. Never write one yourself."
 )
+# Which one applies can differ between messages, so they go in the turn note.
+SEARCH_RULE = (
+    "No web search has run. If a correct answer needs current public facts, such as prices, news, results, releases, "
+    f"weather or opening hours, reply with only this: {ASK_TO_SEARCH} Jarvis then searches. Otherwise answer, and never "
+    "say that you searched."
+)
+NO_SEARCH_RULE = (
+    "Web search is not available for this message, so never say that you searched or will. Say when a fact may be out "
+    "of date."
+)
+# A smaller context has no room for the date and these rules beside the user's own facts and preferences.
+ROOMY_CONTEXT = 4096
 # Opens the per-turn note that sits just before the current user message. Never saved to history.
 TURN_NOTE_LABEL = "Notes from Jarvis for this turn (not written by the user):\n\n"
 # Opens the saved facts looked up for this turn, which go after the current user message. Never saved to history.
@@ -121,11 +136,15 @@ class Core:
         max_recovery_attempts: int = 2,
         capabilities: str = "",
         guidance: str = "",
+        search_claimed=None,
     ):
         self.config, self.state, self.runtime = config, state, runtime
         self.capabilities = capabilities
         # Skills loaded for this request. They go in the turn note, so the system message stays the same.
         self.guidance = guidance
+        # Set when this message may be searched for. Asked when a plain reply claims or requests a web search: True
+        # means the caller runs it, so Core raises SearchWanted.
+        self.search_claimed = search_claimed
         self.governor = governor
         self.on_recovery = on_recovery
         self.backend_recover = backend_recover
@@ -238,6 +257,10 @@ class Core:
         # never passes tool outputs, so the plain-chat rule does not switch between its turns.)
         extra_policies: list[str] = [] if tool_outputs else [PLAIN_CHAT_RULE]
         turn_notes = [facts] if facts else []
+        if self.config.context >= ROOMY_CONTEXT:
+            turn_notes.insert(0, now_note())
+            if not (tool_outputs or offline or has_knowledge):
+                turn_notes.append(SEARCH_RULE if self.search_claimed is not None else NO_SEARCH_RULE)
         if self.capabilities:
             turn_notes.append(self.capabilities)
         if self.guidance:
@@ -536,6 +559,34 @@ class Core:
             on_text(text)
         return replace(retry, text=text)
 
+    def _guard_search_claim(self, task_id, text, messages, reply, mode, mode_cfg, streamed, on_text, options):
+        """Never let a plain reply pass off a web search that did not run.
+
+        The caller runs the search when it can. Otherwise the model answers once more, and a second claim is shown
+        under Jarvis's own correction. What was already streamed cannot be taken back, so the correction follows it.
+        """
+        cancel = options.get("cancel")
+        # In something the user asked to have written, such as a story, "I searched" is not about Jarvis.
+        asked = reply.text.strip().startswith(ASK_TO_SEARCH)
+        if reply.canceled or not asked and (LOCAL_INTENT.match(text) or not claims_search(reply.text)):
+            return reply
+        if self.search_claimed is not None and self.search_claimed():
+            self._log_markup(task_id, 0, (), "search_claim_run")
+            raise SearchWanted
+        self._log_markup(task_id, 0, (), "search_claim_retry")
+        with request_scope("plain_chat", self.last_budget_plan):
+            retry = self.runtime.generate([*messages, message("user", CLAIM_CORRECTION)], mode, mode_cfg, None, False,
+                                          **options)
+        if retry.canceled or (cancel is not None and cancel.is_set()):
+            return retry
+        if not retry.text.strip():
+            retry = replace(reply, text=corrected(reply.text))
+        elif claims_search(retry.text) or find_tool_markup(retry.text) is not None:
+            retry = replace(retry, text=corrected(split_tool_markup(retry.text)[0]))
+        if on_text is not None:
+            on_text(f"\n\n{NO_SEARCH_RAN}\n\n{retry.text}" if streamed else retry.text)
+        return retry
+
     def _apply_safe_context_reduction(self) -> bool:
         if self.config.context <= 1024:
             return False
@@ -626,6 +677,9 @@ class Core:
                 if guard:
                     reply = self._guard_tool_markup(task_id, messages, reply, resolved_mode, mode_cfg, stream,
                                                     text_cb, options)
+                    if evidence_query is None:
+                        reply = self._guard_search_claim(task_id, text, messages, reply, resolved_mode, mode_cfg,
+                                                         streamed_chunks > 0, text_cb, options)
                 if evidence_query is None and (cancel is None or not cancel.is_set()):
                     taint = ("attachment",) if attachments else ()
                     if reply.usable:
