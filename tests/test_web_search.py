@@ -14,6 +14,7 @@ import zlib
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 from unittest.mock import Mock, patch
 
 from jarvis.config import Config, ROLES
@@ -122,10 +123,12 @@ class WebCLITests(unittest.TestCase):
         out = self.cli("ask", self.task, "--text", CURRENT)
         # Check the factual mapping separately from the citation/link format.
         for expected_claim, exact_url in ((FARE, OFFICIAL), (OBSERVER_FARE, OBSERVER)):
-            self.assertIn(expected_claim, out)
             passage = next(source["passage"] for source in results["sources"] if source["url"] == exact_url)
             self.assertIn(expected_claim, passage)
-            self.assertIn(f"{expected_claim} [{source_id(exact_url)}]({exact_url})", out)
+            self.assertIn(f"[{urlsplit(exact_url).hostname}]({exact_url})", out)
+        # Both pages report the same fare, so it is quoted once and both are linked.
+        self.assertIn(f"{FARE} [", out)
+        self.assertNotIn(OBSERVER_FARE, out)
         self.assertNotIn("$8", out)
         self.assertIn("Fixture evidence", out)
         request = self.server.requests[-1][1]
@@ -258,7 +261,9 @@ class WebCLITests(unittest.TestCase):
         self.assertIsInstance(reply, WebTurn)
         self.assertEqual(reply.answer_status, "answer")
         self.assertIn("The Cedar Ferry adult one-way fare is $12.", reply.text)
-        self.assertIn(f"{FARE} [{source_id(OFFICIAL)}]({OFFICIAL})", reply.text)
+        # The quote says the same as the answer, so its link is enough.
+        self.assertIn(f"]({OFFICIAL})", reply.text)
+        self.assertNotIn(FARE, reply.text)
         self.assertIn("The Cedar Ferry adult one-way fare is $12.", reply.spoken_text)
 
 
@@ -376,7 +381,8 @@ class WebBoundaryTests(unittest.TestCase):
         web.provider = Mock()
         web.provider.search.return_value = [Hit(f"https://site{number}.example.org/", "Fare") for number in range(12)]
         result = web.lookup(["cedar ferry fare"])
-        self.assertEqual((result.status, result.fetches, len(result.sources)), ("ok", 8, 8))
+        self.assertEqual(result.status, "ok")
+        self.assertIn(result.fetches, (4, 5, 6, 7))  # The next pages can start before the first four are counted.
         self.assertEqual([source.url for source in result.sources[:4]], first)
 
     def test_start_of_an_oversized_page_is_used(self):

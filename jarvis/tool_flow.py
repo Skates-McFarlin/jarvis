@@ -107,6 +107,8 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
         self.web = web
         self.on_event = on_event
         self.last_budget_plan: ContextBudgetPlan | None = None
+        # Search terms that the privacy check doubted and the user then allowed.
+        self.allowed_queries: set[str] = set()
         opts = config.tools
         self.source_root = self.absolute(opts.get("source_root", config.fixtures_dir / "tool-inputs"))
         self.draft_root = draft_root(config)
@@ -373,7 +375,8 @@ class ToolFlow(_ToolMultiStepMixin, _ToolExecutionMixin):
 
     def screen_queries(self, queries):
         """Refuse public queries that the privacy check marks as private or could not judge."""
-        if (privacy := privacy_check(self.config)) is not None:
+        queries = [query for query in queries if query not in self.allowed_queries]
+        if queries and (privacy := privacy_check(self.config)) is not None:
             screen_queries(queries, privacy)
 
     def web_search(self):

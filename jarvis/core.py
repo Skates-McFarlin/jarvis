@@ -124,6 +124,12 @@ def section_evidence(rows):
     return evidence
 
 
+def chat_system_message(role):
+    """The system message of the chat's tool loop, which every new chat starts with."""
+    system = make_system(role, extra_policies=[CHAT_TOOL_RULE])
+    return {**system, "content": ensure_untrusted_policy(system["content"])}
+
+
 class Core:
     def __init__(
         self,

@@ -4,6 +4,7 @@ import json
 import re
 import time
 import unicodedata
+from urllib.parse import urlsplit
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from threading import RLock
@@ -51,7 +52,9 @@ from .steering import Redirected, needs_new_turn, with_steering
 from .tool_flow import ToolFlow
 from .tool_schema import TOOLS, Strict, ToolError, strict_json
 from .time_utils import today_note
-from .web_route import EXPLICIT, NO_WEB, PRIVACY_CHECK_UNAVAILABLE, WebRoute, route_web
+from .web_route import EXPLICIT, NO_WEB, PRIVACY_CHECK_UNAVAILABLE, WebRoute, distinct_words, public_queries as public_queries_of, route_web
+from .web_answer import (INSTRUCTIONS as PAGE_INSTRUCTIONS, RETRY, SENTENCE_BREAK as _SENTENCE_BREAK, answer_schema,
+                         numbered_evidence, numbers_in, read_reply, repeats)
 from .web_search import STOP_WORDS, Lookup, resolve_provider
 
 
@@ -232,7 +235,6 @@ _QUOTE_TRANSLATION = str.maketrans({
     "\u00a0": " ", "\u2007": " ", "\u202f": " ",
     "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u00ad": "",
 })
-_SENTENCE_BREAK = re.compile(r'(?:(?<=[.!?])|(?<=[.!?]["\'\u201d\u2019\)\]]))\s+(?=["\'\u201c\u2018\(\[]*[A-Z0-9])')
 _DASH_SPACE = re.compile(r"\s*-+\s*")
 _MONTHS = {
     "january", "february", "march", "april", "may", "june",
@@ -246,7 +248,6 @@ _SUMMARY_FRAMING = STOP_WORDS | {
 }
 _SUMMARY_URL = re.compile(r"https?://|www\.", re.I)
 _SUMMARY_BOUNDARY = re.compile(r"<<<|>>>|<\|[^|]{1,40}\|>")
-_NUMBER_TOKEN = re.compile(r"\d+(?:[.,:/-]\d+)*")
 
 
 def _normalize_quote_for_match(text):
@@ -319,11 +320,10 @@ def validate_grounded_summary(summary, claims):
     if any(_same_normalized_sentence(norm_summary, _normalize_quote_for_match(quote)) for _, quote in claims):
         return ""
     norm_claims = _normalize_quote_for_match(" ".join(quote for _, quote in claims))
-    claim_numbers = set(_NUMBER_TOKEN.findall(norm_claims))
-    for number in _NUMBER_TOKEN.findall(norm_summary):
-        if number not in claim_numbers:
-            return ""
+    if numbers_in(norm_summary) - numbers_in(norm_claims):
+        return ""
     claim_words = set(re.findall(r"[a-z]+", norm_claims.casefold()))
+    claim_words |= {month for month in _MONTHS if month[:3] in {word[:3] for word in claim_words & _MONTHS}}
     summary_words = set(re.findall(r"[a-z]+", norm_summary.casefold()))
     if (summary_words & _MONTHS) - claim_words:
         return ""
@@ -382,16 +382,24 @@ def source_packet(pages, byte_limit):
             row = {"title": source.title, "url": source.url, "retrieved_at": source.retrieved_at,
                    "published": source.published, "updated": source.updated}
             passage = []
-            for span in sorted(dict.fromkeys(evidence_spans(source.passage)), key=len, reverse=True):
+            spans = list(dict.fromkeys(evidence_spans(source.passage)))
+            for span in sorted(spans, key=len, reverse=True):
                 possible = {**row, "passage": "\n".join([*passage, span])}
                 if span and not any(span in part for part in passage) and len(json.dumps(
                         {source.id: possible}, ensure_ascii=False).encode("utf-8")) <= per_source - 3:
                     passage.append(span)
             if passage:
+                passage.sort(key=spans.index)
                 packet[source.id] = {**row, "passage": "\n".join(passage)}
         if packet and len(packet) == count:
             return packet
     return {}
+
+
+def site_link(source):
+    """A link that shows the site's name."""
+    host = urlsplit(source.url).hostname or source.url
+    return f"[{escape_text(host.removeprefix('www.'))}]({source.url})"
 
 
 def source_date(source):
@@ -695,6 +703,15 @@ class Turns:
             return reply
         # A search that only Jarvis thought of may be private. Then the model answers without it.
         own_idea = loop_ready and online is not True and not EXPLICIT.match(text.strip())
+        if (route.reason == "private_query" and loop_ready and confirm is not None and "\n" not in text.strip()
+                and (asked := EXPLICIT.match(text.strip()))):
+            # The user wrote the terms and asked for a search, so a doubt of the privacy check is theirs to settle.
+            try:
+                query = public_queries_of((text.strip()[asked.end():],))[0]
+            except ToolError:
+                query = ""  # It holds something that never leaves, such as a key or an address.
+            if query:
+                return chat_loop().search(query, ask=True)
         if route.reason in REFUSALS and not own_idea and not own_files:
             refusal = REFUSALS[route.reason]
             return self.emit_web(WebTurn(text=refusal, spoken_text=refusal, route=route.reason,
@@ -875,10 +892,164 @@ class Turns:
             on_text(reply.text)
         return reply
 
+    def _read_pages(self, sources, task, text, mode, *, cancel, on_budget):
+        """Have the model answer from these pages. Returns its raw result and the statements the pages support."""
+        resolved_mode, mode_cfg = self._resolve_mode_cfg(mode)
+        # Reading facts off a page leaves nothing to vary.
+        mode_cfg = replace(mode_cfg, temperature=0.0)
+        system = make_system(task["role"])
+        system["content"] = ensure_untrusted_policy(f"{system['content']} {PAGE_INSTRUCTIONS} {today_note()}")
+        question, heading = message("user", text), "Untrusted fetched web evidence (JSON data):"
+        allocator = ContextBudgetAllocator(
+            context_limit=self.config.context, reserved_output_tokens=mode_cfg.max_tokens,
+            max_prompt_bytes=self.config.max_prompt_bytes, profile="research")
+        used = {"system": estimate_message_tokens(system)}
+        buckets = allocator.allocate({**used, "knowledge": allocator.available_input_tokens},
+                                     reserved_user_tokens=estimate_message_tokens(question))
+        packet, numbers = numbered_evidence(sources, _SENTENCE_BREAK, buckets["knowledge"] - 96)
+        if not numbers:
+            raise ToolError("answer_budget", "The pages held no text that fits.")
+        evidence = untrusted_message(packet, source="webpage", label=heading)
+        messages = [system, question, evidence]
+        assert_messages_isolated(messages)
+        used["knowledge"] = estimate_message_tokens(evidence)
+        plan = allocator.make_plan(
+            buckets=buckets, used=used, truncated=("knowledge",) if len(packet) < len(sources) else (),
+            preserved_signals=("source_citations",), total_input_tokens=estimate_messages_tokens(messages))
+        self.last_budget_plan = plan
+        if on_budget is not None:
+            on_budget(plan)
+        judge = Decisions.of(self.config, "web_statements", self.runtime, cancel=cancel)
+
+        def supported(statements, evidence_text):
+            return judge.supported(statements, evidence_text) if judge is not None else None
+
+        first = None
+        for _ in range(2):
+            with request_scope("web_answer", plan):
+                generated = self.runtime.generate(messages, resolved_mode, mode_cfg, envelope=answer_schema(numbers),
+                                                   cancel=cancel)
+            if generated.canceled:
+                return generated, None
+            if not generated.usable:
+                raise ToolError("incomplete_answer", "The local model did not finish its answer.")
+            answered = read_reply(generated.text, numbers, text, supported)
+            # Several answers or sides of which one is left are no answer either.
+            whole = len(answered.statements) > 1 if answered.kind in {"several", "disputed"} else answered.direct
+            if whole or not answered.dropped or first is not None:
+                break
+            # The answer itself does not hold, and the rest makes little sense without it. The model gets one more
+            # look at the same pages, told what was wrong.
+            first = answered
+            dropped = json.dumps([item.text for item in answered.dropped], ensure_ascii=False)
+            messages += [message("assistant", json.dumps({"kind": answered.kind, "statements": []})),
+                         message("user", RETRY.format(dropped=dropped))]
+        if first is not None and not whole and (answered.kind not in {"several", "disputed"} or not answered.statements):
+            # Neither try gave a direct answer. The page's own words are safer than what is left over.
+            answered = replace(first, statements=[], dropped=[*first.dropped, *answered.dropped],
+                               search=answered.search or first.search)
+        return generated, answered
+
+    def _search_again(self, flow, query, asked, text, *, task_id, cancel):
+        """One more search with the model's own words, or None when they may not leave the computer or say nothing new."""
+        try:
+            query = public_queries_of((query,))[0]
+            words = distinct_words(query)
+            # What the user wrote but the first search left out stays here. The model read only that and public pages.
+            if words <= distinct_words(" ".join(asked)) or words & (distinct_words(text) - distinct_words(" ".join(asked))):
+                return None
+            return flow.lookup_web(json.dumps({"queries": [query]}), task_id=task_id, reason="freshness", cancel=cancel)
+        except ToolError as exc:
+            if exc.code == "canceled":
+                raise
+            return None
+
+    def _answer_from_pages(self, flow, lookup, task, text, mode, route, on_text, cancel, on_status, *, on_budget, start):
+        """Answer with statements that Jarvis checked against the pages, and search once more when they fall short."""
+        def usable(found):
+            pages = [source for source in found.sources if source.kind == "page"]
+            # The search service's own excerpts are better than no answer, as long as that is said.
+            return pages or [source for source in found.sources if source.kind == "snippet"]
+
+        sources, answered, generated, issue = usable(lookup), None, None, None
+        lookups = [lookup]
+        for attempt in range(2):
+            if sources:
+                if on_status is not None:
+                    on_status("Thinking")
+                try:
+                    generated, latest = self._read_pages(sources, task, text, mode, cancel=cancel, on_budget=on_budget)
+                    if generated.canceled:
+                        return generated
+                    if answered is None or latest.statements:
+                        answered = latest
+                except (JarvisError, ToolError) as exc:
+                    if getattr(exc, "code", None) == "canceled":
+                        raise
+                    issue = exc.code if isinstance(exc, ToolError) else "model_unavailable"
+            if attempt or answered is None or answered.statements or not answered.search:
+                break
+            if on_status is not None:
+                on_status("Searching again")
+            more = self._search_again(flow, answered.search, route.queries, text, task_id=task["id"], cancel=cancel)
+            if more is None or not usable(more):
+                break
+            lookups.append(more)
+            known = {source.id for source in sources}
+            fresh = [source for source in usable(more) if source.id not in known]
+            if not fresh:
+                break
+            sources = fresh[:4]
+        check_cancel(cancel)
+        statements = answered.statements if answered is not None else []
+        notices, lines, spoken, cited = [], [], [], {}
+        for statement in statements:
+            links = {source.url: source for source, _ in statement.evidence}
+            cited |= {source.id: source for source in links.values()}
+            lines.append(f"{escape_text(statement.text)} " + " ".join(site_link(source) for source in links.values()))
+            spoken.append(render_plain(statement.text))
+        if statements:
+            if all(source.kind == "snippet" for source in cited.values()):
+                notices.append("I could not open the pages. This comes from the excerpts in the search results.")
+        elif not any(found.sources for found in lookups):
+            notices.append("The live lookup could not complete." if lookup.status == "unavailable"
+                           else "The search found nothing I could read.")
+            notices += [ISSUES[code] for code in lookup.issues if code in ISSUES]
+        elif issue is not None and answered is None:
+            notices.append("I could not finish an answer from these pages.")
+        elif quotes := {sentence: source for item in answered.dropped for source, sentence in item.evidence[:1]}:
+            # The model misread these, and the user can read them without it.
+            notices.append("I could not confirm an answer. This is what the pages say:")
+            for sentence, source in list(quotes.items())[:2]:
+                cited[source.id] = source
+                notices.append(f"\u201c{escape_text(sentence)}\u201d {site_link(source)}")
+        else:
+            notices.append("I could not find this. The pages I read do not answer the question.")
+        if not statements and not cited and sources:
+            closest = {source.url: source for source in sources[:3]}
+            cited = {source.id: source for source in closest.values()}
+            notices.append("Closest pages: " + " ".join(site_link(source) for source in closest.values()))
+        if "provider_auth" in lookup.issues and statements:
+            notices.append(ISSUES["provider_auth"])
+        if lookup.provider == "fixture":
+            notices.append("Fixture evidence. No live lookup took place.")
+        # Answers to a question with one answer read as one paragraph. Sides and cases are easier to tell apart in a list.
+        listed = answered is not None and answered.kind in {"several", "disputed"} and len(lines) > 2
+        body = "\n\n".join([lines[0], "\n".join(f"- {line}" for line in lines[1:])]) if listed else " ".join(lines)
+        said = [line for line in notices if not line.startswith("Closest pages")]
+        status = ("conflict" if answered.kind == "disputed" else "answer") if statements else "unavailable"
+        return self.emit_web(WebTurn(
+            text="\n\n".join(part for part in (body, *notices) if part), spoken_text="\n\n".join([" ".join(spoken), *said]).strip(),
+            finish_reason="stop", lookup=lookup, route=route.reason, answer_status=status,
+            elapsed_ms=round((time.monotonic() - start) * 1000, 2),
+            first_token_ms=generated.first_token_ms if generated is not None else None, answer_issue=issue,
+            citations=tuple({"id": source.id, "url": source.url, "title": source.title} for source in cited.values())), on_text)
+
     def answer_web(self, task_id, text, mode, route, on_text, cancel, on_status=None, *, on_event=None,
-                   on_budget=None, run=None):
+                   on_budget=None, run=None, allowed_queries=()):
         start = time.monotonic()
         flow = ToolFlow(self.config, self.state, self.runtime, web=self.web, on_event=on_event)
+        flow.allowed_queries.update(allowed_queries)
         task, _, _, _ = self.state.snapshot(task_id, 0)
         try:
             lookup = flow.lookup_web(json.dumps({"queries": route.queries}), task_id=task_id,
@@ -895,6 +1066,9 @@ class Turns:
             if run.steering.pending():
                 raise Redirected("Stopped here to follow your next message.")
             text = with_steering(text, run.steered)
+        if getattr(getattr(self.config, "harness", None), "web_grounded_summary", False) is True:
+            return self._answer_from_pages(flow, lookup, task, text, mode, route, on_text, cancel, on_status,
+                                           on_budget=on_budget, start=start)
         pages = [source for source in lookup.sources if source.kind == "page"]
         snippets = [source for source in lookup.sources if source.kind == "snippet"]
         notices = []
@@ -906,11 +1080,11 @@ class Turns:
                            else "The fixture provider could not complete the lookup.")
         elif not pages:
             notices.append("I could not verify an answer from a fetched page.")
+        details = []
         if lookup.issues:
             details = [ISSUES[issue] for issue in lookup.issues if issue in ISSUES]
             if len(details) < len(lookup.issues):
                 details.append("Some search results or pages were unavailable.")
-            notices.extend(details)
         if pages:
             resolved_mode, mode_cfg = self._resolve_mode_cfg(mode)
             harness = getattr(self.config, "harness", None)
@@ -998,25 +1172,41 @@ class Turns:
                 notices.append("The sources disagree.")
             elif status == "partial":
                 notices.append("I could verify only part of the answer.")
+        # Pages that did not open matter only when the answer is missing or incomplete.
+        if not claims or status == "partial":
+            notices.extend(details)
+        elif "provider_auth" in lookup.issues:
+            notices.append(ISSUES["provider_auth"])
         entries = [(source, quote, source_date(source) if status == "conflict" else "") for source, quote in claims]
+        lead_links = ""
+        if claims and status != "conflict":
+            # Say each thing once. A page that only repeats something keeps its link.
+            shown, said, linked = [], [summary] if summary else [], []
+            for source, quote, label in entries:
+                if repeats(quote, said, 0.5 if summary else 0.7) or summary and shown:
+                    linked.append(source)
+                else:
+                    shown.append((source, quote, label))
+                    said.append(quote)
+            extra = {source.url: source for source in linked if source.url not in {item[0].url for item in shown}}
+            lead_links = " ".join(site_link(source) for source in extra.values())
+            entries = shown
         if not claims:
             entries = [(source, source.passage, f"Fetched excerpt, {source_date(source)}") for source in pages[:3]]
-        if snippets:
-            if not claims:
-                entries += [(source, source.passage, "Search snippet, unverified" +
-                             (f", index date {source.index_date}" if source.index_date else "")) for source in snippets[:2]]
-            else:
-                notices.append("Some results had only search snippets. The answer cites fetched pages.")
+        if snippets and not claims:
+            entries += [(source, source.passage, "Search snippet, unverified" +
+                         (f", index date {source.index_date}" if source.index_date else "")) for source in snippets[:2]]
         spoken_parts = [*notices]
         if summary:
             spoken_parts.append(render_plain(summary))
         spoken_parts.extend(f"{label + '. ' if label else ''}{render_plain(quote)}" for _, quote, label in entries)
         spoken = "\n\n".join(spoken_parts)
-        lines = [escape_text(summary)] if summary else []
+        lines = [f"{escape_text(summary)} {lead_links}".rstrip()] if summary else []
         for source, quote, label in entries:
             prefix = f"{label}. " if label else ""
-            citation = f"[{source.id}]({source.url})"
-            lines.append(f"{prefix}{escape_text(quote)} {citation}")
+            lines.append(f"{prefix}{escape_text(quote)} {site_link(source)}")
+        if lead_links and not summary:
+            lines[-1] += f" {lead_links}"
         # Put the direct answer before lookup diagnostics when there is an answer.
         before = notices if not claims or status == "conflict" else []
         after = [] if before else notices
@@ -1027,4 +1217,5 @@ class Turns:
                                      else "unavailable", elapsed_ms=round((time.monotonic() - start) * 1000, 2),
                                      first_token_ms=generated.first_token_ms if generated else None, answer_issue=answer_issue,
                                      citations=tuple({"id": source.id, "url": source.url, "title": source.title}
-                                                     for source in {s.id: s for s, _, _ in entries}.values())), on_text)
+                                                     for source in {s.id: s for s in (
+                                                         *(s for s, _ in claims), *(s for s, _, _ in entries))}.values())), on_text)

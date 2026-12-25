@@ -15,7 +15,6 @@ from jarvis.run_store import ApprovalPending
 from jarvis.runtime import Result
 from jarvis.tool_schema import ToolError
 from jarvis.turns import Turns, WebTurn
-from jarvis.web_search import source_id
 from tests.evals.chat_tools_eval import StandInMail, StandInWeb, StandInWindows
 from tests.test_honesty_and_safety import AgentCase, Scripted, call, say
 
@@ -23,7 +22,7 @@ PAGE = "https://reference.example.org/answer"
 
 
 def quote(text):
-    return say(json.dumps({"assessment": "answer", "claims": [{"source_id": source_id(PAGE), "quote": text}]}))
+    return say(json.dumps({"kind": "clear", "search": "", "statements": [{"text": text, "from": ["1", "2"]}]}))
 
 
 FOUND = quote("The confirmed answer today is Bluebird 42.")

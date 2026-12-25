@@ -648,11 +648,29 @@ Jarvis recognizes requests such as “search,” “look up” and “verify.”
 
 Only standalone public terms belong in a search. Jarvis builds its default query from the current single-line request and screens for common private references. `--public-query` supplies the exact public topic when the local prompt includes private context. It can be used up to twice. File-backed prompts and multiline messages require separate public terms for a lookup. For example, `ask 1 --file private-notes.txt --public-query "Ontario public ferry fare policy"` keeps the file out of the provider request. For `search`, add a second query with `--also`.
 
+### How an answer is made
+
+With the **Expanded** harness, an answer goes through these steps:
+
+1. **Read.** Jarvis reads up to four result pages at the same time. When fewer than three can be read, it asks the search service for its own copy of up to three that failed.
+2. **Compare.** The model first says how the pages relate, and that shapes the answer: one clear answer, several right ones that depend on something, older pages that are out of date, or a real dispute, where it gives each side and picks none.
+3. **Answer.** It writes one to four short statements and names the numbered sentences behind each one.
+4. **Check.** Every number must stand in those sentences or the question. A statement that is not nearly a copy of a sentence is then judged by its meaning, in a separate request that sees only the related sentences. A statement that fails is left out. If that removes the answer itself, the model reads the pages once more, told what was wrong.
+5. **Search again.** When the pages do not answer the question, the model can propose one better search. It runs only if it passes the privacy checks and holds nothing you wrote that the first search left out.
+
+If it still has no answer, Jarvis says so and shows what the pages say or links the closest ones. The check catches most mistakes, not all, and it cannot tell that a page itself is wrong. To skip the check by meaning and compare words instead, which is faster, set `web_statements = false` under `[decisions]`.
+
+The design follows published work: naming the kind of conflict ([Cattan et al., 2025](https://arxiv.org/abs/2506.08500)), checking each statement against its source ([MiniCheck](https://arxiv.org/abs/2404.10774)) and searching again when the results fall short ([Corrective RAG](https://arxiv.org/abs/2401.15884)).
+
+Other models copy whole sentences as quotes, and Jarvis shows only those that match the page.
+
+`python -m tests.evals.web_answers_eval --pages FOLDER` asks real questions on the live web. It has a practice set and a held-out set, which prints only totals.
+
 ### Search privacy check
 
 Every search, from the window or the command line, passes two checks before it is sent. The first looks for common private patterns, such as email addresses, file paths, access keys and the word "confidential". The second is a small classifier on your computer that judges whether the terms are about private people or business, such as "overdue invoice for" a named customer.
 
-The second check makes mistakes both ways. On 105 test queries it was not trained on, it stopped 42 of 45 private ones and wrongly stopped 6 of 60 public ones. Most of those were names it did not know or recent news. Do not rely on it to catch everything. If it stops a public search, word the search differently.
+The second check makes mistakes both ways. On 105 test queries it was not trained on, it stopped 42 of 45 private ones and wrongly stopped 6 of 60 public ones. Most of those were names it did not know or recent news. Do not rely on it to catch everything. If you started the message with words such as "look up" in the window, Jarvis then asks whether to send the search anyway. A search with a private pattern, such as an email address, is never sent. Otherwise, word the search differently.
 
 It uses the same embedding model as Knowledge, which Jarvis downloads from Hugging Face the first time either one needs it. If the model cannot be downloaded or loaded, Jarvis sends no search and says so. To search with the pattern check only, set `privacy_check = false` under `[search]`.
 
@@ -660,7 +678,7 @@ The classifier was trained on made-up queries. `python -m tests.evals.query_priv
 
 ### Search limits
 
-The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher reads up to four pages at the same time and uses the start of a page that is longer than `page_bytes`. It follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives fetched passages only. The pages stay out of saved history and durable memory. When the [model chooses tools](#tools-the-model-chooses), the answer is kept for follow-up questions, and otherwise the whole search turn stays out. Tool events record route and outcome codes.
+The default budget allows two queries and five page requests including redirect hops, with 12 seconds for the lookup and four seconds per request. Reduce those limits in `[search]` as needed. The fetcher reads up to four pages at the same time and uses the start of a page that is longer than `page_bytes`. It stops at four readable pages, or at three when the rest are slow. It follows public HTTP(S) destinations, extracts readable HTML or plain text and tries to cover distinct publishers. Jarvis checks citation IDs and selected lines against the supplied passages. Search snippets are shown as unverified partial evidence. The model receives page text, or the search service's excerpts when no page can be read, and the reply then says so. The pages stay out of saved history and durable memory. When the [model chooses tools](#tools-the-model-chooses), the answer is kept for follow-up questions, and otherwise the whole search turn stays out. Tool events record route and outcome codes.
 
 Press **Ctrl+C** during lookup or inference to cancel. New clients can call `jarvis.turns.Turns.ask` with a cancellation event. Web replies provide `spoken_text` for narration and `text` with clickable citations for transcripts. Voice and desktop chat use this same turn entry point.
 

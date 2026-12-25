@@ -120,6 +120,7 @@ hotkey = "Ctrl+Alt+J"  # Opens the quick overlay from any app. "off" turns the s
 # The main model settles these itself, in about a third of a second each.
 routing = true  # Whether an unclear message needs Deep thinking or your documents.
 memory_conflicts = true  # Whether a suggested fact contradicts a saved one.
+web_statements = true  # Whether the web pages really say what an answer says. Takes about three seconds.
 
 [bridge]
 enabled = false  # Opt-in localhost API for the Chrome extension (run `jarvis bridge pair` first).

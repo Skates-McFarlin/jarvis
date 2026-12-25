@@ -217,15 +217,24 @@ class ChatLoop:
     def _check_search(self, query: str) -> str:
         """Return a query that may leave the computer, or raise. The user decides when it may hold something private."""
         query = public_queries([query])[0]
-        self.flow.screen_queries([query])
+        try:
+            self.flow.screen_queries([query])
+        except ToolError as exc:
+            if exc.code != "private_query" or self.attempt.confirm is None:
+                raise
+            self._ask_to_search(query, "Jarvis's privacy check thinks these search terms may be private. They leave "
+                                       "this computer if you approve.")
+            self.flow.allowed_queries.add(query)
+            return query
         added = distinct_words(query) - distinct_words(self.request.text)
         if added and (self.attempt.taint.private or added & self.work.private_words):
-            self.flow.confirm_write(
-                self.attempt, "web_search", "Search the web",
-                f"search: {query}\n\nThe search terms leave this computer. Check that they hold nothing private.",
-                self.request.cancel, always=True)
-            self.attempt.taint.approved = False  # That yes covered this search, not a later write.
+            self._ask_to_search(query, "The search terms leave this computer. Check that they hold nothing private.")
         return query
+
+    def _ask_to_search(self, query: str, why: str) -> None:
+        self.flow.confirm_write(self.attempt, "web_search", "Search the web", f"search: {query}\n\n{why}",
+                                self.request.cancel, always=True)
+        self.attempt.taint.approved = False  # That yes covered this search, not a later write.
 
     def _check_address(self, url: str) -> str:
         """Return an address that may be opened, or raise. The user decides when it could carry something Jarvis read."""
@@ -394,7 +403,8 @@ class ChatLoop:
         question = request.text if distinct_words(query) <= distinct_words(request.text) else f"{query}\n\n(The user wrote: {request.text})"
         reply = self.turns.answer_web(request.task_id, question, request.mode, WebRoute("freshness", (query,)),
                                       request.on_text, request.cancel, request.on_status, on_event=request.on_event,
-                                      on_budget=request.on_budget, run=request.run)
+                                      on_budget=request.on_budget, run=request.run,
+                                      allowed_queries=self.flow.allowed_queries)
         if getattr(reply, "canceled", False):
             return reply
         if request.on_speech is not None:
@@ -408,9 +418,20 @@ class ChatLoop:
         self.attempt.taint.ask_always = True
         return self.attempt
 
-    def search(self, query: str) -> Any:
-        """Answer a message that is a search by its own words."""
+    def search(self, query: str, *, ask: bool = False) -> Any:
+        """Answer a message that is a search by its own words. ask is set when the privacy check doubted them."""
         self._start()
+        if ask:
+            try:
+                query = self._check_search(query)
+            except ToolError as exc:
+                if exc.code != "confirmation_denied":
+                    raise
+                from .turns import WebTurn
+
+                refused = "You did not approve the search, so nothing was sent."
+                return self.turns.emit_web(WebTurn(text=refused, spoken_text=refused, route="private_query",
+                                                   finish_reason="stop"), self.request.on_text)
         return self._verified_answer(query)
 
     def run(self) -> Any:
@@ -616,5 +637,5 @@ class ChatLoop:
 
 def plain_answer(text: str, limit: int = 1200) -> str:
     """A cited answer without its links, short enough to keep in the chat history."""
-    bare = re.sub(r"\s*\[W[0-9a-f]{12}\]\([^)\s]*\)", "", text)
+    bare = re.sub(r"\s*\[[^\]\s]+\]\(https?://[^)\s]*\)", "", text)
     return bare if len(bare) <= limit else f"{bare[:limit].rsplit(' ', 1)[0]} ..."

@@ -696,6 +696,9 @@ class _FakeExpandedLlama(Llama):
         self._replies = list(replies)
         self.calls: list[dict] = []
 
+    def choose(self, prompt, letters, *, cancel=None):
+        return None
+
     def generate(self, messages, mode_name, mode, on_text=None, **kwargs):
         self.calls.append({
             "messages": messages,
@@ -864,7 +867,7 @@ class HarnessTierAnd32GBModelTests(unittest.TestCase):
         self.assertEqual(turns.config.context, 32768)
         self.assertEqual(turns.config.tools["proposal_mode"], "auto")
         self.assertEqual(turns.config.tools["plan_mode"], "auto")
-        self.assertEqual(turns.config.search["passage_chars"], 3600)
+        self.assertEqual(turns.config.search["passage_chars"], 1700)
         self.assertEqual(turns.config.search["max_queries"], 4)
         self.assertEqual(turns.config.search["max_fetches"], 8)
         self.assertGreaterEqual(turns.config.timeout_seconds, 360.0)
@@ -1063,13 +1066,16 @@ class HarnessTierAnd32GBModelTests(unittest.TestCase):
         self.assertIn("The adult crossing fare is 12 dollars starting January 2026.", reply_compact.text)
         self.assertNotIn("Adult crossing fares are 12 dollars", reply_compact.text)
 
-        # Expanded: grounded summary enabled alongside verified quote.
-        rt_expanded = _FakeExpandedLlama([Result(text=model_json, finish_reason="stop")])
+        # Expanded: the model picks a numbered sentence, and its own wording leads when that sentence supports it.
+        rt_expanded = _FakeExpandedLlama([Result(text=(
+            '{"kind":"clear","search":"","statements":[{"from":["1"],'
+            '"text":"Adult crossing fares are 12 dollars as of January 2026."}]}'), finish_reason="stop"),
+            Result(text="[true]", finish_reason="stop")])
         reply_expanded = Turns(expanded_cfg, self.state, rt_expanded, web=fake_web).ask(
             task_id, "Verify the latest ferry fare", online=True, public_queries=("ferry fare",)
         )
         self.assertIn("Adult crossing fares are 12 dollars as of January 2026.", reply_expanded.text)
-        self.assertIn("The adult crossing fare is 12 dollars starting January 2026.", reply_expanded.text)
+        self.assertIn("[example.org](https://example.org/ferry)", reply_expanded.text)
 
     def test_tuning_map_preserves_qwen4_lazy_mode_and_mtp_and_reports_fit_mib(self):
         from jarvis.qml_bridge.app_state_models import build_tuning_dict, preview_model_tuning, tuning_from_map

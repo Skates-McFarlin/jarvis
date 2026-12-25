@@ -25,7 +25,9 @@ LOCAL_INTENT = re.compile(r"^\s*(?:write|draft|rewrite|edit|translate|summarize|
                           r"tell (?:a|me a) story|calculate|solve|explain (?:the concept|how))\b", re.I)
 PRIVATE = re.compile(
     r"\b(?:clipboard|screenshot|screen capture|conversation history|chat history|retrieved memory|project memory|"
-    r"attachment|attached|internal|confidential|private|password|passcode|credential|api[-_ ]?key|token|secret|"
+    r"attachment|attached|internal(?= (?:memos?|documents?|docs?|reports?|e-?mails?|meetings?|tools?|wiki|only|use|"
+    r"roadmaps?|projects?|polic(?:y|ies)|reviews?|audits?|notes?|data|plans?|strategy|budgets?|pricing|servers?|"
+    r"systems?|networks?|tickets?|files?|company|team|staff|code ?names?))|confidential|private|password|passcode|credential|api[-_ ]?key|token|secret|"
     r"(?:from|as) (?:earlier|discussed|above)|as (?:I|we) (?:said|discussed)|(?:as|in) (?:my|our) last message|"
     r"account number|social insurance number|social security number|locally stored|local (?:file|document)|"
     r"uploaded|localhost|this (?:file|text|document|message|email|conversation|address|phone number)|"

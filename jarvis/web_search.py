@@ -1,6 +1,7 @@
 """Read-only search providers, page extraction, and per-turn evidence collection."""
 
 import json
+import math
 import re
 import threading
 import time
@@ -26,6 +27,12 @@ EXA_ENDPOINT = "https://mcp.exa.ai/mcp"
 PARALLEL_ENDPOINT = "https://mcp.parallel.ai/mcp"
 # How long a provider that just failed is tried last, so that each search does not wait for it again.
 COOLDOWN_SECONDS = 120
+# A lookup is done with this many readable pages, or with three once the pages have taken this long.
+ENOUGH_PAGES, SLOW_SECONDS = 4, 2.5
+# Text kept of a search result's excerpt, and of a page that the search service read for Jarvis.
+SNIPPET_CHARS, READER_CHARS = 1200, 20000
+# With fewer pages than this, the search service is asked for its copy of results that did not open.
+FEW_PAGES, READER_PAGES, READER_SECONDS = 3, 3, 6
 _failed_until: dict[str, float] = {}
 MEDIA = ("text/html", "application/xhtml+xml", "text/plain")
 REDIRECTS = {301, 302, 303, 307, 308}
@@ -96,6 +103,14 @@ def clean(value):
                             or char in "\n\t\r").split())
 
 
+def clean_lines(value, limit):
+    """Text without control characters and Markdown marks, cut at the end of a sentence when it is too long."""
+    value = re.sub(r"!?\[([^\]\n]*)\]\([^)\s]*\)", r"\1", value)
+    lines = (clean(re.sub(r"^\s*(?:#{1,6}\s+|[*+-]\s+|>\s*)|\*\*|__|^\s*\|?[\s|:-]+\|?\s*$", "", line)).strip("| ")
+             for line in value.splitlines())
+    return _trim_passage("\n".join(line for line in lines if line), limit)
+
+
 def safe_date(value):
     if isinstance(value, str) and re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", value):
         try:
@@ -133,7 +148,7 @@ class BraveSearch:
             if not isinstance(rows, list):
                 raise ValueError
             return [Hit(row["url"], clean(unescape(row["title"]))[:180],
-                        clean(unescape(re.sub(r"</?(?:b|strong|em)>", "", row.get("description") or "")))[:450],
+                        clean(unescape(re.sub(r"</?(?:b|strong|em)>", "", row.get("description") or "")))[:SNIPPET_CHARS],
                         safe_date(row.get("page_age")))
                     for row in rows[:count] if row.get("family_friendly", True)]
         except (AttributeError, KeyError, RecursionError, ValueError, TypeError):
@@ -146,6 +161,7 @@ class ExaSearch:
     endpoint = EXA_ENDPOINT
     label = "Exa"
     tool = "web_search_exa"
+    reader = "web_fetch_exa"
 
     _PROTOCOL_VERSION = "2025-03-26"
     _HEADER_LINE = re.compile(
@@ -272,7 +288,7 @@ class ExaSearch:
         return value
 
     @classmethod
-    def _hits_from_structured(cls, payload):
+    def _hits_from_structured(cls, payload, chars=SNIPPET_CHARS):
         if isinstance(payload, dict):
             rows = payload.get("results") or payload.get("items") or payload.get("data")
         elif isinstance(payload, list):
@@ -293,19 +309,19 @@ class ExaSearch:
             highlights = (row.get("highlights") or row.get("excerpts") or row.get("text") or row.get("snippet")
                           or row.get("summary") or "")
             if isinstance(highlights, list):
-                highlights = " ".join(str(item) for item in highlights if isinstance(item, str))
+                highlights = "\n".join(str(item) for item in highlights if isinstance(item, str))
             published = (row.get("publishedDate") or row.get("published_date") or row.get("publish_date")
                          or row.get("published") or row.get("date") or "")
-            hits.append(Hit(url, clean(str(title))[:180], clean(str(highlights))[:450],
+            hits.append(Hit(url, clean(str(title))[:180], clean_lines(str(highlights), chars),
                             safe_date(str(published).strip())))
         return hits
 
     @classmethod
-    def _parse_text_hits(cls, text):
+    def _parse_text_hits(cls, text, chars=SNIPPET_CHARS):
         stripped = text.lstrip()
         if stripped.startswith("{") or stripped.startswith("["):
             try:
-                structured = cls._hits_from_structured(json.loads(stripped))
+                structured = cls._hits_from_structured(json.loads(stripped), chars)
                 if structured:
                     return structured
             except (RecursionError, TypeError, ValueError):
@@ -324,7 +340,7 @@ class ExaSearch:
                 lines.pop()
             url = cls._extract_url(current["url"])
             if url:
-                hits.append(Hit(url, clean(current["title"])[:180], clean("\n".join(lines))[:450],
+                hits.append(Hit(url, clean(current["title"])[:180], clean_lines("\n".join(lines), chars),
                                 safe_date(current["published"].strip())))
             current = None
 
@@ -377,9 +393,36 @@ class ExaSearch:
     def arguments(query, count):
         return {"query": query, "objective": query, "numResults": count}
 
+    @staticmethod
+    def read_arguments(urls, objective):
+        return {"urls": urls, "maxCharacters": 12000}
+
     def search(self, query, *, count, deadline, cancel):
+        return self._parse_result(self._call(self.tool, self.arguments(query, count), deadline, cancel))[:count]
+
+    def read(self, urls, objective, *, deadline, cancel):
+        """The service's own copy of pages it found. Returns {url: text} for those it has."""
+        result = self._call(self.reader, self.read_arguments(urls, objective), deadline, cancel)
+        text = "\n".join(part.get("text") or "" for part in result.get("content") or () if isinstance(part, dict))
+        # Exa writes each page as Markdown under its title and address.
+        pages = re.split(r"(?m)^# [^\n]*\nURL: (\S+)\n(?:Published: [^\n]*\n)?(?:Author: [^\n]*\n)?", text)
+        if len(pages) > 2:
+            return {url: clean_lines(body, READER_CHARS) for url, body in zip(pages[1::2], pages[2::2]) if body.strip()}
+        return {hit.url: hit.snippet for hit in self._parse_result(result, chars=READER_CHARS) if hit.snippet}
+
+    def _parse_result(self, result, chars=SNIPPET_CHARS):
+        if isinstance(result.get("structuredContent"), (dict, list)):
+            if structured := self._hits_from_structured(result["structuredContent"], chars):
+                return structured
+        try:
+            text = "\n".join(part["text"] for part in result["content"] if part.get("type") == "text")
+        except (AttributeError, KeyError, TypeError):
+            raise ToolError("provider_response", f"{self.label} returned an invalid response.") from None
+        return self._parse_text_hits(text, chars)
+
+    def _call(self, tool, arguments, deadline, cancel):
         payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": self.tool, "arguments": self.arguments(query, count)}}).encode()
+            "name": tool, "arguments": arguments}}).encode()
         response = data = None
         for attempt in range(2):
             response = self.transport.request(
@@ -408,14 +451,11 @@ class ExaSearch:
             if data.get("error") or result.get("isError"):
                 limited = re.search(r"rate.?limit|\b429\b", json.dumps(data), re.I)
                 raise ToolError("provider_rate_limit" if limited else "provider_failed", f"{self.label} did not return results.")
-            if isinstance(result.get("structuredContent"), (dict, list)):
-                structured = self._hits_from_structured(result["structuredContent"])
-                if structured:
-                    return structured[:count]
-            text = "\n".join(part["text"] for part in result["content"] if part.get("type") == "text")
-        except (AttributeError, KeyError, RecursionError, StopIteration, TypeError, ValueError):
+            if not result.get("content") and not result.get("structuredContent") and "content" not in result:
+                raise KeyError("content")
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
             raise ToolError("provider_response", f"{self.label} returned an invalid response.") from None
-        return self._parse_text_hits(text)[:count]
+        return result
 
 
 class ParallelSearch(ExaSearch):
@@ -424,10 +464,15 @@ class ParallelSearch(ExaSearch):
     endpoint = PARALLEL_ENDPOINT
     label = "Parallel"
     tool = "web_search"
+    reader = "web_fetch"
 
     @staticmethod
     def arguments(query, count):
         return {"objective": query, "search_queries": [query]}
+
+    @staticmethod
+    def read_arguments(urls, objective):
+        return {"urls": urls, "objective": objective[:200]}
 
 
 class FallbackSearch:
@@ -471,6 +516,21 @@ class FallbackSearch:
         raise failure
 
 
+    def read(self, urls, objective, *, deadline, cancel):
+        """Copies of these pages from the service that found them, or from the next one that can read."""
+        readers = [(name, provider) for name, provider in self.providers if hasattr(provider, "read")]
+        for _, provider in sorted(readers, key=lambda item: item[0] != self.used):
+            try:
+                if found := provider.read(urls, objective, deadline=deadline, cancel=cancel):
+                    return found
+            except ToolError as exc:
+                if exc.code == "canceled":
+                    raise
+            if time.monotonic() >= deadline:
+                break
+        return {}
+
+
 class FixtureWeb:
     """Operator-selected synthetic data. Neither lookup nor page fetch uses the network."""
 
@@ -497,7 +557,9 @@ class FixtureWeb:
 
 class PageHTML(HTMLParser):
     omitted = {"script", "style", "head", "template", "noscript", "svg", "nav", "footer", "aside", "form"}
-    blocks = {"article", "main", "section", "div", "p", "li", "tr", "br", "h1", "h2", "h3", "h4", "blockquote"}
+    blocks = {"article", "main", "section", "div", "p", "li", "tr", "br", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+              "dt", "pre", "figcaption", "caption"}
+    cells = {"td", "th", "dd"}  # Without a space, the name and the value of a table row become one word.
     void = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
             "track", "wbr"}
 
@@ -523,6 +585,8 @@ class PageHTML(HTMLParser):
             self.skip.append(tag)
         if not self.skip and tag in self.blocks:
             self.body.append("\n")
+        elif not self.skip and tag in self.cells:
+            self.body.append(" ")
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -574,9 +638,11 @@ def relevant_passage(text, query_terms, max_chars=DEFAULT_PASSAGE_CHARS):
     step_words = 65 if block_limit <= 720 else 120
     blocks = []
     order = 0
+    rich = max_chars > DEFAULT_PASSAGE_CHARS  # With this much room, choose by how much a line says about the question.
     for line in text.splitlines():
         line = clean(line)
-        if len(line) < 24:
+        # A short line is usually a menu entry, unless it holds a fact such as "Latest release: 3.15.3".
+        if len(line) < 24 and not (len(line) > 7 and re.search(r"\d", line) and terms(line) & query_terms):
             continue
         if len(line) <= block_limit:
             score = len(terms(line) & query_terms)
@@ -593,14 +659,27 @@ def relevant_passage(text, query_terms, max_chars=DEFAULT_PASSAGE_CHARS):
                 break
     if not blocks:
         return ""
+    if rich:
+        # A word that most lines of the page share, such as the site's name, says little about any one of them.
+        matched = [terms(part) & query_terms for _, _, part in blocks]
+        weight = {term: math.log(1 + len(blocks) / sum(term in found for found in matched))
+                  for term in set().union(*matched)}
+        scores = [sum(weight[term] for term in found) for found in matched]
+        best = max(scores)
+        # The lines around the best ones often hold the rest of the fact.
+        near = {index + step for index in sorted(range(len(scores)), key=lambda i: (-scores[i], i))[:3]
+                if scores[index] for step in (-1, 1)}
+        blocks = [(max(score, 0.4 * best) if index in near else score, place, part)
+                  for index, (score, (_, place, part)) in enumerate(zip(scores, blocks))]
     blocks.sort(key=lambda block: (-block[0], block[1]))
-    first_score, _, first = blocks[0]
+    first_score, first_order, first = blocks[0]
     chosen = [_trim_passage(first, max_chars)]
+    places = [first_order]
     used = len(chosen[0])
     seen_words = [set(chosen[0].split())]
     if first_score > 0:
-        min_extra_score = max(1, first_score - 1) if max_chars <= DEFAULT_PASSAGE_CHARS else 1
-        for score, _, part in blocks[1:]:
+        min_extra_score = max(1, first_score - 1) if not rich else 0.35 * first_score
+        for score, place, part in blocks[1:]:
             if score < min_extra_score:
                 continue
             head_words = set(part.split()[:12])
@@ -610,14 +689,16 @@ def relevant_passage(text, query_terms, max_chars=DEFAULT_PASSAGE_CHARS):
             if remaining < 60:
                 break
             snippet = part if len(part) <= remaining else _trim_passage(part, remaining)
-            if len(snippet) < 60:
+            if len(snippet) < 60 and snippet != part:
                 continue
             chosen.append(snippet)
+            places.append(place)
             used += 1 + len(snippet)
             seen_words.append(set(snippet.split()))
             if max_chars - used - 1 < 60:
                 break
-    return "\n".join(chosen)[:max_chars]
+    # In the order of the page, because a sentence often leans on the one before it.
+    return "\n".join(part for _, part in sorted(zip(places, chosen)))[:max_chars]
 
 
 def source_id(url):
@@ -655,6 +736,16 @@ def extract_page(url, response, query_terms, *, max_chars=DEFAULT_PASSAGE_CHARS)
                         "updated": ("article:modified_time", "datemodified", "last-modified")}.items():
         dates[field] = next((value for key in keys if (value := safe_date(page.meta.get(key)))), None)
     return url, title, passage, dates
+
+
+class _EitherSet:
+    """Looks like an event that is set when any of these is."""
+
+    def __init__(self, *events):
+        self.events = [event for event in events if event is not None]
+
+    def is_set(self):
+        return any(event.is_set() for event in self.events)
 
 
 class FetchBudget:
@@ -744,6 +835,39 @@ class WebSearch:
 
         return read_page(url, part, self.transport, chars=part_chars(self.context), cancel=cancel)
 
+    def _repair(self, results, order, hits, queries, query_terms, budget, cancel):
+        """Fill in results that did not open with the search service's own copy, when few pages were readable.
+
+        The service only gets back addresses that it returned itself, and the same search terms.
+        """
+        def readable(index):
+            source = results[index][0]
+            return source is not None and source.kind == "page"
+
+        if not hasattr(self.provider, "read") or sum(map(readable, results)) >= FEW_PAGES:
+            return
+        missing = {order[index]: index for index in sorted(results) if not readable(index)}
+        missing = dict(list(missing.items())[:READER_PAGES])
+        if not missing:
+            return
+        try:
+            copies = self.provider.read(list(missing), " ".join(queries), cancel=cancel,
+                                        deadline=min(budget.deadline + 2, time.monotonic() + READER_SECONDS))
+        except ToolError as exc:
+            if exc.code == "canceled":
+                raise
+            return
+        for url, text in copies.items():
+            try:
+                index = missing.get(public_url(url))
+            except ToolError:
+                continue
+            passage = relevant_passage(text, query_terms, self.passage_chars)
+            if index is not None and len(passage) >= 55 and terms(passage) & query_terms:
+                hit = hits[order[index]]
+                results[index] = (Source(source_id(order[index]), order[index], hit.title, "page", self.clock(), passage,
+                                         published=hit.index_date), None)
+
     def lookup(self, queries, cancel=None):
         check_cancel(cancel)
         if self.provider is None:
@@ -786,13 +910,13 @@ class WebSearch:
             host = urlsplit(url).hostname.removeprefix("www.")
             (repeated if host in hosts else diverse).append(url)
             hosts.add(host)
-        waiting = diverse + repeated
+        waiting, stop = diverse + repeated, threading.Event()
 
         def read(url):
             """The source for one result and the code of what went wrong, either of which may be None."""
             hit, fetched_url = hits[url], url
             try:
-                fetched_url, response = budget.fetch(url, self.transport, cancel)
+                fetched_url, response = budget.fetch(url, self.transport, _EitherSet(stop, cancel))
                 fetched_url, title, passage, dates = extract_page(
                     fetched_url, response, query_terms, max_chars=self.passage_chars
                 )
@@ -800,7 +924,8 @@ class WebSearch:
                               passage, **dates), None
             except ToolError as exc:
                 if exc.code == "canceled":
-                    raise
+                    check_cancel(cancel)
+                    return None, None  # Jarvis itself stopped waiting for this page.
                 # Retain index text only when the destination was reachable or the page returned unsupported content.
                 if exc.code not in {"page_unavailable", "thin_page", "unsupported_page", "response_limit",
                                     "unsupported_encoding"} or not hit.snippet:
@@ -809,8 +934,13 @@ class WebSearch:
                               index_date=hit.index_date), exc.code
 
         results, running, started = {}, {}, 0
+        reading, read_pages = time.monotonic(), 0
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="jarvis-page") as pool:
             while True:
+                if read_pages >= ENOUGH_PAGES or read_pages >= 3 and time.monotonic() - reading > SLOW_SECONDS:
+                    # The answer is almost always in these. A slow site is not worth waiting for.
+                    stop.set()
+                    started = len(waiting)
                 while started < len(waiting) and len(running) < 4:
                     used = max(started, budget.count)
                     # Keep a request for each page being read and for this one, so that each can follow a redirect.
@@ -825,8 +955,10 @@ class WebSearch:
                     started += 1
                 if not running:
                     break
-                for done in wait(running, return_when=FIRST_COMPLETED).done:
-                    results[running.pop(done)] = done.result()
+                for done in wait(running, timeout=0.25, return_when=FIRST_COMPLETED).done:
+                    results[running.pop(done)] = found = done.result()
+                    read_pages += found[0] is not None and found[0].kind == "page"
+        self._repair(results, waiting, hits, queries, query_terms, budget, cancel)
         for _, (source, issue) in sorted(results.items()):
             if issue:
                 issues.append(issue)

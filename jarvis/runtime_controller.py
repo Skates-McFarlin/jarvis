@@ -18,6 +18,7 @@ from .desktop_turn import DesktopTurn
 from .errors import classify_error
 from .mail_triage import MailTriage
 from .memory_suggest import MemorySuggester
+from .prompt_warmup import PromptWarmup
 from .recovery import RecoveredRun, RecoveryReport, RunJournal
 from .run_store import ApprovalPending, EventTail, LocalSteps, RunEvents, RunSteps, content_fingerprint
 from .runtime_submissions import RunHandle, ShutdownReport, _RuntimeSubmissionsMixin, _TrackedRun
@@ -94,6 +95,7 @@ class RuntimeController(_RuntimeSubmissionsMixin):
         self._shutdown_report: ShutdownReport | None = None
         self._last_recovery_report: RecoveryReport | None = None
         self.memory_suggester = MemorySuggester(state=state)
+        self.prompt_warmup = PromptWarmup()
         self.sleep_scheduler: Any | None = None
         # Called when shutdown has canceled the runs, before it waits for them, to end what they may be waiting for.
         self.on_closing: Callable[[], None] | None = None
@@ -564,6 +566,8 @@ class RuntimeController(_RuntimeSubmissionsMixin):
             if self._shutting_down:
                 raise JarvisError("RuntimeController is shutting down; new work cannot be submitted.")
             self._runs[handle.run_id] = _TrackedRun(handle, thread)
+        if handle.kind in MODEL_RUN_KINDS:
+            self.prompt_warmup.cancel()  # The model is needed now.
         if self.governor is not None and handle.kind in MODEL_RUN_KINDS:
             self.governor.begin_turn(handle.run_id)
 
@@ -715,6 +719,7 @@ class RuntimeController(_RuntimeSubmissionsMixin):
             else:
                 joined += 1
 
+        self.prompt_warmup.cancel()
         try:
             self.memory_suggester.shutdown(timeout=max(0.0, deadline - time.monotonic()))
         except Exception:

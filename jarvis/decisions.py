@@ -7,11 +7,14 @@ A decision is None when the model cannot give one: the server is stopped, busy o
 probabilities, or the reply is not one of the options. Callers then keep to their own rules.
 """
 
-from .config import JarvisError
+import json
+
+from .config import JarvisError, Mode
 from .runtime import turn_time_limit
 
 
 TIME_LIMIT = 5.0  # Seconds. A decision that takes longer is dropped, so it cannot hold up a reply for long.
+SUPPORT_TIME_LIMIT = 15.0  # Seconds for judging the statements of one web answer.
 MAX_CHARS = 3000
 MIN_OPTION_SHARE = 0.5  # The options together must be at least this likely as the reply.
 
@@ -58,6 +61,29 @@ class Decisions:
         return self._ask(f"Saved fact: {saved}\nNew fact: {new}",
                          "Decide whether the statement is true.", "The new fact contradicts the saved fact.", (
             "false - both can be true at the same time", "true - both cannot be true at the same time"))
+
+    def supported(self, statements, text):
+        """For each statement, whether the text says all of it. None when the model gives no usable reply.
+
+        All are judged in one reply. One question each would read the same text again every time.
+        """
+        if self.cancel is not None and self.cancel.is_set():
+            return None
+        listed = "\n".join(f"{number}. {statement}" for number, statement in enumerate(statements, 1))
+        prompt = (f"Text:\n{text}\n\nStatements:\n{listed}\n\nFor each statement: does the text state or directly imply "
+                  "every part of it, including who, what, when and how much? false when a part is missing from the text, "
+                  "differs from it, or is said there about something else. Reply with a JSON list of true or false, one "
+                  "for each statement, in order.")
+        verdicts = {"type": "array", "items": {"type": "boolean"}, "minItems": len(statements), "maxItems": len(statements)}
+        try:
+            with turn_time_limit(SUPPORT_TIME_LIMIT):
+                reply = self.runtime.generate([{"role": "user", "content": prompt}], "fast",
+                                              Mode(8 * len(statements) + 16, 0.0, 1.0, 1), envelope=verdicts, cancel=self.cancel)
+            found = json.loads(reply.text)
+        except (JarvisError, OSError, ValueError, AttributeError):
+            return None
+        return found if isinstance(found, list) and len(found) == len(statements) and all(
+            isinstance(item, bool) for item in found) else None
 
     def _ask(self, state, task, question, options):
         """Probability of the second of two options, or None."""

@@ -355,6 +355,18 @@ class AppState(QObject):
             self._refresh_hardware_telemetry()
             # A switch asked for during this one, or during a turn that has since ended, runs now.
             self._drain_pending_model_switch()
+            self._warm_up_model()
+
+    def _warm_up_model(self) -> None:
+        """Let a model that has just loaded read the chat's instructions, unless something else needs it now."""
+        switcher = getattr(self._context, "model_switcher", None)
+        turns = getattr(self._context, "turns", None)
+        controller = getattr(getattr(self._context, "adapter", None), "controller", None)
+        if (turns is None or not hasattr(controller, "prompt_warmup") or self._is_streaming or self._model_switch_run_id
+                or not isinstance(getattr(switcher, "_lifecycle", None), SubprocessLlamaLifecycle)
+                or not switcher.model_loaded):
+            return
+        controller.prompt_warmup.start(turns)
 
     # -- Runtime adapter event handlers ------------------------------------
 
