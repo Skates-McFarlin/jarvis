@@ -15,8 +15,210 @@ Rectangle {
 
     function confirmDelete(taskId, title) {
         deletePopup.taskId = taskId
+        deletePopup.sectionId = 0
         deletePopup.chatTitle = title
         deletePopup.open()
+    }
+
+    function confirmDeleteSection(sectionId, name) {
+        deletePopup.taskId = -1
+        deletePopup.sectionId = sectionId
+        deletePopup.chatTitle = name
+        deletePopup.open()
+    }
+
+    // Every change reloads the list, which would otherwise jump back to the top.
+    function keepScroll(change) {
+        const offset = historyList.contentY - historyList.originY
+        change()
+        historyList.forceLayout()
+        historyList.contentY = historyList.originY + offset
+        historyList.returnToBounds()
+    }
+
+    function showChatMenu(taskId, title, sectionId) {
+        chatMenu.taskId = taskId
+        chatMenu.chatTitle = title
+        chatMenu.sectionId = sectionId
+        chatMenu.popup()
+    }
+
+    function showSectionMenu(sectionId, name) {
+        sectionMenu.sectionId = sectionId
+        sectionMenu.sectionName = name
+        sectionMenu.popup()
+    }
+
+    // taskId: a chat to put in the new section, or -1
+    function newSection(taskId) {
+        sectionPopup.edit(0, "", taskId)
+    }
+
+    PanelMenu {
+        id: chatMenu
+        objectName: "chatMenu"
+
+        property int taskId: -1
+        property string chatTitle: ""
+        property int sectionId: 0
+
+        function moveTo(sectionId) {
+            sidebar.keepScroll(() => ChatVM.moveChatToSection(chatMenu.taskId, sectionId))
+        }
+
+        Instantiator {
+            model: ChatVM.sections
+            delegate: PanelMenuItem {
+                required property var modelData
+                text: modelData.name
+                iconName: modelData.sectionId === chatMenu.sectionId ? "check" : "folder"
+                onTriggered: chatMenu.moveTo(modelData.sectionId)
+            }
+            onObjectAdded: (index, object) => chatMenu.insertItem(index, object)
+            onObjectRemoved: (index, object) => chatMenu.removeItem(object)
+        }
+        PanelMenuItem {
+            text: "New section\u2026"
+            iconName: "plus"
+            onTriggered: sidebar.newSection(chatMenu.taskId)
+        }
+        PanelMenuItem {
+            text: "Remove from section"
+            iconName: "close"
+            enabled: chatMenu.sectionId > 0
+            onTriggered: chatMenu.moveTo(0)
+        }
+        PanelMenuItem {
+            text: "Delete chat"
+            iconName: "trash"
+            textColor: Theme.danger
+            onTriggered: sidebar.confirmDelete(chatMenu.taskId, chatMenu.chatTitle)
+        }
+    }
+
+    PanelMenu {
+        id: sectionMenu
+        objectName: "sectionMenu"
+
+        property int sectionId: 0
+        property string sectionName: ""
+        readonly property int place: ChatVM.sections.findIndex(section => section.sectionId === sectionId)
+
+        PanelMenuItem {
+            text: "Rename\u2026"
+            iconName: "edit"
+            onTriggered: sectionPopup.edit(sectionMenu.sectionId, sectionMenu.sectionName, -1)
+        }
+        PanelMenuItem {
+            text: "Move up"
+            iconName: "chevron_up"
+            enabled: sectionMenu.place > 0
+            onTriggered: sidebar.keepScroll(() => ChatVM.shiftSection(sectionMenu.sectionId, -1))
+        }
+        PanelMenuItem {
+            text: "Move down"
+            iconName: "chevron_down"
+            enabled: sectionMenu.place < ChatVM.sections.length - 1
+            onTriggered: sidebar.keepScroll(() => ChatVM.shiftSection(sectionMenu.sectionId, 1))
+        }
+        PanelMenuItem {
+            text: "Delete section"
+            iconName: "trash"
+            textColor: Theme.danger
+            onTriggered: sidebar.confirmDeleteSection(sectionMenu.sectionId, sectionMenu.sectionName)
+        }
+    }
+
+    Popup {
+        id: sectionPopup
+        objectName: "sectionPopup"
+
+        property int sectionId: 0 // 0 to make a new section
+        property int taskId: -1
+        property string error: ""
+
+        function edit(sectionId, name, taskId) {
+            sectionPopup.sectionId = sectionId
+            sectionPopup.taskId = taskId
+            nameField.text = name
+            error = ""
+            open()
+            nameField.forceActiveFocus()
+            nameField.selectAll()
+        }
+
+        function save() {
+            sidebar.keepScroll(() => {
+                error = sectionId > 0 ? ChatVM.renameSection(sectionId, nameField.text)
+                                      : ChatVM.createSection(nameField.text, taskId)
+            })
+            if (error.length === 0) close()
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 340
+        padding: 18
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            radius: Theme.radiusMd
+            color: Theme.bgElevated
+            border.width: 1
+            border.color: Theme.borderStrong
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+
+            Text {
+                textFormat: Text.PlainText
+                text: sectionPopup.sectionId > 0 ? "Rename section" : "New section"
+                color: Theme.textPrimary
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeTitle
+                font.weight: Font.DemiBold
+            }
+            PanelField {
+                id: nameField
+                objectName: "sectionNameField"
+                Layout.fillWidth: true
+                placeholderText: "Section name"
+                maximumLength: 60
+                onTextEdited: sectionPopup.error = ""
+                onAccepted: sectionPopup.save()
+            }
+            Text {
+                textFormat: Text.PlainText
+                visible: sectionPopup.error.length > 0
+                text: sectionPopup.error
+                color: Theme.danger
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeSm
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                SmallButton {
+                    text: "Cancel"
+                    onClicked: sectionPopup.close()
+                }
+                SmallButton {
+                    objectName: "saveSectionButton"
+                    text: sectionPopup.sectionId > 0 ? "Rename" : "Create"
+                    tone: "primary"
+                    enabled: nameField.text.trim().length > 0
+                    onClicked: sectionPopup.save()
+                }
+            }
+        }
     }
 
     Popup {
@@ -24,6 +226,7 @@ Rectangle {
         objectName: "deleteChatPopup"
 
         property int taskId: -1
+        property int sectionId: 0 // set instead of taskId to delete a section
         property string chatTitle: ""
 
         parent: Overlay.overlay
@@ -46,7 +249,7 @@ Rectangle {
 
             Text {
                 textFormat: Text.PlainText
-                text: "Delete this chat?"
+                text: deletePopup.sectionId > 0 ? "Delete this section?" : "Delete this chat?"
                 color: Theme.textPrimary
                 font.family: Theme.fontSans
                 font.pixelSize: Theme.fontSizeTitle
@@ -55,7 +258,9 @@ Rectangle {
 
             Text {
                 textFormat: Text.PlainText
-                text: "\u201C" + deletePopup.chatTitle + "\u201D will be permanently deleted. This can't be undone."
+                text: "\u201C" + deletePopup.chatTitle + "\u201D will be "
+                      + (deletePopup.sectionId > 0 ? "removed. Its chats are kept under Other chats."
+                                                   : "permanently deleted. This can't be undone.")
                 color: Theme.textSecondary
                 font.family: Theme.fontSans
                 font.pixelSize: Theme.fontSizeSm
@@ -105,7 +310,10 @@ Rectangle {
                     rightPadding: 14
                     onClicked: {
                         deletePopup.close()
-                        ChatVM.deleteConversation(deletePopup.taskId)
+                        sidebar.keepScroll(() => {
+                            if (deletePopup.sectionId > 0) ChatVM.deleteSection(deletePopup.sectionId)
+                            else ChatVM.deleteConversation(deletePopup.taskId)
+                        })
                     }
                     Keys.onReturnPressed: clicked()
                     background: Rectangle {
@@ -181,6 +389,15 @@ Rectangle {
                         }
                     }
                 }
+            }
+
+            IconButton {
+                objectName: "newSectionButton"
+                iconName: "folder"
+                buttonSize: 34
+                tooltipText: "New section"
+                Accessible.name: tooltipText
+                onClicked: sidebar.newSection(-1)
             }
 
             IconButton {
@@ -262,12 +479,17 @@ Rectangle {
 
             delegate: Rectangle {
                 id: rowItem
+
+                readonly property bool isHeading: model.kind === "section"
+                // "Other chats" is the rest of the list, not a section the user made.
+                readonly property bool isSection: isHeading && model.sectionId > 0
+
                 width: historyList.width
-                height: 46
+                height: isHeading ? 32 : 46
                 radius: Theme.radiusSm
-                color: model.taskId === ChatVM.activeTaskId
+                color: !isHeading && model.taskId === ChatVM.activeTaskId
                        ? Theme.bgSelected
-                       : (rowHover.hovered ? Theme.bgHover : "transparent")
+                       : (rowHover.hovered && (!isHeading || isSection) ? Theme.bgHover : "transparent")
 
                 HoverHandler { id: rowHover }
 
@@ -275,10 +497,43 @@ Rectangle {
                     ColorAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
                 }
 
+                RowLayout {
+                    visible: rowItem.isHeading
+                    anchors.fill: parent
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 10
+                    spacing: 6
+
+                    LucideIcon {
+                        visible: rowItem.isSection
+                        name: model.collapsed ? "chevron_right" : "chevron_down"
+                        size: 12
+                        color: Theme.textMuted
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: model.title
+                        color: Theme.textSecondary
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeXs
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: model.chatCount
+                        color: Theme.textMuted
+                        font.family: Theme.fontMono
+                        font.pixelSize: Theme.fontSizeXs
+                    }
+                }
+
                 ColumnLayout {
+                    visible: !rowItem.isHeading
                     anchors.fill: parent
                     anchors.leftMargin: 10
-                    anchors.rightMargin: deleteBtn.visible ? 40 : 10
+                    anchors.rightMargin: deleteBtn.visible ? 66 : 10
                     anchors.topMargin: 6
                     anchors.bottomMargin: 6
                     spacing: 2
@@ -326,11 +581,37 @@ Rectangle {
                     id: rowMouse
                     anchors.fill: parent
                     hoverEnabled: true
+                    enabled: !rowItem.isHeading || rowItem.isSection
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
+                    onClicked: (mouse) => {
+                        if (mouse.button === Qt.RightButton) {
+                            if (rowItem.isSection) sidebar.showSectionMenu(model.sectionId, model.title)
+                            else sidebar.showChatMenu(model.taskId, model.title, model.sectionId)
+                            return
+                        }
+                        if (rowItem.isSection) {
+                            const sectionId = model.sectionId
+                            const collapse = !model.collapsed
+                            sidebar.keepScroll(() => ChatVM.setSectionCollapsed(sectionId, collapse))
+                            return
+                        }
                         ChatVM.openConversation(model.taskId)
                         if (sidebar.isOverlay) sidebar.closeRequested()
                     }
+                }
+
+                IconButton {
+                    objectName: "moveChatButton"
+                    anchors.right: deleteBtn.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: deleteBtn.visible
+                    iconName: "folder"
+                    iconSize: 14
+                    buttonSize: 26
+                    tooltipText: "Move to section"
+                    Accessible.name: tooltipText
+                    onClicked: sidebar.showChatMenu(model.taskId, model.title, model.sectionId)
                 }
 
                 IconButton {
@@ -339,7 +620,7 @@ Rectangle {
                     anchors.right: parent.right
                     anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: rowHover.hovered || model.taskId === ChatVM.activeTaskId
+                    visible: !rowItem.isHeading && (rowHover.hovered || model.taskId === ChatVM.activeTaskId)
                     iconName: "trash"
                     iconSize: 14
                     buttonSize: 26

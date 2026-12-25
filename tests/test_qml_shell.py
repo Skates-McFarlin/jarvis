@@ -165,6 +165,104 @@ def test_delete_conversation_is_refused_when_unsafe(qml_session, monkeypatch) ->
     assert [row["id"] for row in state.list_tasks()] == [task_id]
 
 
+def _history_rows(chat) -> list[str]:
+    model = chat.historyModel
+    return [model.index(row, 0).data() for row in range(model.rowCount())]
+
+
+def _evaluate(item: QObject, code: str):
+    expression = QQmlExpression(qmlContext(item), item, code)
+    value = expression.evaluate()[0]
+    assert not expression.hasError(), expression.error().toString()
+    return value
+
+
+def test_chat_sections_group_collapse_search_and_survive_a_reload(qml_session) -> None:
+    chat, state = qml_session.chat_vm, qml_session.context.state
+    first, second, third = (state.create("admin", goal) for goal in ("Paint", "Tiles", "Lease"))
+    chat.refreshHistory()
+    assert _history_rows(chat) == ["Lease", "Tiles", "Paint"]  # No headings until there is a section.
+
+    assert chat.createSection("  Home   repairs ", first) == ""
+    assert chat.createSection("Work", -1) == ""
+    home, work = (section["sectionId"] for section in chat.sections)
+    chat.moveChatToSection(second, home)
+    assert _history_rows(chat) == ["Home repairs", "Tiles", "Paint", "Work", "Other chats", "Lease"]
+    assert chat.historyCount == 3
+
+    chat.setSectionCollapsed(home, True)
+    assert _history_rows(chat) == ["Home repairs", "Work", "Other chats", "Lease"]
+    assert chat.historyCount == 3
+    chat.setHistoryQuery("paint")  # A search looks inside collapsed sections.
+    assert _history_rows(chat) == ["Paint"] and chat.historyCount == 1
+    chat.setHistoryQuery("")
+    assert _history_rows(chat) == ["Home repairs", "Work", "Other chats", "Lease"]
+
+    chat.shiftSection(work, -1)
+    chat.shiftSection(work, -1)  # Already first.
+    assert [section["name"] for section in chat.sections] == ["Work", "Home repairs"]
+    assert "already have" in chat.renameSection(work, "home REPAIRS")
+    assert chat.createSection("   ", -1) != ""
+    assert chat.renameSection(work, "WORK") == ""
+    saved = type(state)(state.path, state.project).chat_sections()
+    assert [(row["name"], row["collapsed"], row["task_ids"]) for row in saved] == [
+        ("WORK", False, []), ("Home repairs", True, [first, second])]
+
+    chat.moveChatToSection(second, 0)
+    assert chat.deleteConversation(first) is True
+    assert state.chat_sections()[1]["task_ids"] == []
+    chat.moveChatToSection(third, home)
+    chat.deleteSection(home)
+    chat.deleteSection(work)
+    assert _history_rows(chat) == ["Lease", "Tiles"]
+    assert chat.sections == []
+
+
+def test_chat_sections_from_the_sidebar(qml_session, qapp) -> None:
+    chat, state = qml_session.chat_vm, qml_session.context.state
+    task_id = state.create("admin", "Paint")
+    chat.refreshHistory()
+    qml_session.root_window.show()
+    sidebar = qml_session.root_window.findChild(QObject, "dockedSidebar")
+
+    _evaluate(sidebar, f"newSection({task_id})")
+    qapp.processEvents()
+    popup = sidebar.findChild(QObject, "sectionPopup")
+    content = popup.property("contentItem")
+    field, save = (content.findChild(QObject, name) for name in ("sectionNameField", "saveSectionButton"))
+    assert save.property("enabled") is False
+    field.setProperty("text", "Home")
+    _evaluate(save, "clicked()")
+    qapp.processEvents()
+    assert popup.property("visible") is False
+    assert _history_rows(chat) == ["Home", "Paint"]
+    home = chat.sections[0]["sectionId"]
+
+    menu = sidebar.findChild(QObject, "chatMenu")
+    _evaluate(sidebar, f"showChatMenu({task_id}, 'Paint', {home})")
+    assert _evaluate(menu, "itemAt(0).text") == "Home"
+    assert _evaluate(menu, "count") == 4
+    _evaluate(menu, "itemAt(2).triggered()")  # Remove from section
+    _evaluate(menu, "close()")
+    assert _history_rows(chat) == ["Home", "Other chats", "Paint"]
+    _evaluate(menu, "itemAt(0).triggered()")
+    assert _history_rows(chat) == ["Home", "Paint"]
+
+    _evaluate(sidebar, "newSection(-1)")
+    field.setProperty("text", "home")
+    _evaluate(save, "clicked()")
+    assert popup.property("visible") is True and "already have" in popup.property("error")
+    _evaluate(popup, "close()")
+
+    _evaluate(sidebar, f"confirmDeleteSection({home}, 'Home')")
+    qapp.processEvents()
+    assert len(chat.sections) == 1
+    confirm = sidebar.findChild(QObject, "deleteChatPopup").property("contentItem")
+    _evaluate(confirm.findChild(QObject, "confirmDeleteChatButton"), "clicked()")
+    assert _history_rows(chat) == ["Paint"]
+    assert qml_session.warnings == []
+
+
 def test_all_models_expose_valid_role_names() -> None:
     expected = [
         (HistoryListModel(), {b"title", b"roleTag", b"status", b"taskId", b"subtitle"}),

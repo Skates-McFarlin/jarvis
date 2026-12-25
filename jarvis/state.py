@@ -69,6 +69,22 @@ CREATE TABLE IF NOT EXISTS plan_mode (
 );
 """
 
+# The user's own headings in the chat history. A chat without a row in chat_section_items is in no section.
+_CHAT_SECTIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chat_sections (
+    id INTEGER PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES projects(name),
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    collapsed INTEGER NOT NULL DEFAULT 0 CHECK(collapsed IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS chat_section_items (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    section_id INTEGER NOT NULL REFERENCES chat_sections(id) ON DELETE CASCADE
+);
+"""
+MAX_SECTION_NAME = 60
+
 # The latest result of each check that must pass before a task is complete. See stop_hooks.py.
 _STOP_CHECKS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS stop_checks (
@@ -121,6 +137,7 @@ class State:
             db.executescript(_TOOL_TURNS_SCHEMA)
             db.executescript(_TOOL_TARGETS_SCHEMA)
             db.executescript(_PLAN_MODE_SCHEMA)
+            db.executescript(_CHAT_SECTIONS_SCHEMA)
             db.executescript(_STOP_CHECKS_SCHEMA)
             db.executescript(_MODEL_REGISTRY_SCHEMA)
             db.execute("DROP TABLE IF EXISTS system_one_audit")  # The log of a removed feature.
@@ -419,6 +436,88 @@ class State:
         with self.transaction("BEGIN") as db:
             rows = db.execute("SELECT id, role, goal, status FROM tasks WHERE project=? ORDER BY id", (self.project,))
             return [dict(row) for row in rows]
+
+    def chat_sections(self) -> list[dict]:
+        """The sections of the chat history from top to bottom, each with the ids of its chats."""
+        with self.transaction("BEGIN") as db:
+            sections = {row["id"]: {"id": row["id"], "name": row["name"], "collapsed": bool(row["collapsed"]),
+                                    "task_ids": []}
+                        for row in db.execute("SELECT id, name, collapsed FROM chat_sections WHERE project=? "
+                                              "ORDER BY position, id", (self.project,))}
+            for row in db.execute("SELECT task_id, section_id FROM chat_section_items ORDER BY task_id"):
+                if row["section_id"] in sections:
+                    sections[row["section_id"]]["task_ids"].append(row["task_id"])
+            return list(sections.values())
+
+    def _section(self, db, section_id):
+        row = db.execute("SELECT * FROM chat_sections WHERE id=? AND project=?", (section_id, self.project)).fetchone()
+        if row is None:
+            raise JarvisError("That section no longer exists.")
+        return row
+
+    def _section_name(self, db, name, section_id=None) -> str:
+        name = " ".join(name.split())
+        if not name:
+            raise JarvisError("Enter a name for the section.")
+        if len(name) > MAX_SECTION_NAME:
+            raise JarvisError(f"Use at most {MAX_SECTION_NAME} characters for a section name.")
+        others = db.execute("SELECT id, name FROM chat_sections WHERE project=?", (self.project,))
+        if any(row["name"].casefold() == name.casefold() and row["id"] != section_id for row in others):
+            raise JarvisError(f"You already have a section named {name}.")
+        return name
+
+    def create_chat_section(self, name, task_id=None) -> int:
+        """Add a section below the others, and move a chat into it when one is given."""
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            name = self._section_name(db, name)
+            section_id = db.execute(
+                "INSERT INTO chat_sections(project, name, position) SELECT ?, ?, COALESCE(MAX(position), 0) + 1 "
+                "FROM chat_sections WHERE project=?", (self.project, name, self.project)).lastrowid
+            if task_id is not None:
+                self._move_to_section(db, task_id, section_id)
+            return section_id
+
+    def rename_chat_section(self, section_id, name) -> None:
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._section(db, section_id)
+            db.execute("UPDATE chat_sections SET name=? WHERE id=?",
+                       (self._section_name(db, name, section_id), section_id))
+
+    def collapse_chat_section(self, section_id, collapsed) -> None:
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._section(db, section_id)
+            db.execute("UPDATE chat_sections SET collapsed=? WHERE id=?", (int(bool(collapsed)), section_id))
+
+    def shift_chat_section(self, section_id, step) -> None:
+        """Move a section up (-1) or down (1) by one place. At either end it stays where it is."""
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._section(db, section_id)
+            order = [row["id"] for row in db.execute(
+                "SELECT id FROM chat_sections WHERE project=? ORDER BY position, id", (self.project,))]
+            old = order.index(section_id)
+            order.insert(max(0, min(len(order) - 1, old + step)), order.pop(old))
+            db.executemany("UPDATE chat_sections SET position=? WHERE id=?",
+                           [(place, row_id) for place, row_id in enumerate(order, 1)])
+
+    def delete_chat_section(self, section_id) -> None:
+        """Remove a section. Its chats are kept, in no section."""
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._section(db, section_id)
+            db.execute("DELETE FROM chat_sections WHERE id=?", (section_id,))
+
+    def _move_to_section(self, db, task_id, section_id) -> None:
+        self._task(db, task_id)
+        if section_id is None:
+            db.execute("DELETE FROM chat_section_items WHERE task_id=?", (task_id,))
+            return
+        self._section(db, section_id)
+        db.execute("INSERT INTO chat_section_items(task_id, section_id) VALUES (?, ?) "
+                   "ON CONFLICT(task_id) DO UPDATE SET section_id=excluded.section_id", (task_id, section_id))
+
+    def move_chat(self, task_id, section_id) -> None:
+        """Put a chat in a section, or in none when section_id is None."""
+        with self.transaction("BEGIN IMMEDIATE") as db:
+            self._move_to_section(db, task_id, section_id)
 
     def delete_task(self, task_id):
         """Permanently delete a conversation with its turns and activity records. Saved memory facts are kept."""

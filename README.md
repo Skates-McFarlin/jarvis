@@ -77,6 +77,8 @@ Point to a message to edit it, or to a reply to regenerate it. The old version i
 
 The camera button lists the windows and monitors you can ask about. The speaker button has the microphone, speaker, mute and "Hey Jarvis" settings. To change code, press **Code** under the message box, choose a project folder and describe the change. Type `/` in the message box for commands such as `/undo`, and press Esc to stop a reply. See [Code mode](docs/Reference.md#code-mode).
 
+To sort your chats, click the folder icon beside **New chat** and name a section. Then right-click a chat, or point to it and click its folder icon, to choose where it goes. Click a section's heading to fold it, and right-click the heading to rename, move or delete it. Deleting a section keeps its chats.
+
 To delete a chat, point to it in the history list and click the bin icon. Deleted chats cannot be restored.
 
 **Auto**, **Quick** and **Deep** set how much the model thinks before it answers. The icons on the right open Knowledge, Memory, Tasks, Artifacts, Coding agent and Diagnostics.

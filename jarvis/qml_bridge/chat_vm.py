@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import Property, QModelIndex, QObject, QPersistentModelIndex, Qt, Signal, Slot
 from PySide6.QtGui import QGuiApplication
@@ -323,6 +323,7 @@ class ChatVM(QObject):
     activeTitleChanged = Signal()
     historyQueryChanged = Signal()
     historyCountChanged = Signal()
+    sectionsChanged = Signal()
     messageCountChanged = Signal()
     citationOpened = Signal(str, str, str)  # label, target, location
     editMessageRequested = Signal(str, int)  # text for the composer, saved turn it replaces (-1 for none)
@@ -404,7 +405,12 @@ class ChatVM(QObject):
 
     @Property(int, notify=historyCountChanged)
     def historyCount(self) -> int:
-        return self._history_proxy.rowCount()
+        # A search lists chats only. Without one, the rows include headings and leave out collapsed chats.
+        return self._history_proxy.rowCount() if self._history_query else self._history_source.chat_count()
+
+    @Property("QVariantList", notify=sectionsChanged)
+    def sections(self) -> list[dict[str, Any]]:
+        return [{"sectionId": section.section_id, "name": section.name} for section in self._history_source.sections()]
 
     @Property(int, notify=messageCountChanged)
     def messageCount(self) -> int:
@@ -416,8 +422,11 @@ class ChatVM(QObject):
     def refreshHistory(self) -> None:
         if self._context is None or self._context.state is None:
             return
+        before = self._history_source.sections()
         self._history_source.load_from_state(self._context.state)
         self.historyCountChanged.emit()
+        if self._history_source.sections() != before:
+            self.sectionsChanged.emit()
 
     @Slot(str)
     def setHistoryQuery(self, query: str) -> None:
@@ -425,9 +434,57 @@ class ChatVM(QObject):
         if cleaned == self._history_query:
             return
         self._history_query = cleaned
+        self._history_source.set_flat(bool(cleaned))
         self._history_proxy.set_query(cleaned)
         self.historyQueryChanged.emit()
         self.historyCountChanged.emit()
+
+    def _change_sections(self, change: Callable[[Any], Any]) -> str:
+        """Save a change to the sections and show it. Returns what went wrong, or an empty string."""
+        if self._context is None or self._context.state is None:
+            return "Chats are not available."
+        error = ""
+        try:
+            change(self._context.state)
+        except JarvisError as exc:
+            error = str(exc)
+        except sqlite3.Error:
+            error = "The change could not be saved. Try again."
+        else:
+            self.refreshHistory()
+        return error
+
+    def _change_sections_or_warn(self, change: Callable[[Any], Any]) -> None:
+        error = self._change_sections(change)
+        if error:
+            self._show_banner(error, "warning")
+
+    @Slot(str, int, result=str)
+    def createSection(self, name: str, task_id: int) -> str:
+        """Add a section, holding the given chat unless task_id is -1. Returns an error for the dialog, or ""."""
+        return self._change_sections(
+            lambda state: state.create_chat_section(name, task_id if task_id >= 0 else None))
+
+    @Slot(int, str, result=str)
+    def renameSection(self, section_id: int, name: str) -> str:
+        return self._change_sections(lambda state: state.rename_chat_section(section_id, name))
+
+    @Slot(int)
+    def deleteSection(self, section_id: int) -> None:
+        self._change_sections_or_warn(lambda state: state.delete_chat_section(section_id))
+
+    @Slot(int, bool)
+    def setSectionCollapsed(self, section_id: int, collapsed: bool) -> None:
+        self._change_sections_or_warn(lambda state: state.collapse_chat_section(section_id, collapsed))
+
+    @Slot(int, int)
+    def shiftSection(self, section_id: int, step: int) -> None:
+        self._change_sections_or_warn(lambda state: state.shift_chat_section(section_id, step))
+
+    @Slot(int, int)
+    def moveChatToSection(self, task_id: int, section_id: int) -> None:
+        """Section 0 takes the chat out of its section."""
+        self._change_sections_or_warn(lambda state: state.move_chat(task_id, section_id or None))
 
     def _flush_memory_on_switch(self, new_task_id: int | None) -> None:
         if self._context is None:
